@@ -52,7 +52,7 @@ java -jar target/tcpchat-1.0.0.jar 8081
 
 ## Deploy / host
 
-The app listens on `PORT` when that environment variable is set (Render, Railway, Fly, and most PaaS hosts set this for you).
+The app listens on `PORT`. Render sets that for you. Locally it stays on 8080.
 
 ### Docker
 
@@ -61,9 +61,22 @@ docker build -t wisp .
 docker run --rm -p 8080:8080 wisp
 ```
 
-### Render / Railway / Fly
+### Render
 
-1. Push this folder to GitHub.
-2. Create a new **Web Service** from that repo.
-3. Use the Dockerfile (or a native Java build that runs `java -jar target/tcpchat-1.0.0.jar`).
-4. After it goes live, open the public URL in two browsers or devices to chat.
+`render.yaml` is a Render Blueprint. It builds the Dockerfile and runs a web service named `wisp`.
+
+1. Delete the Fly app so it stops billing and serving the old site. In a terminal where `fly` works:
+
+   ```bash
+   fly apps destroy tcpchat
+   ```
+
+   Confirm the name when Fly asks. This cannot be undone.
+
+2. Push this folder to GitHub, including `render.yaml` and `Dockerfile`.
+3. In the Render dashboard, choose **New** → **Blueprint**, then select that repo.
+4. Apply the Blueprint. The first deploy builds the image. When the service is **Live**, open its `onrender.com` URL in two browsers.
+
+The Blueprint uses the free instance. It sleeps after about 15 minutes with no traffic, and the next visit waits while it wakes. Upgrade the instance in the Render dashboard if the room should stay up.
+
+Do not add a Fly deploy again. `fly.toml` is not part of this project.

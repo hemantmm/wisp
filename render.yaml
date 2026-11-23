@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: wisp
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
