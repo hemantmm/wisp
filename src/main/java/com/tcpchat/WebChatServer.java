@@ -148,7 +148,12 @@ public final class WebChatServer {
             case "edit" -> editMessage(ctx, room, username, stringify(incoming.get("id")), stringify(incoming.get("text")));
             case "delete" -> deleteMessage(ctx, room, username, stringify(incoming.get("id")));
             case "react" -> react(ctx, room, username, stringify(incoming.get("id")), stringify(incoming.get("emoji")));
-            case "users" -> send(ctx, room.registry().usersPayload());
+            case "kick" -> kickUser(ctx, room, username, stringify(incoming.get("to")));
+            case "mute" -> setUserMuted(ctx, room, username, stringify(incoming.get("to")), true);
+            case "unmute" -> setUserMuted(ctx, room, username, stringify(incoming.get("to")), false);
+            case "promote" -> changeModerator(ctx, room, username, stringify(incoming.get("to")), true);
+            case "demote" -> changeModerator(ctx, room, username, stringify(incoming.get("to")), false);
+            case "users" -> send(ctx, room.usersPayload());
             case "leave" -> departNow(ctx);
             default -> send(ctx, error("Unknown message type."));
         }
@@ -222,16 +227,22 @@ public final class WebChatServer {
         welcome.put("reconnected", reconnect);
         welcome.put("history", targetRoom.history().forUser(displayName));
         welcome.putAll(targetRoom.roomFields());
-        welcome.put("users", targetRoom.registry().usernames());
+        welcome.putAll(targetRoom.usersPayload());
+        welcome.put("type", "welcome");
+        welcome.put("role", targetRoom.roleOf(displayName));
         send(ctx, welcome);
 
         if (!reconnect) {
             targetRoom.registry().broadcast(system(displayName + " joined #" + targetRoom.name()));
         }
-        targetRoom.registry().broadcast(targetRoom.registry().usersPayload());
+        targetRoom.registry().broadcast(targetRoom.usersPayload());
     }
 
     private void broadcastChat(WsContext ctx, Room room, String from, String text, String replyTo) {
+        if (room.isMuted(from)) {
+            send(ctx, error("You are muted in this room."));
+            return;
+        }
         String message = checkedText(ctx, from, text);
         if (message == null) {
             return;
@@ -245,6 +256,10 @@ public final class WebChatServer {
     }
 
     private void sendPrivate(WsContext ctx, Room room, String from, String to, String text, String replyTo) {
+        if (room.isMuted(from)) {
+            send(ctx, error("You are muted in this room."));
+            return;
+        }
         String target = to == null ? "" : to.trim();
         if (!Username.isValid(target)) {
             send(ctx, error("Private messages need a user and some text."));
@@ -295,6 +310,7 @@ public final class WebChatServer {
         payload.put("room", room.name());
         payload.put("id", UUID.randomUUID().toString());
         payload.put("from", from);
+        payload.put("fromRole", room.roleOf(from));
         payload.put("text", text);
         payload.put("time", Instant.now().toString());
         Map<String, Object> reply = room.history().replySnapshot(replyTo, from);
@@ -309,6 +325,9 @@ public final class WebChatServer {
     }
 
     private void showTyping(Room room, String username, String to) {
+        if (room.isMuted(username)) {
+            return;
+        }
         if (guard.typingTooSoon(Username.key(username) + ":typing")) {
             return;
         }
@@ -342,6 +361,10 @@ public final class WebChatServer {
     }
 
     private void editMessage(WsContext ctx, Room room, String username, String id, String text) {
+        if (room.isMuted(username)) {
+            send(ctx, error("You are muted in this room."));
+            return;
+        }
         String message = checkedText(ctx, username, text);
         if (message == null) {
             return;
@@ -361,13 +384,110 @@ public final class WebChatServer {
         }
         Map<String, Object> updated = room.history().delete(id, username);
         if (updated == null) {
-            send(ctx, error("You can only delete your own messages."));
-            return;
+            Map<String, Object> target = room.history().messageForUser(id, username);
+            if (target == null || !"chat".equals(target.get("type"))
+                    || !room.canModerateUser(username, stringify(target.get("from")))) {
+                send(ctx, error("You can only delete your own messages or messages from users you moderate."));
+                return;
+            }
+            updated = room.history().deleteByModerator(id);
+            if (updated == null) {
+                send(ctx, error("That message can no longer be deleted."));
+                return;
+            }
         }
         deliver(room, updated, true);
     }
 
+    private void kickUser(WsContext ctx, Room room, String actor, String targetName) {
+        String target = validModerationTarget(ctx, room, actor, targetName, true);
+        if (target == null) {
+            return;
+        }
+        Map.Entry<WsContext, Session> targetSession = sessions.entrySet().stream()
+                .filter(entry -> entry.getValue().room() == room
+                        && Username.same(entry.getValue().username(), target))
+                .findFirst().orElse(null);
+        if (targetSession == null || !sessions.remove(targetSession.getKey(), targetSession.getValue())) {
+            send(ctx, error("That user is no longer in this room."));
+            return;
+        }
+        if (!room.registry().disconnect(target, targetSession.getValue().connection())) {
+            send(ctx, error("That user is no longer in this room."));
+            return;
+        }
+
+        send(targetSession.getKey(), Map.of(
+                "type", "kicked",
+                "room", room.name(),
+                "text", "You were removed from #" + room.name() + " by " + actor + ". You may rejoin."));
+        guard.forget(targetSession.getKey());
+        room.forgetUserState(target);
+        room.registry().broadcast(system(target + " was removed from the room by " + actor + "."));
+        room.registry().broadcast(room.usersPayload());
+    }
+
+    private void setUserMuted(WsContext ctx, Room room, String actor, String targetName, boolean muted) {
+        String target = validModerationTarget(ctx, room, actor, targetName, muted);
+        if (target == null) {
+            return;
+        }
+        if (room.isMuted(target) == muted) {
+            send(ctx, error(muted ? "That user is already muted." : "That user is not muted."));
+            return;
+        }
+        if (!room.setMuted(actor, target, muted)) {
+            send(ctx, error("You cannot moderate that user."));
+            return;
+        }
+        room.registry().broadcast(system(target + (muted ? " was muted by " : " was unmuted by ") + actor + "."));
+        room.registry().broadcast(room.usersPayload());
+    }
+
+    private void changeModerator(WsContext ctx, Room room, String actor, String target, boolean promote) {
+        if (!room.isOwner(actor)) {
+            send(ctx, error("Only the room owner can manage moderators."));
+            return;
+        }
+        if (!Username.isValid(target) || Username.same(actor, target)) {
+            send(ctx, error("Choose a valid user other than yourself."));
+            return;
+        }
+        boolean changed = promote ? room.promote(actor, target) : room.demote(actor, target);
+        if (!changed) {
+            send(ctx, error(promote
+                    ? "That user is not in this room or is already a moderator."
+                    : "That user is not a moderator."));
+            return;
+        }
+        room.registry().broadcast(system(target + (promote
+                ? " was promoted to moderator by "
+                : " was removed as moderator by ") + actor + "."));
+        room.registry().broadcast(room.usersPayload());
+    }
+
+    private String validModerationTarget(WsContext ctx, Room room, String actor, String rawTarget, boolean requireOnline) {
+        String target = rawTarget == null ? "" : rawTarget.trim();
+        if (!Username.isValid(target)) {
+            send(ctx, error("Choose a valid username."));
+            return null;
+        }
+        if (!room.canModerateUser(actor, target)) {
+            send(ctx, error("You cannot moderate that user."));
+            return null;
+        }
+        if (requireOnline ? !room.registry().isOnline(target) : !room.registry().isKnown(target)) {
+            send(ctx, error(requireOnline ? "That user is not online in this room." : "That user is not known in this room."));
+            return null;
+        }
+        return room.registry().displayName(target);
+    }
+
     private void react(WsContext ctx, Room room, String username, String id, String emoji) {
+        if (room.isMuted(username)) {
+            send(ctx, error("You are muted in this room."));
+            return;
+        }
         if (guard.tooFast(Username.key(username))) {
             send(ctx, error("You're sending too fast. Wait a moment."));
             return;

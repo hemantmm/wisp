@@ -69,6 +69,24 @@ final class RoomHistory {
         if (message == null) {
             return null;
         }
+        return markDeleted(message);
+    }
+
+    synchronized Map<String, Object> messageForUser(String id, String username) {
+        Map<String, Object> message = messages.get(id);
+        return message == null || !visible(message, username) ? null : copy(message);
+    }
+
+    synchronized Map<String, Object> deleteByModerator(String id) {
+        Map<String, Object> message = messages.get(id);
+        if (message == null || Boolean.TRUE.equals(message.get("deleted"))
+                || !"chat".equals(message.get("type"))) {
+            return null;
+        }
+        return markDeleted(message);
+    }
+
+    private Map<String, Object> markDeleted(Map<String, Object> message) {
         message.put("deleted", true);
         message.put("text", "");
         message.remove("preview");

@@ -28,7 +28,7 @@ final class ClientRegistry {
 
     private final ConcurrentHashMap<String, Identity> identities = new ConcurrentHashMap<>();
 
-    Claim claim(String username, String token, ChatConnection connection) {
+    synchronized Claim claim(String username, String token, ChatConnection connection) {
         if (!Username.isValid(username) || !Username.isValidToken(token)) {
             return Claim.INVALID;
         }
@@ -53,7 +53,26 @@ final class ClientRegistry {
         return identity == null ? username : identity.displayName;
     }
 
-    boolean disconnect(String username, ChatConnection connection) {
+    boolean isKnown(String username) {
+        return Username.isValid(username) && identities.containsKey(Username.key(username));
+    }
+
+    boolean isOnline(String username) {
+        if (!Username.isValid(username)) {
+            return false;
+        }
+        Identity identity = identities.get(Username.key(username));
+        return identity != null && identity.connection != null;
+    }
+
+    List<String> knownUsernames() {
+        return identities.values().stream()
+                .map(identity -> identity.displayName)
+                .sorted(String.CASE_INSENSITIVE_ORDER)
+                .toList();
+    }
+
+    synchronized boolean disconnect(String username, ChatConnection connection) {
         Identity identity = identities.get(Username.key(username));
         if (identity == null || identity.connection != connection) {
             return false;

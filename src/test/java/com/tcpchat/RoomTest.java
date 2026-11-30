@@ -14,6 +14,7 @@ public final class RoomTest {
         testNormalizeAndValidation();
         testRoomOpenAndLifetime();
         testRoomHistoryIsolation();
+        testRoomModeration();
         testLastPersonLeavesClosesRoom();
         testMultiRoomManager();
         System.out.println("All verification tests passed successfully!");
@@ -68,6 +69,51 @@ public final class RoomTest {
             check(history.size() == 1, "Alice should see 1 message");
             check("Morning team!".equals(history.get(0).get("text")), "Message text matches");
             System.out.println("✓ Room history checks passed");
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    private static void testRoomModeration() {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Room room = new Room("moderated", scheduler, null);
+            ChatConnection connection = payload -> {};
+            room.registry().claim("owner", "token-owner-123", connection);
+            room.registry().claim("mod", "token-mod-12345", connection);
+            room.registry().claim("othermod", "token-other-123", connection);
+            room.registry().claim("member", "token-member-123", connection);
+            room.open("owner", "1h");
+
+            check("owner".equals(room.roleOf("owner")), "Room creator should be owner");
+            check(!room.promote("member", "mod"), "Members cannot promote moderators");
+            check(!room.canModerateUser("member", "mod"), "Members cannot moderate other users");
+            check(room.promote("owner", "mod"), "Owner should promote a known room user");
+            check(room.promote("owner", "othermod"), "Owner can promote a second moderator");
+            check("moderator".equals(room.roleOf("mod")), "Promoted user should have moderator role");
+            check(room.canModerateUser("mod", "member"), "Moderators can act on members");
+            check(!room.canModerateUser("mod", "othermod"), "Moderators cannot act on moderators");
+            check(!room.canModerateUser("mod", "owner"), "Moderators cannot act on the owner");
+            check(!room.canModerateUser("mod", "mod"), "Moderators cannot act on themselves");
+
+            check(room.setMuted("mod", "member", true), "Moderator can mute a member");
+            check(room.isMuted("member"), "Muted state should be recorded");
+            check(!room.setMuted("mod", "othermod", true), "Moderator cannot mute another moderator");
+            check(room.setMuted("owner", "mod", true), "Owner can mute a moderator");
+            check(room.setMuted("owner", "member", false), "Owner can unmute a member");
+            check(!room.isMuted("member"), "Unmuted state should be cleared");
+            check(room.demote("owner", "mod"), "Owner can demote a moderator");
+            check("member".equals(room.roleOf("mod")), "Demoted user should return to member role");
+
+            room.remember(Map.of("id", "public-1", "type", "chat", "from", "member", "text", "Public"));
+            room.remember(Map.of("id", "private-1", "type", "pm", "from", "member",
+                    "to", "owner", "text", "Private"));
+            check(room.history().deleteByModerator("public-1") != null, "Moderator deletion can target public messages");
+            check(room.history().deleteByModerator("private-1") == null, "Moderator deletion cannot target private messages");
+            room.endRoom(false);
+            check(!room.isMuted("mod"), "Room end clears mute state");
+            check("member".equals(room.roleOf("othermod")), "Room end clears moderator roles");
+            System.out.println("✓ Room moderation checks passed");
         } finally {
             scheduler.shutdownNow();
         }

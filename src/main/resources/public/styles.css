@@ -333,6 +333,7 @@ aside {
 
 #user-list li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.65rem;
   padding: 0.62rem 0.65rem;
@@ -349,6 +350,31 @@ aside {
 
 #user-list .you { color: var(--accent-2); cursor: default; }
 #user-list .you:hover { background: transparent; }
+
+.user-role {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 0.68rem;
+  white-space: nowrap;
+}
+
+.user-moderation {
+  display: flex;
+  flex-basis: 100%;
+  gap: 0.25rem;
+  margin-left: 2.5rem;
+}
+
+.user-moderation button {
+  min-height: 1.65rem;
+  padding: 0.15rem 0.4rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.68rem;
+  cursor: pointer;
+}
 
 .avatar {
   width: 1.85rem;

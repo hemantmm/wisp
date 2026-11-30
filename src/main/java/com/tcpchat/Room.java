@@ -1,9 +1,13 @@
 package com.tcpchat;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -20,6 +24,8 @@ public final class Room {
     private final ScheduledExecutorService scheduler;
     private final Consumer<Room> onClosed;
     private final Object lock = new Object();
+    private final Set<String> moderators = new LinkedHashSet<>();
+    private final Set<String> mutedUsers = new LinkedHashSet<>();
 
     private String lifetime;
     private Instant expiresAt;
@@ -62,6 +68,85 @@ public final class Room {
         return history;
     }
 
+    public String roleOf(String username) {
+        synchronized (lock) {
+            return roleOfLocked(username);
+        }
+    }
+
+    public boolean isOwner(String username) {
+        synchronized (lock) {
+            return Username.same(creator, username);
+        }
+    }
+
+    public boolean canModerateUser(String actor, String target) {
+        synchronized (lock) {
+            return canModerateUserLocked(actor, target);
+        }
+    }
+
+    public boolean promote(String actor, String target) {
+        synchronized (lock) {
+            if (!Username.same(creator, actor) || Username.same(creator, target)
+                    || !registry.isKnown(target)) {
+                return false;
+            }
+            return moderators.add(Username.key(target));
+        }
+    }
+
+    public boolean demote(String actor, String target) {
+        synchronized (lock) {
+            if (!Username.same(creator, actor) || Username.same(creator, target)) {
+                return false;
+            }
+            return moderators.remove(Username.key(target));
+        }
+    }
+
+    public boolean isMuted(String username) {
+        synchronized (lock) {
+            return mutedUsers.contains(Username.key(username));
+        }
+    }
+
+    public boolean setMuted(String actor, String target, boolean muted) {
+        synchronized (lock) {
+            if (!canModerateUserLocked(actor, target)) {
+                return false;
+            }
+            if (muted) {
+                return mutedUsers.add(Username.key(target));
+            }
+            return mutedUsers.remove(Username.key(target));
+        }
+    }
+
+    public void forgetUserState(String username) {
+        synchronized (lock) {
+            moderators.remove(Username.key(username));
+            mutedUsers.remove(Username.key(username));
+        }
+    }
+
+    public Map<String, Object> usersPayload() {
+        Map<String, Object> payload = registry.usersPayload();
+        Map<String, String> roles = new LinkedHashMap<>();
+        List<String> muted = new ArrayList<>();
+        synchronized (lock) {
+            for (String username : registry.knownUsernames()) {
+                roles.put(username, roleOfLocked(username));
+                if (mutedUsers.contains(Username.key(username))) {
+                    muted.add(username);
+                }
+            }
+        }
+        payload.put("roles", roles);
+        payload.put("mutedUsers", muted);
+        return payload;
+    }
+
     public boolean isOpen() {
         synchronized (lock) {
             return lifetime != null;
@@ -79,6 +164,8 @@ public final class Room {
             }
             lifetime = choice;
             creator = displayName;
+            moderators.clear();
+            mutedUsers.clear();
             expiresAt = null;
             if (expiryTask != null) {
                 expiryTask.cancel(false);
@@ -153,7 +240,7 @@ public final class Room {
                 return;
             }
             registry.broadcast(WebChatServer.system(username + " left #" + name));
-            registry.broadcast(registry.usersPayload());
+            registry.broadcast(usersPayload());
         }
     }
 
@@ -165,6 +252,8 @@ public final class Room {
             lifetime = null;
             expiresAt = null;
             creator = null;
+            moderators.clear();
+            mutedUsers.clear();
             if (expiryTask != null) {
                 expiryTask.cancel(false);
                 expiryTask = null;
@@ -195,5 +284,23 @@ public final class Room {
             return raw;
         }
         return null;
+    }
+
+    private boolean canModerateUserLocked(String actor, String target) {
+        if (Username.same(actor, target) || Username.same(creator, target)) {
+            return false;
+        }
+        if (Username.same(creator, actor)) {
+            return true;
+        }
+        return moderators.contains(Username.key(actor))
+                && "member".equals(roleOfLocked(target));
+    }
+
+    private String roleOfLocked(String username) {
+        if (Username.same(creator, username)) {
+            return "owner";
+        }
+        return moderators.contains(Username.key(username)) ? "moderator" : "member";
     }
 }

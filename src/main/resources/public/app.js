@@ -46,6 +46,9 @@ const URL_PATTERN = /https?:\/\/[^\s<]+/gi;
 
 let socket;
 let me = "";
+let myRole = "member";
+let userRoles = {};
+let mutedUsers = new Set();
 let currentRoom = "general";
 let whisperTo = null;
 let pendingUsername = "";
@@ -171,6 +174,7 @@ function handle(data) {
     case "welcome":
       joined = true;
       me = data.username;
+      myRole = data.role || "member";
       currentRoom = data.room || currentRoom;
       location.hash = currentRoom;
       stayInRoom = true;
@@ -183,7 +187,7 @@ function handle(data) {
       if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;
       document.title = `#${currentRoom} — Wisp`;
       setTarget(null);
-      renderUsers(data.users || []);
+      renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       messages.replaceChildren();
       applyRoom(data);
       if (!data.reconnected) {
@@ -210,11 +214,20 @@ function handle(data) {
       refreshActiveRooms();
       break;
     case "users":
-      renderUsers(data.users || []);
+      renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       refreshActiveRooms();
       break;
     case "system":
       addSystem(data.text);
+      break;
+    case "kicked":
+      if (data.room && data.room !== currentRoom) break;
+      joined = false;
+      stayInRoom = false;
+      whisperTo = null;
+      messages.replaceChildren();
+      showJoinScreen();
+      showJoinError(data.text || "You were removed from this room.");
       break;
     case "chat":
     case "pm":
@@ -251,9 +264,17 @@ function addPerson(target, avatarText, label, className) {
   return item;
 }
 
-function renderUsers(users) {
+function roleFor(name) {
+  const entry = Object.entries(userRoles).find(([username]) => sameName(username, name));
+  return entry ? entry[1] : "member";
+}
+
+function renderUsers(users, roles = {}, muted = []) {
   const safeUsers = (users || []).filter((name) => USERNAME_PATTERN.test(name));
   onlineUsers = safeUsers;
+  userRoles = roles && typeof roles === "object" ? roles : {};
+  mutedUsers = new Set((muted || []).map((name) => String(name).toLowerCase()));
+  myRole = roleFor(me);
   onlineCount.textContent = String(safeUsers.length);
   userList.replaceChildren();
 
@@ -264,11 +285,48 @@ function renderUsers(users) {
     const classes = [];
     if (sameName(name, me)) classes.push("you");
     if (sameName(whisperTo, name)) classes.push("active");
-    const item = addPerson(name, initial(name), sameName(name, me) ? `${name} (you)` : name, classes.join(" "));
+    const userRole = roleFor(name);
+    const isMuted = mutedUsers.has(name.toLowerCase());
+    const caption = sameName(name, me) ? `${name} (you)` : name;
+    const item = addPerson(name, initial(name), caption, classes.join(" "));
+    if (userRole !== "member" || isMuted) {
+      const badge = document.createElement("small");
+      badge.className = "user-role";
+      badge.textContent = [userRole === "owner" ? "Owner" : userRole === "moderator" ? "Mod" : "", isMuted ? "Muted" : ""]
+        .filter(Boolean).join(" · ");
+      item.append(badge);
+    }
     if (!sameName(name, me)) {
       item.addEventListener("click", () => setTarget(name));
     }
+    addModerationControls(item, name, userRole, isMuted);
   }
+}
+
+function addModerationControls(item, name, userRole, isMuted) {
+  if (myRole !== "owner" && myRole !== "moderator") return;
+  if (sameName(name, me)) return;
+  if (myRole === "moderator" && userRole !== "member") return;
+
+  const controls = document.createElement("span");
+  controls.className = "user-moderation";
+  const addControl = (label, type, confirmText) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (confirmText && !confirm(confirmText)) return;
+      send({ type, to: name });
+    });
+    controls.append(button);
+  };
+  addControl("Kick", "kick", `Remove ${name} from #${currentRoom}? They can rejoin.`);
+  addControl(isMuted ? "Unmute" : "Mute", isMuted ? "unmute" : "mute");
+  if (myRole === "owner") {
+    addControl(userRole === "moderator" ? "Demote" : "Promote", userRole === "moderator" ? "demote" : "promote");
+  }
+  item.append(controls);
 }
 
 function setTarget(name) {
@@ -485,6 +543,13 @@ function actionRow(data) {
       send({ type: "delete", id: data.id });
     });
     row.append(edit, remove);
+  } else if (messageKind(data) === "chat"
+      && (myRole === "owner" || (myRole === "moderator" && roleFor(data.from) === "member"))) {
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "Moderate delete";
+    remove.addEventListener("click", () => send({ type: "delete", id: data.id }));
+    row.append(remove);
   }
   return row;
 }

@@ -8,6 +8,7 @@ Lightweight, real-time web & terminal chat over WebSockets. Create multi-channel
 - **URL Routing**: Direct links via URL hashes (`http://localhost:8080/#engineering`) or friendly paths (`http://localhost:8080/r/engineering`).
 - **Dual Interface**: Full feature parity across modern browsers and terminal CLI clients.
 - **Whispers & Reactions**: Direct private messages (`pm`), quoted reply snapshots, and live emoji reactions.
+- **Room Moderation**: The room creator is its owner and can promote moderators. Owners can moderate any non-owner; moderators can moderate regular users. Kicks allow rejoining, mutes block posting, editing, and reactions until unmuted or room end, and moderation deletion applies to public messages.
 - **Configurable Lifetimes**: Choose 1 hour, 24 hours, or automatic teardown when the last person leaves.
 
 ## Run locally
@@ -42,8 +43,11 @@ CLI commands:
 - `/msg <user> <text>` — send private whisper
 - `/reply <id> <text>` — reply to a recent message; replies to whispers stay private
 - `/edit <id> <text>` — edit one of your messages
-- `/delete <id>` — delete one of your messages
+- `/delete <id>` — delete your message or a public message you are allowed to moderate
 - `/react <id> <emoji>` — toggle a reaction on a message
+- `/kick <user>` — remove a user (they may rejoin)
+- `/mute <user>` / `/unmute <user>` — mute until unmuted or the room ends
+- `/promote <user>` / `/demote <user>` — manage moderators (owner only)
 - `/users` — list users in current room
 - `/help` — display commands
 - `/quit` — disconnect

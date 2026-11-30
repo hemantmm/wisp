@@ -35,8 +35,13 @@ public final class ChatClient implements WebSocket.Listener {
               /msg <user> <text>   private message
               /reply <id> <text>   reply to a message (use its full ID)
               /edit <id> <text>    edit one of your messages
-              /delete <id>         delete one of your messages
+              /delete <id>         delete your message or one you moderate
               /react <id> <emoji>  toggle a reaction
+              /kick <user>         remove a user from the room
+              /mute <user>         mute a user until unmuted or room end
+              /unmute <user>       remove a user's mute
+              /promote <user>      make a user a moderator (owner only)
+              /demote <user>       remove a moderator role (owner only)
               /join <room>         switch or create room
               /room                show current room
               /users               list online users in room
@@ -51,6 +56,7 @@ public final class ChatClient implements WebSocket.Listener {
     private volatile WebSocket webSocket;
     private volatile boolean joined;
     private volatile String me = "";
+    private volatile String role = "member";
     private volatile String currentRoom;
 
     public ChatClient(String initialRoom) {
@@ -186,7 +192,8 @@ public final class ChatClient implements WebSocket.Listener {
                     joined = true;
                     me = String.valueOf(data.get("username"));
                     currentRoom = String.valueOf(data.getOrDefault("room", currentRoom));
-                    System.out.println("Welcome, " + me + " to #" + currentRoom + ". Type /help for commands.");
+                    role = String.valueOf(data.getOrDefault("role", "member"));
+                    System.out.println("Welcome, " + me + " to #" + currentRoom + " (" + role + "). Type /help for commands.");
                     recentMessages.clear();
                     seenMessageIds.clear();
                     if (data.get("expiresAt") != null) {
@@ -194,7 +201,7 @@ public final class ChatClient implements WebSocket.Listener {
                     } else if ("last".equals(String.valueOf(data.get("lifetime")))) {
                         System.out.println("This room ends when the last person leaves.");
                     }
-                    printUsers(data.get("users"));
+                    printUsers(data.get("users"), data.get("roles"), data.get("mutedUsers"));
                     if (data.get("history") instanceof List<?> history && !history.isEmpty()) {
                         System.out.println("Recent messages in #" + currentRoom + ":");
                         for (Object item : history) {
@@ -206,7 +213,7 @@ public final class ChatClient implements WebSocket.Listener {
                         }
                     }
                 }
-                case "users" -> printUsers(data.get("users"));
+                case "users" -> printUsers(data.get("users"), data.get("roles"), data.get("mutedUsers"));
                 case "system" -> System.out.println("* " + data.get("text"));
                 case "chat" -> {
                     printMessage(data, "");
@@ -223,6 +230,11 @@ public final class ChatClient implements WebSocket.Listener {
                 case "ended" -> {
                     joined = false;
                     System.out.println(data.get("text"));
+                }
+                case "kicked" -> {
+                    joined = false;
+                    System.out.println(data.get("text"));
+                    System.out.println("Enter username to rejoin:");
                 }
                 case "typing", "pong" -> {
                 }
@@ -364,9 +376,34 @@ public final class ChatClient implements WebSocket.Listener {
         return result;
     }
 
-    private void printUsers(Object users) {
+    private void printUsers(Object users, Object rawRoles, Object rawMuted) {
         if (users instanceof List<?> list) {
-            String names = String.join(", ", list.stream().map(String::valueOf).toList());
+            Map<String, String> roles = new LinkedHashMap<>();
+            if (rawRoles instanceof Map<?, ?> roleMap) {
+                roleMap.forEach((name, userRole) -> roles.put(String.valueOf(name), String.valueOf(userRole)));
+            }
+            roles.entrySet().stream()
+                    .filter(entry -> Username.same(entry.getKey(), me))
+                    .map(Map.Entry::getValue)
+                    .findFirst()
+                    .ifPresent(value -> role = value);
+            Set<String> muted = rawMuted instanceof List<?> mutedList
+                    ? mutedList.stream().map(String::valueOf).collect(java.util.stream.Collectors.toSet())
+                    : Set.of();
+            String names = String.join(", ", list.stream().map(value -> {
+                String name = String.valueOf(value);
+                String userRole = roles.entrySet().stream()
+                        .filter(entry -> Username.same(entry.getKey(), name))
+                        .map(Map.Entry::getValue)
+                        .findFirst().orElse("member");
+                String status = "owner".equals(userRole) || "moderator".equals(userRole)
+                        ? " (" + userRole + ")"
+                        : "";
+                if (muted.stream().anyMatch(user -> Username.same(user, name))) {
+                    status += " (muted)";
+                }
+                return name + status;
+            }).toList());
             System.out.println("Online in #" + currentRoom + ": " + (names.isEmpty() ? "(none)" : names));
         }
     }
@@ -496,6 +533,14 @@ public final class ChatClient implements WebSocket.Listener {
                     System.out.println("Usage: /react <id> <emoji>");
                 } else {
                     send(Map.of("type", "react", "id", parts[1], "emoji", parts[2]));
+                }
+            }
+            case "/kick", "/mute", "/unmute", "/promote", "/demote" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    System.out.println("Usage: " + parts[0] + " <user>");
+                } else {
+                    String type = parts[0].substring(1).toLowerCase();
+                    send(Map.of("type", type, "to", parts[1]));
                 }
             }
             default -> System.out.println("Unknown command. Type /help.");
