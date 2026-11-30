@@ -40,9 +40,15 @@ CLI commands:
 - `/join <room>` — switch or create another channel
 - `/room` — view current room
 - `/msg <user> <text>` — send private whisper
+- `/reply <id> <text>` — reply to a recent message; replies to whispers stay private
+- `/edit <id> <text>` — edit one of your messages
+- `/delete <id>` — delete one of your messages
+- `/react <id> <emoji>` — toggle a reaction on a message
 - `/users` — list users in current room
 - `/help` — display commands
 - `/quit` — disconnect
+
+Message IDs are shown alongside messages; use the full ID with these commands.
 
 Use another port if 8080 is taken:
 

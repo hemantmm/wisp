@@ -19,8 +19,10 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
@@ -31,6 +33,10 @@ public final class ChatClient implements WebSocket.Listener {
             Commands:
               <message>            broadcast to everyone in room
               /msg <user> <text>   private message
+              /reply <id> <text>   reply to a message (use its full ID)
+              /edit <id> <text>    edit one of your messages
+              /delete <id>         delete one of your messages
+              /react <id> <emoji>  toggle a reaction
               /join <room>         switch or create room
               /room                show current room
               /users               list online users in room
@@ -40,6 +46,8 @@ public final class ChatClient implements WebSocket.Listener {
     private final ObjectMapper mapper = new ObjectMapper();
     private final StringBuilder fragments = new StringBuilder();
     private final CountDownLatch closed = new CountDownLatch(1);
+    private final Map<String, Map<String, Object>> recentMessages = new LinkedHashMap<>();
+    private final Set<String> seenMessageIds = new LinkedHashSet<>();
     private volatile WebSocket webSocket;
     private volatile boolean joined;
     private volatile String me = "";
@@ -179,34 +187,38 @@ public final class ChatClient implements WebSocket.Listener {
                     me = String.valueOf(data.get("username"));
                     currentRoom = String.valueOf(data.getOrDefault("room", currentRoom));
                     System.out.println("Welcome, " + me + " to #" + currentRoom + ". Type /help for commands.");
+                    recentMessages.clear();
+                    seenMessageIds.clear();
                     if (data.get("expiresAt") != null) {
                         System.out.println("This room ends at " + data.get("expiresAt") + ".");
                     } else if ("last".equals(String.valueOf(data.get("lifetime")))) {
                         System.out.println("This room ends when the last person leaves.");
                     }
                     printUsers(data.get("users"));
+                    if (data.get("history") instanceof List<?> history && !history.isEmpty()) {
+                        System.out.println("Recent messages in #" + currentRoom + ":");
+                        for (Object item : history) {
+                            if (item instanceof Map<?, ?> message) {
+                                Map<String, Object> typedMessage = stringMap(message);
+                                printMessage(typedMessage, "");
+                                noteSeen(typedMessage);
+                            }
+                        }
+                    }
                 }
                 case "users" -> printUsers(data.get("users"));
                 case "system" -> System.out.println("* " + data.get("text"));
-                case "chat" -> System.out.println(
-                        "[" + data.get("from") + "] " + data.get("text") + formatTime(data.get("time")));
+                case "chat" -> {
+                    printMessage(data, "");
+                    noteSeen(data);
+                }
                 case "pm" -> {
-                    String from = String.valueOf(data.get("from"));
-                    String to = String.valueOf(data.get("to"));
-                    String text = String.valueOf(data.get("text"));
-                    String when = formatTime(data.get("time"));
-                    if (from.equals(me)) {
-                        System.out.println("[PM to " + to + "] " + text + when);
-                    } else {
-                        System.out.println("[PM from " + from + "] " + text + when);
-                    }
+                    printMessage(data, "");
+                    noteSeen(data);
                 }
                 case "update" -> {
-                    if (Boolean.TRUE.equals(data.get("deleted"))) {
-                        System.out.println("* " + data.get("from") + " deleted a message");
-                    } else if (Boolean.TRUE.equals(data.get("edited"))) {
-                        System.out.println("* " + data.get("from") + " edited: " + data.get("text"));
-                    }
+                    printMessage(data, "* Updated ");
+                    noteSeen(data);
                 }
                 case "ended" -> {
                     joined = false;
@@ -240,6 +252,116 @@ public final class ChatClient implements WebSocket.Listener {
         } catch (Exception e) {
             return "";
         }
+    }
+
+    private void printMessage(Map<String, Object> data, String prefix) {
+        remember(data);
+        String from = String.valueOf(data.getOrDefault("from", "unknown"));
+        String kind = String.valueOf(data.getOrDefault("messageType", data.getOrDefault("type", "")));
+        String id = String.valueOf(data.getOrDefault("id", ""));
+        String label = "pm".equals(kind)
+                ? Username.same(from, me)
+                    ? "[PM to " + data.get("to") + "] "
+                    : "[PM from " + from + "] "
+                : "[" + from + "] ";
+        String text = Boolean.TRUE.equals(data.get("deleted"))
+                ? "This message was deleted"
+                : String.valueOf(data.getOrDefault("text", ""));
+        String messageId = id.isBlank() ? "" : "[" + id + "] ";
+        String edited = Boolean.TRUE.equals(data.get("edited")) && !Boolean.TRUE.equals(data.get("deleted"))
+                ? " (edited)"
+                : "";
+        System.out.println(prefix + messageId + label + text + edited + formatTime(data.get("time")));
+
+        if (data.get("reply") instanceof Map<?, ?> reply) {
+            System.out.println("  Reply to " + reply.get("from") + ": " + reply.get("text"));
+        }
+        if (!Boolean.TRUE.equals(data.get("deleted"))) {
+            boolean hasReactions = printReactions(data.get("reactions"));
+            if (!prefix.isEmpty() && !hasReactions) {
+                System.out.println("  Reactions: none");
+            }
+        }
+        printSeen(data.get("seen"), from);
+    }
+
+    private boolean printReactions(Object rawReactions) {
+        if (!(rawReactions instanceof Map<?, ?> reactions) || reactions.isEmpty()) {
+            return false;
+        }
+        StringBuilder summary = new StringBuilder("  Reactions: ");
+        boolean first = true;
+        for (Map.Entry<?, ?> entry : reactions.entrySet()) {
+            if (!(entry.getValue() instanceof List<?> people) || people.isEmpty()) {
+                continue;
+            }
+            if (!first) {
+                summary.append(", ");
+            }
+            first = false;
+            summary.append(entry.getKey()).append(" (").append(String.join(", ",
+                    people.stream().map(String::valueOf).toList())).append(")");
+        }
+        if (!first) {
+            System.out.println(summary);
+        }
+        return !first;
+    }
+
+    private void printSeen(Object rawSeen, String author) {
+        if (rawSeen instanceof List<?> seen) {
+            List<String> readers = seen.stream().map(String::valueOf)
+                    .filter(name -> !Username.same(name, author)).toList();
+            if (!readers.isEmpty()) {
+                System.out.println("  Seen by " + String.join(", ", readers));
+            }
+        }
+    }
+
+    private void remember(Map<String, Object> message) {
+        Object rawId = message.get("id");
+        if (!(rawId instanceof String id) || id.isBlank()) {
+            return;
+        }
+        Map<String, Object> snapshot = new LinkedHashMap<>(message);
+        if (snapshot.containsKey("messageType")) {
+            snapshot.put("type", snapshot.get("messageType"));
+        }
+        recentMessages.put(id, snapshot);
+        while (recentMessages.size() > MessageGuard.HISTORY_LIMIT) {
+            String oldest = recentMessages.keySet().iterator().next();
+            recentMessages.remove(oldest);
+        }
+    }
+
+    private void noteSeen(Map<String, Object> message) throws Exception {
+        Object rawId = message.get("id");
+        if (!(rawId instanceof String id) || id.isBlank()
+                || Boolean.TRUE.equals(message.get("deleted"))
+                || Username.same(String.valueOf(message.get("from")), me)
+                || seenByMe(message.get("seen"))) {
+            return;
+        }
+        if (!seenMessageIds.add(id)) {
+            return;
+        }
+        while (seenMessageIds.size() > MessageGuard.HISTORY_LIMIT) {
+            seenMessageIds.remove(seenMessageIds.iterator().next());
+        }
+        send(Map.of("type", "seen", "ids", List.of(id)));
+    }
+
+    private boolean seenByMe(Object rawSeen) {
+        return rawSeen instanceof List<?> seen
+                && seen.stream().anyMatch(name -> Username.same(String.valueOf(name), me));
+    }
+
+    private static Map<String, Object> stringMap(Map<?, ?> source) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : source.entrySet()) {
+            result.put(String.valueOf(entry.getKey()), entry.getValue());
+        }
+        return result;
     }
 
     private void printUsers(Object users) {
@@ -331,6 +453,49 @@ public final class ChatClient implements WebSocket.Listener {
                     payload.put("to", parts[1]);
                     payload.put("text", parts[2]);
                     send(payload);
+                }
+            }
+            case "/reply" -> {
+                if (parts.length < 3 || parts[1].isBlank() || parts[2].isBlank()) {
+                    System.out.println("Usage: /reply <id> <text>");
+                } else {
+                    Map<String, Object> original = recentMessages.get(parts[1]);
+                    if (original == null) {
+                        System.out.println("Message not found. Use the full ID shown with a recent message.");
+                    } else if (parts[2].length() > MessageGuard.MAX_TEXT) {
+                        System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
+                    } else if ("pm".equals(original.get("type"))) {
+                        String from = String.valueOf(original.get("from"));
+                        String recipient = Username.same(from, me)
+                                ? String.valueOf(original.get("to"))
+                                : from;
+                        send(Map.of("type", "pm", "to", recipient, "text", parts[2], "replyTo", parts[1]));
+                    } else {
+                        send(Map.of("type", "chat", "text", parts[2], "replyTo", parts[1]));
+                    }
+                }
+            }
+            case "/edit" -> {
+                if (parts.length < 3 || parts[1].isBlank() || parts[2].isBlank()) {
+                    System.out.println("Usage: /edit <id> <text>");
+                } else if (parts[2].length() > MessageGuard.MAX_TEXT) {
+                    System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
+                } else {
+                    send(Map.of("type", "edit", "id", parts[1], "text", parts[2]));
+                }
+            }
+            case "/delete" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    System.out.println("Usage: /delete <id>");
+                } else {
+                    send(Map.of("type", "delete", "id", parts[1]));
+                }
+            }
+            case "/react" -> {
+                if (parts.length < 3 || parts[1].isBlank() || parts[2].isBlank()) {
+                    System.out.println("Usage: /react <id> <emoji>");
+                } else {
+                    send(Map.of("type", "react", "id", parts[1], "emoji", parts[2]));
                 }
             }
             default -> System.out.println("Unknown command. Type /help.");
