@@ -36,7 +36,7 @@ public final class RoomManager {
 
     public List<Map<String, Object>> listActiveRooms() {
         return rooms.values().stream()
-                .filter(Room::isOpen)
+                .filter(room -> room.isOpen() && !room.isPrivate())
                 .map(Room::summary)
                 .sorted(Comparator.comparing(m -> String.valueOf(m.get("room"))))
                 .toList();

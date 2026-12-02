@@ -15,6 +15,7 @@ public final class RoomTest {
         testRoomOpenAndLifetime();
         testRoomHistoryIsolation();
         testRoomModeration();
+        testPrivateRoomAccess();
         testLastPersonLeavesClosesRoom();
         testMultiRoomManager();
         System.out.println("All verification tests passed successfully!");
@@ -114,6 +115,82 @@ public final class RoomTest {
             check(!room.isMuted("mod"), "Room end clears mute state");
             check("member".equals(room.roleOf("othermod")), "Room end clears moderator roles");
             System.out.println("✓ Room moderation checks passed");
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    private static void testPrivateRoomAccess() {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Room invalidPasswordRoom = new Room("invalid-password", scheduler, null);
+            check(!invalidPasswordRoom.open("owner", "1h", true, "short"),
+                    "Private room creation must reject short passwords");
+            check(!invalidPasswordRoom.isOpen(), "Invalid private-room password must not open the room");
+
+            Room room = new Room("private-room", scheduler, null);
+            ChatConnection ownerConnection = payload -> {};
+            ChatConnection memberConnection = payload -> {};
+            room.registry().claim("owner", "token-owner-123", ownerConnection);
+            room.registry().claim("member", "token-member-123", memberConnection);
+            check(room.open("owner", "1h"), "Public room should open");
+            check(room.configurePrivacy("owner", true, "correct horse battery"), "Owner can make room private");
+            check(room.isPrivate(), "Room should report private");
+            check(room.hasPassword(), "Room password should be configured");
+            check(!room.roomFields().containsKey("password"), "Room status must not expose the password");
+
+            check(room.canJoin("member", "token-member-123", null, null),
+                    "Users present when privacy is enabled should keep access");
+            check(!room.canJoin("stranger", "token-stranger-123", null, null),
+                    "Room names alone must not grant access");
+            check(!room.canJoin("stranger", "token-stranger-123", null, "wrong password"),
+                    "Wrong password must be rejected");
+            check(room.canJoin("stranger", "token-stranger-123", null, "correct horse battery"),
+                    "Correct password should grant access");
+            room.registry().claim("stranger", "token-stranger-123", memberConnection);
+            room.authorize("stranger");
+            check(room.canJoin("stranger", "token-stranger-123", null, null),
+                    "Authorized users can reconnect without credentials using their device token");
+            check(!room.canJoin("stranger", "different-token-123", null, null),
+                    "Authorized username with a different device token must not bypass access");
+
+            String invite = room.createInvite("owner");
+            check(invite != null && invite.length() >= 40, "Owner should be able to create a strong invite");
+            check(room.canJoin("invitee", "token-invitee-123", invite, null),
+                    "Active invite grants access");
+            check(!room.revokeInvite("member", invite), "Non-owner cannot revoke invites");
+            check(room.revokeInvite("owner", invite), "Owner can revoke invite");
+            check(!room.canJoin("newinvitee", "token-newinvitee-123", invite, null),
+                    "Revoked invite must no longer grant access");
+            check(room.invitesFor("member").isEmpty(), "Non-owner cannot list invites");
+
+            check(!room.configurePrivacy("owner", true, "short"), "Short passwords must be rejected");
+            check(room.hasPassword(), "Rejected password update must not alter room state");
+            check(!room.configurePrivacy("member", false, null), "Only owner can change room privacy");
+            check(room.configurePrivacy("owner", false, null), "Owner can make room public");
+            check(!room.isPrivate() && !room.hasPassword(), "Making room public clears its password");
+            room.endRoom(false);
+            check(room.invitesFor("owner").isEmpty(), "Ending room clears invite tokens");
+
+            Room inviteOnly = new Room("invite-only", scheduler, null);
+            inviteOnly.registry().claim("owner", "token-owner-456", ownerConnection);
+            check(inviteOnly.open("owner", "1h", true, ""), "Private invite-only room should open");
+            String onlyInvite = inviteOnly.createInvite("owner");
+            check(!inviteOnly.canJoin("stranger", "token-stranger-456", null, null),
+                    "Invite-only room rejects joins without an invite");
+            check(inviteOnly.canJoin("stranger", "token-stranger-456", onlyInvite, null),
+                    "Invite-only room accepts active invite");
+
+            RoomManager manager = new RoomManager(scheduler);
+            Room listed = manager.getOrCreate("listed");
+            Room hidden = manager.getOrCreate("hidden");
+            listed.open("listed-owner", "1h");
+            hidden.open("hidden-owner", "1h");
+            hidden.configurePrivacy("hidden-owner", true, "");
+            check(manager.listActiveRooms().size() == 1
+                            && "listed".equals(manager.listActiveRooms().get(0).get("room")),
+                    "Private rooms should not appear in public room listings");
+            System.out.println("✓ Private room access checks passed");
         } finally {
             scheduler.shutdownNow();
         }

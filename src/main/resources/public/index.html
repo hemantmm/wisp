@@ -32,7 +32,11 @@
           <label><input type="radio" name="lifetime" value="1h" checked> 1 hour</label>
           <label><input type="radio" name="lifetime" value="24h"> 24 hours</label>
           <label><input type="radio" name="lifetime" value="last"> When the last person leaves</label>
+          <label><input id="make-private" type="checkbox"> Private room (invite or password required)</label>
         </fieldset>
+        <label id="join-password-wrap" for="join-password" hidden>Room password
+          <input id="join-password" type="password" maxlength="128" autocomplete="current-password">
+        </label>
         <p id="room-status" class="lede" hidden></p>
         <button type="submit" id="join-submit">Join the room</button>
       </form>
@@ -59,6 +63,17 @@
           <span class="hash-mark">#</span>
           <span id="sidebar-room-name">general</span>
         </div>
+      </div>
+
+      <div id="room-access" class="sidebar-section" hidden>
+        <span class="aside-label">Room access</span>
+        <div class="room-access-controls">
+          <button type="button" id="privacy-toggle" class="text-btn">Make private</button>
+          <button type="button" id="change-password" class="text-btn" hidden>Change password</button>
+          <button type="button" id="create-invite" class="text-btn" hidden>Create invite link</button>
+          <button type="button" id="refresh-invites" class="text-btn" hidden>Manage invites</button>
+        </div>
+        <ul id="invite-list" class="invite-list"></ul>
       </div>
 
       <div class="sidebar-section">

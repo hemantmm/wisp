@@ -1,7 +1,11 @@
 package com.tcpchat;
 
 import java.time.Instant;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -13,10 +17,16 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 
 public final class Room {
     public static final String DEFAULT_ROOM = "general";
     private static final Pattern ROOM_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,30}$");
+    private static final int PASSWORD_ITERATIONS = 120_000;
+    private static final int PASSWORD_BYTES = 32;
+    private static final int MAX_ACTIVE_INVITES = 100;
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     private final String name;
     private final ClientRegistry registry = new ClientRegistry();
@@ -26,10 +36,15 @@ public final class Room {
     private final Object lock = new Object();
     private final Set<String> moderators = new LinkedHashSet<>();
     private final Set<String> mutedUsers = new LinkedHashSet<>();
+    private final Set<String> authorizedUsers = new LinkedHashSet<>();
+    private final Set<String> inviteTokens = new LinkedHashSet<>();
 
     private String lifetime;
     private Instant expiresAt;
     private String creator;
+    private boolean privateRoom;
+    private byte[] passwordSalt;
+    private byte[] passwordHash;
     private ScheduledFuture<?> expiryTask;
 
     public Room(String name, ScheduledExecutorService scheduler, Consumer<Room> onClosed) {
@@ -154,18 +169,29 @@ public final class Room {
     }
 
     public boolean open(String displayName, String requestedLifetime) {
+        return open(displayName, requestedLifetime, false, "");
+    }
+
+    public boolean open(String displayName, String requestedLifetime, boolean privateRoom, String password) {
         synchronized (lock) {
             if (lifetime != null) {
                 return true;
             }
             String choice = normalizeLifetime(requestedLifetime);
-            if (choice == null) {
+            if (choice == null || !validPassword(password)) {
                 return false;
             }
             lifetime = choice;
             creator = displayName;
+            this.privateRoom = privateRoom;
+            setPasswordLocked(privateRoom ? password : "");
             moderators.clear();
             mutedUsers.clear();
+            authorizedUsers.clear();
+            inviteTokens.clear();
+            if (privateRoom) {
+                authorizedUsers.add(Username.key(displayName));
+            }
             expiresAt = null;
             if (expiryTask != null) {
                 expiryTask.cancel(false);
@@ -177,6 +203,92 @@ public final class Room {
                 expiryTask = scheduler.schedule(() -> endRoom(true), millis, TimeUnit.MILLISECONDS);
             }
             return true;
+        }
+    }
+
+    public boolean isPrivate() {
+        synchronized (lock) {
+            return privateRoom;
+        }
+    }
+
+    public boolean hasPassword() {
+        synchronized (lock) {
+            return passwordHash != null;
+        }
+    }
+
+    public boolean configurePrivacy(String actor, boolean makePrivate, String password) {
+        synchronized (lock) {
+            if (!Username.same(creator, actor) || lifetime == null) {
+                return false;
+            }
+            if (makePrivate && password != null && !validPassword(password)) {
+                return false;
+            }
+            if (!makePrivate) {
+                privateRoom = false;
+                passwordSalt = null;
+                passwordHash = null;
+                authorizedUsers.clear();
+                inviteTokens.clear();
+                return true;
+            }
+            if (!privateRoom) {
+                authorizedUsers.addAll(registry.knownUsernames().stream().map(Username::key).toList());
+                privateRoom = true;
+            }
+            if (password != null) {
+                setPasswordLocked(password);
+            }
+            return true;
+        }
+    }
+
+    public boolean canJoin(String username, String deviceToken, String invite, String password) {
+        synchronized (lock) {
+            if (!privateRoom) {
+                return true;
+            }
+            if (authorizedUsers.contains(Username.key(username))
+                    && registry.matchesToken(username, deviceToken)) {
+                return true;
+            }
+            return (invite != null && inviteTokens.contains(invite))
+                    || (passwordHash != null && passwordMatches(password));
+        }
+    }
+
+    public void authorize(String username) {
+        synchronized (lock) {
+            if (privateRoom) {
+                authorizedUsers.add(Username.key(username));
+            }
+        }
+    }
+
+    public String createInvite(String actor) {
+        synchronized (lock) {
+            if (!Username.same(creator, actor) || !privateRoom || inviteTokens.size() >= MAX_ACTIVE_INVITES) {
+                return null;
+            }
+            byte[] token = new byte[32];
+            RANDOM.nextBytes(token);
+            String invite = Base64.getUrlEncoder().withoutPadding().encodeToString(token);
+            inviteTokens.add(invite);
+            return invite;
+        }
+    }
+
+    public boolean revokeInvite(String actor, String invite) {
+        synchronized (lock) {
+            return Username.same(creator, actor) && privateRoom && inviteTokens.remove(invite);
+        }
+    }
+
+    public List<String> invitesFor(String actor) {
+        synchronized (lock) {
+            return Username.same(creator, actor) && privateRoom ? List.copyOf(inviteTokens) : List.of();
         }
     }
 
@@ -206,6 +318,8 @@ public final class Room {
             }
             body.put("lifetime", lifetime);
             body.put("creator", creator);
+            body.put("private", privateRoom);
+            body.put("hasPassword", passwordHash != null);
             if (expiresAt != null) {
                 body.put("expiresAt", expiresAt.toString());
             }
@@ -219,6 +333,7 @@ public final class Room {
             map.put("room", name);
             map.put("open", lifetime != null);
             map.put("users", registry.usernames().size());
+            map.put("private", privateRoom);
             if (lifetime != null) {
                 map.put("lifetime", lifetime);
                 if (expiresAt != null) {
@@ -252,8 +367,13 @@ public final class Room {
             lifetime = null;
             expiresAt = null;
             creator = null;
+            privateRoom = false;
+            passwordSalt = null;
+            passwordHash = null;
             moderators.clear();
             mutedUsers.clear();
+            authorizedUsers.clear();
+            inviteTokens.clear();
             if (expiryTask != null) {
                 expiryTask.cancel(false);
                 expiryTask = null;
@@ -302,5 +422,42 @@ public final class Room {
             return "owner";
         }
         return moderators.contains(Username.key(username)) ? "moderator" : "member";
+    }
+
+    private static boolean validPassword(String password) {
+        return password == null || password.isEmpty() || password.length() >= 8 && password.length() <= 128;
+    }
+
+    private void setPasswordLocked(String password) {
+        if (password == null || password.isEmpty()) {
+            passwordSalt = null;
+            passwordHash = null;
+            return;
+        }
+
+        passwordSalt = new byte[16];
+        RANDOM.nextBytes(passwordSalt);
+        passwordHash = hashPassword(password, passwordSalt);
+    }
+
+    private boolean passwordMatches(String password) {
+        if (password == null || password.length() < 8 || password.length() > 128
+                || passwordSalt == null || passwordHash == null) {
+            return false;
+        }
+        return MessageDigest.isEqual(passwordHash, hashPassword(password, passwordSalt));
+    }
+
+    private static byte[] hashPassword(String password, byte[] salt) {
+        PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, PASSWORD_ITERATIONS, PASSWORD_BYTES * 8);
+        try {
+            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                    .generateSecret(spec)
+                    .getEncoded();
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("Unable to hash room password.", e);
+        } finally {
+            spec.clearPassword();
+        }
     }
 }

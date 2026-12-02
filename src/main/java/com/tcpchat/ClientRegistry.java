@@ -57,6 +57,14 @@ final class ClientRegistry {
         return Username.isValid(username) && identities.containsKey(Username.key(username));
     }
 
+    boolean matchesToken(String username, String token) {
+        if (!Username.isValid(username) || !Username.isValidToken(token)) {
+            return false;
+        }
+        Identity identity = identities.get(Username.key(username));
+        return identity != null && identity.token.equals(token);
+    }
+
     boolean isOnline(String username) {
         if (!Username.isValid(username)) {
             return false;

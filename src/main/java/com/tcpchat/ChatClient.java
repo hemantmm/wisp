@@ -42,7 +42,13 @@ public final class ChatClient implements WebSocket.Listener {
               /unmute <user>       remove a user's mute
               /promote <user>      make a user a moderator (owner only)
               /demote <user>       remove a moderator role (owner only)
+              /private [password]  make this room invite-only (owner only)
+              /public              allow anyone to join (owner only)
+              /invite               create a private-room invite link (owner only)
+              /invites              list active invite links (owner only)
+              /revokeinvite <token> revoke a private-room invite link (owner only)
               /join <room>         switch or create room
+              /access <credential> join a private room with an invite token or password
               /room                show current room
               /users               list online users in room
               /help                show this help
@@ -53,14 +59,23 @@ public final class ChatClient implements WebSocket.Listener {
     private final CountDownLatch closed = new CountDownLatch(1);
     private final Map<String, Map<String, Object>> recentMessages = new LinkedHashMap<>();
     private final Set<String> seenMessageIds = new LinkedHashSet<>();
+    private final URI serverUri;
     private volatile WebSocket webSocket;
     private volatile boolean joined;
     private volatile String me = "";
     private volatile String role = "member";
     private volatile String currentRoom;
+    private volatile String pendingUsername = "";
+    private volatile String privateAccess = "";
+    private volatile boolean privateRoom;
 
     public ChatClient(String initialRoom) {
+        this(initialRoom, URI.create("ws://localhost:" + WebChatServer.DEFAULT_PORT + "/ws"));
+    }
+
+    public ChatClient(String initialRoom, URI serverUri) {
         this.currentRoom = initialRoom != null ? initialRoom : Room.DEFAULT_ROOM;
+        this.serverUri = serverUri;
     }
 
     public static void main(String[] args) throws Exception {
@@ -71,7 +86,7 @@ public final class ChatClient implements WebSocket.Listener {
         System.out.println(HELP_TEXT);
         System.out.println();
 
-        ChatClient client = new ChatClient(initialRoom);
+        ChatClient client = new ChatClient(initialRoom, uri);
         String origin = ("wss".equals(uri.getScheme()) ? "https" : "http")
                 + "://" + uri.getHost()
                 + (uri.getPort() == -1 ? "" : ":" + uri.getPort());
@@ -193,6 +208,9 @@ public final class ChatClient implements WebSocket.Listener {
                     me = String.valueOf(data.get("username"));
                     currentRoom = String.valueOf(data.getOrDefault("room", currentRoom));
                     role = String.valueOf(data.getOrDefault("role", "member"));
+                    privateRoom = Boolean.TRUE.equals(data.get("private"));
+                    pendingUsername = me;
+                    privateAccess = "";
                     System.out.println("Welcome, " + me + " to #" + currentRoom + " (" + role + "). Type /help for commands.");
                     recentMessages.clear();
                     seenMessageIds.clear();
@@ -200,6 +218,9 @@ public final class ChatClient implements WebSocket.Listener {
                         System.out.println("This room ends at " + data.get("expiresAt") + ".");
                     } else if ("last".equals(String.valueOf(data.get("lifetime")))) {
                         System.out.println("This room ends when the last person leaves.");
+                    }
+                    if (privateRoom) {
+                        System.out.println("This is a private room; new members need an invite or password.");
                     }
                     printUsers(data.get("users"), data.get("roles"), data.get("mutedUsers"));
                     if (data.get("history") instanceof List<?> history && !history.isEmpty()) {
@@ -236,12 +257,23 @@ public final class ChatClient implements WebSocket.Listener {
                     System.out.println(data.get("text"));
                     System.out.println("Enter username to rejoin:");
                 }
+                case "privacy" -> {
+                    privateRoom = Boolean.TRUE.equals(data.get("private"));
+                    System.out.println(privateRoom
+                            ? "This room is now private; invite or password required for new members."
+                            : "This room is now public.");
+                }
+                case "invite-created" -> System.out.println("Invite link (share it carefully): " + inviteUrl(data.get("invite")));
+                case "invites" -> printInvites(data.get("invites"));
+                case "invite-revoked" -> System.out.println("Invite link revoked.");
                 case "typing", "pong" -> {
                 }
                 case "error" -> {
                     System.out.println(data.get("text"));
                     if (!joined) {
-                        System.out.println("Enter username:");
+                        System.out.println(pendingUsername.isBlank()
+                                ? "Enter username:"
+                                : "Enter /access <invite token or password> to try again, or enter a username.");
                         System.out.flush();
                     }
                 }
@@ -417,18 +449,26 @@ public final class ChatClient implements WebSocket.Listener {
                 break;
             }
             if (!joined) {
+                if (line.startsWith("/access ")) {
+                    String credential = line.substring("/access ".length()).trim();
+                    if (credential.isEmpty() || pendingUsername.isBlank()) {
+                        System.out.println("Usage: /access <invite token or password>");
+                        continue;
+                    }
+                    privateAccess = credential;
+                    send(joinPayload(currentRoom, pendingUsername, privateAccess));
+                    continue;
+                }
                 String username = line.trim();
                 if (!Username.isValid(username)) {
                     System.out.println("Use 1–20 letters, digits, or underscores.");
-                    System.out.println("Enter username:");
+                    System.out.println(pendingUsername.isBlank()
+                            ? "Enter username:"
+                            : "Enter /access <invite token or password> to try again, or enter a username.");
                     continue;
                 }
-                Map<String, Object> join = new LinkedHashMap<>();
-                join.put("type", "join");
-                join.put("room", currentRoom);
-                join.put("username", username);
-                join.put("token", deviceToken());
-                send(join);
+                pendingUsername = username;
+                send(joinPayload(currentRoom, pendingUsername, privateAccess));
                 continue;
             }
             if (line.isEmpty()) {
@@ -469,14 +509,40 @@ public final class ChatClient implements WebSocket.Listener {
                         System.out.println("Invalid room name. Use 1–30 letters, digits, dashes, or underscores.");
                     } else {
                         currentRoom = target;
-                        Map<String, Object> join = new LinkedHashMap<>();
-                        join.put("type", "join");
-                        join.put("room", currentRoom);
-                        join.put("username", me);
-                        join.put("token", deviceToken());
-                        send(join);
+                        privateAccess = parts.length > 2 ? parts[2] : "";
+                        send(joinPayload(currentRoom, me, privateAccess));
                         System.out.println("Switching to #" + currentRoom + "…");
                     }
+                }
+            }
+            case "/access" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    System.out.println("Usage: /access <invite token or password>");
+                } else {
+                    privateAccess = line.substring(line.indexOf(' ') + 1).trim();
+                    send(joinPayload(currentRoom, me, privateAccess));
+                }
+            }
+            case "/private" -> {
+                String password = parts.length > 1 ? line.substring(line.indexOf(' ') + 1).trim() : "";
+                if (!password.isEmpty() && (password.length() < 8 || password.length() > 128)) {
+                    System.out.println("Room passwords must be 8–128 characters.");
+                } else {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("type", "privacy");
+                    payload.put("private", true);
+                    payload.put("password", password);
+                    send(payload);
+                }
+            }
+            case "/public" -> send(Map.of("type", "privacy", "private", false));
+            case "/invite" -> send(Map.of("type", "create-invite"));
+            case "/invites" -> send(Map.of("type", "list-invites"));
+            case "/revokeinvite" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    System.out.println("Usage: /revokeinvite <token>");
+                } else {
+                    send(Map.of("type", "revoke-invite", "invite", parts[1]));
                 }
             }
             case "/msg" -> {
@@ -550,6 +616,34 @@ public final class ChatClient implements WebSocket.Listener {
 
     private void send(Map<String, Object> payload) throws Exception {
         webSocket.sendText(mapper.writeValueAsString(payload), true);
+    }
+
+    private Map<String, Object> joinPayload(String room, String username, String credential) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("type", "join");
+        payload.put("room", room);
+        payload.put("username", username);
+        payload.put("token", deviceToken());
+        if (credential != null && !credential.isBlank()) {
+            payload.put("access", credential);
+        }
+        return payload;
+    }
+
+    private String inviteUrl(Object rawInvite) {
+        String scheme = "wss".equalsIgnoreCase(serverUri.getScheme()) ? "https" : "http";
+        String authority = serverUri.getHost() + (serverUri.getPort() < 0 ? "" : ":" + serverUri.getPort());
+        return scheme + "://" + authority + "/?invite=" + rawInvite + "#" + currentRoom;
+    }
+
+    private void printInvites(Object rawInvites) {
+        if (!(rawInvites instanceof List<?> invites) || invites.isEmpty()) {
+            System.out.println("No active invite links.");
+            return;
+        }
+        for (Object invite : invites) {
+            System.out.println(inviteUrl(invite));
+        }
     }
 
     private static String deviceToken() {

@@ -9,6 +9,7 @@ Lightweight, real-time web & terminal chat over WebSockets. Create multi-channel
 - **Dual Interface**: Full feature parity across modern browsers and terminal CLI clients.
 - **Whispers & Reactions**: Direct private messages (`pm`), quoted reply snapshots, and live emoji reactions.
 - **Room Moderation**: The room creator is its owner and can promote moderators. Owners can moderate any non-owner; moderators can moderate regular users. Kicks allow rejoining, mutes block posting, editing, and reactions until unmuted or room end, and moderation deletion applies to public messages.
+- **Private Rooms & Invites**: Owners can make rooms invite-only with an optional password, issue and revoke invite links, and keep current members when enabling privacy. Private rooms are excluded from public room listings.
 - **Configurable Lifetimes**: Choose 1 hour, 24 hours, or automatic teardown when the last person leaves.
 
 ## Run locally
@@ -39,6 +40,11 @@ java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient localhost 8080 engineer
 
 CLI commands:
 - `/join <room>` — switch or create another channel
+- `/join <room> <invite-or-password>` — join a private room using its invite or password
+- `/access <invite-or-password>` — retry a private-room join after entering your username
+- `/private [password]` / `/public` — make the current room private or public (owner only); passwords must be 8–128 characters
+- `/invite` — create an invite link for a private room (owner only)
+- `/invites` / `/revokeinvite <token>` — list or revoke invite links (owner only)
 - `/room` — view current room
 - `/msg <user> <text>` — send private whisper
 - `/reply <id> <text>` — reply to a recent message; replies to whispers stay private
@@ -53,6 +59,7 @@ CLI commands:
 - `/quit` — disconnect
 
 Message IDs are shown alongside messages; use the full ID with these commands.
+In the browser, mark a new room private when creating it, or use the owner-only Room access controls to change privacy and manage invite links. Anyone holding an invite link can join until it is revoked; share invite URLs carefully.
 
 Use another port if 8080 is taken:
 

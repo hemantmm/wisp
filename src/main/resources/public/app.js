@@ -34,6 +34,15 @@ const sidebarRoomName = document.getElementById("sidebar-room-name");
 const copyLinkBtn = document.getElementById("copy-link");
 const newRoomBtn = document.getElementById("new-room-btn");
 const activeRoomsList = document.getElementById("active-rooms");
+const makePrivateInput = document.getElementById("make-private");
+const joinPasswordWrap = document.getElementById("join-password-wrap");
+const joinPasswordInput = document.getElementById("join-password");
+const roomAccess = document.getElementById("room-access");
+const privacyToggle = document.getElementById("privacy-toggle");
+const changePasswordButton = document.getElementById("change-password");
+const createInviteButton = document.getElementById("create-invite");
+const refreshInvitesButton = document.getElementById("refresh-invites");
+const inviteList = document.getElementById("invite-list");
 
 const HEARTBEAT_MS = 2000;
 const NAME_KEY = "wisp.username";
@@ -68,6 +77,10 @@ const pendingSeen = new Set();
 let pendingLifetime = "1h";
 let joinOnOpen = false;
 let roomExpiresAt = null;
+let roomPrivate = false;
+let roomHasPassword = false;
+let pendingPrivateRoom = false;
+let pendingRoomPassword = "";
 let clockTimer;
 let roomOfferTimer;
 
@@ -85,6 +98,21 @@ function normalizeRoom(name) {
 function wsUrl() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   return `${proto}://${location.host}/ws`;
+}
+
+function joinPayload(room, username) {
+  const payload = {
+    type: "join",
+    room,
+    username,
+    token: deviceToken(),
+    lifetime: pendingLifetime
+  };
+  const invite = new URLSearchParams(location.search).get("invite");
+  if (invite) payload.invite = invite;
+  if (pendingRoomPassword) payload.password = pendingRoomPassword;
+  if (pendingPrivateRoom) payload.privateRoom = true;
+  return payload;
 }
 
 function startHeartbeat() {
@@ -112,7 +140,7 @@ function connect() {
     const name = lockedName() || me || pendingUsername;
     if (name && (stayInRoom || joinOnOpen)) {
       joinOnOpen = false;
-      send({ type: "join", room: currentRoom, username: name, token: deviceToken(), lifetime: pendingLifetime });
+      send(joinPayload(currentRoom, name));
     }
   });
   socket.addEventListener("message", (event) => {
@@ -175,10 +203,20 @@ function handle(data) {
       joined = true;
       me = data.username;
       myRole = data.role || "member";
+      roomPrivate = Boolean(data.private);
+      roomHasPassword = Boolean(data.hasPassword);
       currentRoom = data.room || currentRoom;
       location.hash = currentRoom;
+      const currentUrl = new URL(location.href);
+      if (currentUrl.searchParams.has("invite")) {
+        currentUrl.searchParams.delete("invite");
+        history.replaceState(null, "", currentUrl);
+      }
       stayInRoom = true;
       pendingUsername = data.username;
+      pendingPrivateRoom = false;
+      pendingRoomPassword = "";
+      joinPasswordInput.value = "";
       localStorage.setItem(NAME_KEY, me);
       stopRoomOffer();
       joinScreen.hidden = true;
@@ -190,6 +228,7 @@ function handle(data) {
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       messages.replaceChildren();
       applyRoom(data);
+      updateRoomAccessControls();
       if (!data.reconnected) {
         addSystem(`Welcome, ${me} to #${currentRoom}.`);
       }
@@ -219,6 +258,22 @@ function handle(data) {
       break;
     case "system":
       addSystem(data.text);
+      break;
+    case "privacy":
+      if (data.room && data.room !== currentRoom) break;
+      roomPrivate = Boolean(data.private);
+      roomHasPassword = Boolean(data.hasPassword);
+      updateRoomAccessControls();
+      refreshActiveRooms();
+      break;
+    case "invite-created":
+      if (data.room === currentRoom && data.invite) copyInviteLink(data.invite);
+      break;
+    case "invites":
+      if (data.room === currentRoom) renderInvites(data.invites || []);
+      break;
+    case "invite-revoked":
+      if (data.room === currentRoom) send({ type: "list-invites" });
       break;
     case "kicked":
       if (data.room && data.room !== currentRoom) break;
@@ -303,6 +358,50 @@ function renderUsers(users, roles = {}, muted = []) {
   }
 }
 
+function updateRoomAccessControls() {
+  roomAccess.hidden = myRole !== "owner";
+  privacyToggle.textContent = roomPrivate ? "Make public" : "Make private";
+  changePasswordButton.hidden = !roomPrivate;
+  createInviteButton.hidden = !roomPrivate;
+  refreshInvitesButton.hidden = !roomPrivate;
+  copyLinkBtn.hidden = roomPrivate;
+  if (!roomPrivate) inviteList.replaceChildren();
+}
+
+function inviteUrl(token) {
+  const url = new URL(location.origin);
+  url.searchParams.set("invite", token);
+  url.hash = currentRoom;
+  return url.toString();
+}
+
+async function copyInviteLink(token) {
+  const url = inviteUrl(token);
+  try {
+    await navigator.clipboard.writeText(url);
+    addSystem("Invite link copied. Anyone with it can join until it is revoked.");
+  } catch {
+    prompt("Copy this room invite link:", url);
+  }
+}
+
+function renderInvites(tokens) {
+  inviteList.replaceChildren();
+  for (const token of tokens) {
+    const item = document.createElement("li");
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.textContent = "Copy invite link";
+    copy.addEventListener("click", () => copyInviteLink(token));
+    const revoke = document.createElement("button");
+    revoke.type = "button";
+    revoke.textContent = "Revoke";
+    revoke.addEventListener("click", () => send({ type: "revoke-invite", invite: token }));
+    item.append(copy, revoke);
+    inviteList.append(item);
+  }
+}
+
 function addModerationControls(item, name, userRole, isMuted) {
   if (myRole !== "owner" && myRole !== "moderator") return;
   if (sameName(name, me)) return;
@@ -358,6 +457,9 @@ function switchRoom(rawTarget) {
   if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;
   document.title = `#${currentRoom} — Wisp`;
   whisperTo = null;
+  pendingPrivateRoom = false;
+  pendingRoomPassword = "";
+  joinPasswordInput.value = "";
 
   if (joined) {
     messages.replaceChildren();
@@ -693,16 +795,27 @@ async function refreshRoomOffer() {
     joinEyebrow.textContent = `Room #${currentRoom}`;
   }
   const saved = lockedName();
+  const invitePresent = Boolean(new URLSearchParams(location.search).get("invite"));
   if (room.open) {
+    joinSubmit.disabled = false;
     lifetimePicker.hidden = true;
     roomStatus.hidden = false;
-    roomStatus.textContent = room.lifetime === "last"
-      ? `Room #${currentRoom} is open. Messages disappear when the last person leaves.`
-      : `Room #${currentRoom} is open. It ends in ${formatRemaining(Date.parse(room.expiresAt) - Date.now())}.`;
+    const lifetimeText = room.lifetime === "last"
+      ? "Messages disappear when the last person leaves."
+      : `It ends in ${formatRemaining(Date.parse(room.expiresAt) - Date.now())}.`;
+    roomStatus.textContent = room.private
+      ? `Room #${currentRoom} is private. Join with an invite link or${room.hasPassword ? " enter the room password below." : " request an invite from the owner."}`
+      : `Room #${currentRoom} is open. ${lifetimeText}`;
+    joinPasswordWrap.hidden = !room.private;
     joinSubmit.textContent = saved ? `Continue as ${saved}` : "Join the room";
   } else {
-    lifetimePicker.hidden = false;
-    if (!roomStatus.textContent.startsWith("This room ended")) {
+    joinSubmit.disabled = invitePresent;
+    lifetimePicker.hidden = invitePresent;
+    joinPasswordWrap.hidden = true;
+    if (invitePresent) {
+      roomStatus.hidden = false;
+      roomStatus.textContent = "This invite link is invalid or the room has ended.";
+    } else if (!roomStatus.textContent.startsWith("This room ended")) {
       roomStatus.hidden = true;
     }
     joinSubmit.textContent = saved ? `Start #${currentRoom} as ${saved}` : `Start #${currentRoom}`;
@@ -804,6 +917,43 @@ function exitRoom() {
   showJoinScreen();
 }
 
+makePrivateInput.addEventListener("change", () => {
+  joinPasswordWrap.hidden = !makePrivateInput.checked;
+});
+
+privacyToggle.addEventListener("click", () => {
+  if (roomPrivate) {
+    if (confirm(`Make #${currentRoom} public? Anyone will be able to join.`)) {
+      send({ type: "privacy", private: false });
+    }
+    return;
+  }
+  if (!confirm(`Make #${currentRoom} private? Current members will keep access.`)) return;
+  const password = prompt("Optional room password (leave blank for invite-only):", "");
+  if (password === null) return;
+  if (password && (password.length < 8 || password.length > 128)) {
+    alert("Room passwords must be 8–128 characters.");
+    return;
+  }
+  send({ type: "privacy", private: true, password });
+});
+
+changePasswordButton.addEventListener("click", () => {
+  const promptText = roomHasPassword
+    ? "New room password (leave blank to remove the password):"
+    : "Optional room password (leave blank for invite-only):";
+  const password = prompt(promptText, "");
+  if (password === null) return;
+  if (password && (password.length < 8 || password.length > 128)) {
+    alert("Room passwords must be 8–128 characters.");
+    return;
+  }
+  send({ type: "privacy", private: true, password });
+});
+
+createInviteButton.addEventListener("click", () => send({ type: "create-invite" }));
+refreshInvitesButton.addEventListener("click", () => send({ type: "list-invites" }));
+
 peopleToggle.addEventListener("click", openPeople);
 onlinePill.addEventListener("click", openPeople);
 sidebarClose.addEventListener("click", closePeople);
@@ -841,6 +991,8 @@ if (roomInput) {
     const val = normalizeRoom(roomInput.value);
     if (val && val !== currentRoom) {
       currentRoom = val;
+      makePrivateInput.checked = false;
+      joinPasswordInput.value = "";
       location.hash = currentRoom;
       refreshRoomOffer();
     }
@@ -873,13 +1025,15 @@ joinForm.addEventListener("submit", (event) => {
     pendingUsername = saved;
   }
   pendingLifetime = selectedLifetime();
+  pendingPrivateRoom = !lifetimePicker.hidden && makePrivateInput.checked;
+  pendingRoomPassword = joinPasswordInput.value;
   joinOnOpen = true;
   me = pendingUsername;
   joinError.hidden = true;
   if (!socket || socket.readyState === WebSocket.CLOSED) {
     connect();
   } else if (socket.readyState === WebSocket.OPEN) {
-    send({ type: "join", room: currentRoom, username: pendingUsername, token: deviceToken(), lifetime: pendingLifetime });
+    send(joinPayload(currentRoom, pendingUsername));
   }
 });
 

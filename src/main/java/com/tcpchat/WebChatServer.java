@@ -120,7 +120,9 @@ public final class WebChatServer {
                     return;
                 }
                 join(ctx, stringify(incoming.get("room")), stringify(incoming.get("username")),
-                        stringify(incoming.get("token")), stringify(incoming.get("lifetime")));
+                        stringify(incoming.get("token")), stringify(incoming.get("lifetime")),
+                        Boolean.TRUE.equals(incoming.get("privateRoom")), stringify(incoming.get("password")),
+                        stringify(incoming.get("invite")), stringify(incoming.get("access")));
             } else {
                 send(ctx, error("Join with a username first."));
             }
@@ -133,7 +135,9 @@ public final class WebChatServer {
                 return;
             }
             join(ctx, stringify(incoming.get("room")), stringify(incoming.get("username")),
-                    stringify(incoming.get("token")), stringify(incoming.get("lifetime")));
+                    stringify(incoming.get("token")), stringify(incoming.get("lifetime")),
+                    Boolean.TRUE.equals(incoming.get("privateRoom")), stringify(incoming.get("password")),
+                    stringify(incoming.get("invite")), stringify(incoming.get("access")));
             return;
         }
 
@@ -153,13 +157,18 @@ public final class WebChatServer {
             case "unmute" -> setUserMuted(ctx, room, username, stringify(incoming.get("to")), false);
             case "promote" -> changeModerator(ctx, room, username, stringify(incoming.get("to")), true);
             case "demote" -> changeModerator(ctx, room, username, stringify(incoming.get("to")), false);
+            case "privacy" -> configurePrivacy(ctx, room, username, incoming);
+            case "create-invite" -> createInvite(ctx, room, username);
+            case "list-invites" -> listInvites(ctx, room, username);
+            case "revoke-invite" -> revokeInvite(ctx, room, username, stringify(incoming.get("invite")));
             case "users" -> send(ctx, room.usersPayload());
             case "leave" -> departNow(ctx);
             default -> send(ctx, error("Unknown message type."));
         }
     }
 
-    private void join(WsContext ctx, String rawRoom, String name, String token, String requestedLifetime) {
+    private void join(WsContext ctx, String rawRoom, String name, String token, String requestedLifetime,
+                      boolean privateRoom, String password, String invite, String access) {
         String username = name == null ? "" : name.trim();
         if (!Username.isValid(username)) {
             send(ctx, error("Use 1–20 letters, digits, or underscores."));
@@ -186,6 +195,30 @@ public final class WebChatServer {
             return;
         }
 
+        String suppliedPassword = incomingCredential(password, access);
+        String suppliedInvite = incomingCredential(invite, access);
+        synchronized (targetRoom) {
+            if (!targetRoom.isOpen() && suppliedInvite != null) {
+                send(ctx, error("This invite link is no longer valid."));
+                return;
+            }
+            joinRoom(ctx, targetRoom, username, token, requestedLifetime, privateRoom,
+                    suppliedPassword, suppliedInvite);
+        }
+    }
+
+    private void joinRoom(WsContext ctx, Room targetRoom, String username, String token, String requestedLifetime,
+                         boolean privateRoom, String password, String invite) {
+        if (targetRoom.isOpen() && !targetRoom.canJoin(username, token, invite, password)) {
+            send(ctx, error("This room is private. Join with a valid invite link or room password."));
+            return;
+        }
+        if (!targetRoom.isOpen() && privateRoom && password != null && !password.isEmpty()
+                && (password.length() < 8 || password.length() > 128)) {
+            send(ctx, error("Room passwords must be 8–128 characters."));
+            return;
+        }
+
         Session existingSession = sessions.get(ctx);
         if (existingSession != null) {
             if (existingSession.room() != targetRoom || !Username.same(existingSession.username(), username)) {
@@ -207,11 +240,12 @@ public final class WebChatServer {
         boolean reconnect = claim == ClientRegistry.Claim.RECLAIM;
         String displayName = targetRoom.registry().displayName(username);
 
-        if (!targetRoom.open(displayName, requestedLifetime)) {
+        if (!targetRoom.open(displayName, requestedLifetime, privateRoom, password)) {
             targetRoom.registry().disconnect(displayName, connection);
             send(ctx, error("Pick 1 hour, 24 hours, or when the last person leaves."));
             return;
         }
+        targetRoom.authorize(displayName);
 
         sessions.entrySet().removeIf(entry ->
                 entry.getValue().room() == targetRoom
@@ -236,6 +270,13 @@ public final class WebChatServer {
             targetRoom.registry().broadcast(system(displayName + " joined #" + targetRoom.name()));
         }
         targetRoom.registry().broadcast(targetRoom.usersPayload());
+    }
+
+    private static String incomingCredential(String specific, String shared) {
+        if (specific != null && !specific.isEmpty()) {
+            return specific;
+        }
+        return shared == null || shared.isEmpty() ? null : shared;
     }
 
     private void broadcastChat(WsContext ctx, Room room, String from, String text, String replyTo) {
@@ -481,6 +522,54 @@ public final class WebChatServer {
             return null;
         }
         return room.registry().displayName(target);
+    }
+
+    private void configurePrivacy(WsContext ctx, Room room, String username, Map<String, Object> incoming) {
+        if (!room.isOwner(username)) {
+            send(ctx, error("Only the room owner can change room privacy."));
+            return;
+        }
+        boolean makePrivate = Boolean.TRUE.equals(incoming.get("private"));
+        String password = incoming.containsKey("password") ? stringify(incoming.get("password")) : null;
+        if (!room.configurePrivacy(username, makePrivate, password)) {
+            send(ctx, error("Room passwords must be 8–128 characters."));
+            return;
+        }
+        Map<String, Object> changed = new LinkedHashMap<>();
+        changed.put("type", "privacy");
+        changed.put("room", room.name());
+        changed.put("private", room.isPrivate());
+        changed.put("hasPassword", room.hasPassword());
+        room.registry().broadcast(changed);
+        room.registry().broadcast(system(room.isPrivate()
+                ? "This room is now private. New members need an invite or password."
+                : "This room is now public."));
+    }
+
+    private void createInvite(WsContext ctx, Room room, String username) {
+        String invite = room.createInvite(username);
+        if (invite == null) {
+            send(ctx, error("Only the owner can create invites for a private room, up to 100 active links."));
+            return;
+        }
+        send(ctx, Map.of("type", "invite-created", "room", room.name(), "invite", invite));
+    }
+
+    private void listInvites(WsContext ctx, Room room, String username) {
+        if (!room.isOwner(username) || !room.isPrivate()) {
+            send(ctx, error("Only the owner can list invites for a private room."));
+            return;
+        }
+        send(ctx, Map.of("type", "invites", "room", room.name(), "invites", room.invitesFor(username)));
+    }
+
+    private void revokeInvite(WsContext ctx, Room room, String username, String invite) {
+        if (!room.revokeInvite(username, invite)) {
+            send(ctx, error("Only the owner can revoke an active invite."));
+            return;
+        }
+        send(ctx, Map.of("type", "invite-revoked", "room", room.name()));
+        room.registry().broadcast(system("An invite link was revoked by " + username + "."));
     }
 
     private void react(WsContext ctx, Room room, String username, String id, String emoji) {
