@@ -51,6 +51,7 @@ const USERNAME_PATTERN = /^[A-Za-z0-9_]{1,20}$/;
 const ROOM_PATTERN = /^[A-Za-z0-9_-]{1,30}$/;
 const MAX_TEXT = 2000;
 const REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
+const GROUP_WINDOW_MS = 2 * 60 * 1000;
 const URL_PATTERN = /https?:\/\/[^\s<]+/gi;
 
 let socket;
@@ -492,6 +493,48 @@ function messageKind(data) {
   return data.messageType || data.type;
 }
 
+function closeMessageToolbars(except = null) {
+  for (const open of messages.querySelectorAll("li.msg.toolbar-open, li.msg.picker-open")) {
+    if (open !== except) {
+      open.classList.remove("toolbar-open", "picker-open");
+    }
+  }
+}
+
+function parseTimeMs(iso) {
+  const ms = iso ? Date.parse(iso) : NaN;
+  return Number.isNaN(ms) ? Date.now() : ms;
+}
+
+function shouldGroupMessages(prev, curr) {
+  if (!prev || !curr) return false;
+  if (!prev.classList.contains("msg") || !curr.classList.contains("msg")) return false;
+  if (prev.dataset.deleted === "true" || curr.dataset.deleted === "true") return false;
+  if (!sameName(prev.dataset.from, curr.dataset.from)) return false;
+  if (prev.dataset.kind !== curr.dataset.kind) return false;
+  if (prev.dataset.peer !== curr.dataset.peer) return false;
+  const prevMs = Number(prev.dataset.timeMs);
+  const currMs = Number(curr.dataset.timeMs);
+  return Number.isFinite(prevMs) && Number.isFinite(currMs)
+    && currMs >= prevMs && currMs - prevMs <= GROUP_WINDOW_MS;
+}
+
+function refreshGroupingAround(item) {
+  if (!item) return;
+  const prev = item.previousElementSibling;
+  const next = item.nextElementSibling;
+  const groupWithPrev = shouldGroupMessages(prev, item);
+  item.classList.toggle("grouped", groupWithPrev);
+  if (prev && prev.classList.contains("msg")) {
+    prev.classList.toggle("grouped-continued", groupWithPrev);
+  }
+  const groupWithNext = shouldGroupMessages(item, next);
+  item.classList.toggle("grouped-continued", groupWithNext);
+  if (next && next.classList.contains("msg")) {
+    next.classList.toggle("grouped", groupWithNext);
+  }
+}
+
 function renderMessage(data) {
   lastSystem = "";
   const kind = messageKind(data);
@@ -501,9 +544,21 @@ function renderMessage(data) {
     item = document.createElement("li");
     if (data.id) item.dataset.id = data.id;
   }
-  item.className = sameName(data.from, me) ? "mine" : "theirs";
+  item.className = sameName(data.from, me) ? "msg mine" : "msg theirs";
   if (kind === "pm") item.classList.add("pm");
+  if (data.edited && !data.deleted) item.classList.add("edited");
+  item.dataset.from = data.from || "";
+  item.dataset.kind = kind;
+  item.dataset.peer = kind === "pm"
+    ? String(sameName(data.from, me) ? (data.to || "") : (data.from || "")).toLowerCase()
+    : "";
+  item.dataset.timeMs = String(parseTimeMs(data.time));
+  item.dataset.deleted = data.deleted ? "true" : "false";
   item.replaceChildren();
+
+  if (!data.deleted) {
+    item.append(messageToolbar(data, item));
+  }
 
   const meta = document.createElement("span");
   meta.className = "meta";
@@ -534,13 +589,15 @@ function renderMessage(data) {
     item.append(previewCard(data.preview));
   }
   if (!data.deleted) {
-    item.append(reactionRow(data));
+    const reactions = reactionRow(data);
+    if (reactions) item.append(reactions);
   }
 
   const time = document.createElement("time");
   time.className = "time";
   time.dateTime = data.time || new Date().toISOString();
   time.textContent = formatTime(data.time) + (data.edited && !data.deleted ? " · edited" : "");
+  item.title = time.textContent;
   item.append(time);
 
   const seen = (data.seen || []).filter((name) => !sameName(name, data.from));
@@ -551,10 +608,8 @@ function renderMessage(data) {
     item.append(receipt);
   }
 
-  if (!data.deleted) {
-    item.append(actionRow(data));
-  }
   if (created) messages.append(item);
+  refreshGroupingAround(item);
   if (created) item.scrollIntoView({ block: "end" });
 }
 
@@ -606,14 +661,21 @@ function previewCard(preview) {
 }
 
 function reactionRow(data) {
+  const reactions = data.reactions || {};
+  const ordered = [
+    ...REACTIONS.filter((emoji) => Array.isArray(reactions[emoji]) && reactions[emoji].length),
+    ...Object.keys(reactions).filter((emoji) => !REACTIONS.includes(emoji) && Array.isArray(reactions[emoji]) && reactions[emoji].length)
+  ];
+  if (!ordered.length) return null;
+
   const row = document.createElement("div");
   row.className = "reactions";
-  const reactions = data.reactions || {};
-  for (const emoji of REACTIONS) {
-    const people = reactions[emoji] || [];
+  for (const emoji of ordered) {
+    const people = reactions[emoji];
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = people.length ? `${emoji} ${people.length}` : emoji;
+    button.textContent = `${emoji} ${people.length}`;
+    button.title = people.join(", ");
     if (people.some((name) => sameName(name, me))) button.classList.add("mine");
     button.addEventListener("click", () => send({ type: "react", id: data.id, emoji }));
     row.append(button);
@@ -621,39 +683,95 @@ function reactionRow(data) {
   return row;
 }
 
-function actionRow(data) {
-  const row = document.createElement("div");
-  row.className = "actions";
+function messageToolbar(data, item) {
+  const bar = document.createElement("div");
+  bar.className = "msg-toolbar";
+  bar.setAttribute("role", "toolbar");
+  bar.setAttribute("aria-label", "Message actions");
+
+  const reactBtn = document.createElement("button");
+  reactBtn.type = "button";
+  reactBtn.className = "toolbar-btn react-trigger";
+  reactBtn.textContent = "☺+";
+  reactBtn.setAttribute("aria-label", "Add reaction");
+  reactBtn.title = "React";
+  reactBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const opening = !item.classList.contains("picker-open");
+    closeMessageToolbars(item);
+    item.classList.toggle("picker-open", opening);
+    item.classList.toggle("toolbar-open", opening);
+  });
+  bar.append(reactBtn);
+
+  const picker = document.createElement("div");
+  picker.className = "react-picker";
+  const reactions = data.reactions || {};
+  for (const emoji of REACTIONS) {
+    const people = reactions[emoji] || [];
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = emoji;
+    btn.setAttribute("aria-label", `React with ${emoji}`);
+    if (people.some((name) => sameName(name, me))) btn.classList.add("mine");
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      closeMessageToolbars();
+      send({ type: "react", id: data.id, emoji });
+    });
+    picker.append(btn);
+  }
+  bar.append(picker);
+
   const reply = document.createElement("button");
   reply.type = "button";
+  reply.className = "toolbar-btn";
   reply.textContent = "Reply";
-  reply.addEventListener("click", () => startReply(data));
-  row.append(reply);
+  reply.addEventListener("click", (event) => {
+    event.stopPropagation();
+    closeMessageToolbars();
+    startReply(data);
+  });
+  bar.append(reply);
+
   if (sameName(data.from, me)) {
     const edit = document.createElement("button");
     edit.type = "button";
+    edit.className = "toolbar-btn";
     edit.textContent = "Edit";
-    edit.addEventListener("click", () => startEdit(data));
+    edit.addEventListener("click", (event) => {
+      event.stopPropagation();
+      closeMessageToolbars();
+      startEdit(data);
+    });
     const remove = document.createElement("button");
     remove.type = "button";
+    remove.className = "toolbar-btn danger";
     remove.textContent = "Delete";
-    remove.addEventListener("click", () => {
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      closeMessageToolbars();
       if (!data.id) {
         addSystem("This message cannot be deleted.");
         return;
       }
       send({ type: "delete", id: data.id });
     });
-    row.append(edit, remove);
+    bar.append(edit, remove);
   } else if (messageKind(data) === "chat"
       && (myRole === "owner" || (myRole === "moderator" && roleFor(data.from) === "member"))) {
     const remove = document.createElement("button");
     remove.type = "button";
-    remove.textContent = "Moderate delete";
-    remove.addEventListener("click", () => send({ type: "delete", id: data.id }));
-    row.append(remove);
+    remove.className = "toolbar-btn danger";
+    remove.textContent = "Mod delete";
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      closeMessageToolbars();
+      send({ type: "delete", id: data.id });
+    });
+    bar.append(remove);
   }
-  return row;
+  return bar;
 }
 
 function startReply(data) {
@@ -1089,6 +1207,32 @@ document.addEventListener("visibilitychange", () => {
 });
 
 leaveButton.addEventListener("click", exitRoom);
+
+messages.addEventListener("click", (event) => {
+  const item = event.target.closest("li.msg");
+  if (!item || item.dataset.deleted === "true") {
+    closeMessageToolbars();
+    return;
+  }
+  if (event.target.closest("a, button, .msg-toolbar, .reactions")) return;
+  if (window.getSelection && window.getSelection().toString()) return;
+  const willOpen = !item.classList.contains("toolbar-open");
+  closeMessageToolbars(item);
+  item.classList.toggle("toolbar-open", willOpen);
+  if (!willOpen) item.classList.remove("picker-open");
+});
+
+document.addEventListener("click", (event) => {
+  if (!event.target.closest("#messages li.msg")) {
+    closeMessageToolbars();
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    closeMessageToolbars();
+  }
+});
 
 window.addEventListener("storage", (event) => {
   if (event.key !== NAME_KEY || !event.newValue) {

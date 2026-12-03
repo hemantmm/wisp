@@ -499,20 +499,44 @@ main {
 #messages {
   list-style: none;
   margin: 0;
-  padding: 1rem clamp(0.8rem, 3vw, 1.6rem);
+  padding: 1.25rem clamp(0.8rem, 3vw, 1.6rem) 1rem;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 0.7rem;
+  gap: 0;
   min-height: 0;
 }
 
 #messages li {
+  position: relative;
   max-width: min(38rem, 86%);
-  padding: 0.72rem 0.9rem;
+  margin-top: 0.65rem;
+  padding: 0.62rem 0.88rem;
   border-radius: 1rem;
   line-height: 1.45;
   overflow-wrap: anywhere;
+}
+
+#messages li:first-child {
+  margin-top: 0;
+}
+
+#messages li.msg.grouped {
+  margin-top: 0.16rem;
+}
+
+#messages li.msg.grouped .meta {
+  display: none;
+}
+
+#messages li.msg.grouped-continued:not(.edited) .time {
+  display: none;
+}
+
+#messages li.msg:hover,
+#messages li.msg:focus-within,
+#messages li.msg.toolbar-open {
+  z-index: 4;
 }
 
 #messages .meta {
@@ -562,25 +586,112 @@ main {
 }
 #messages .preview strong { font-size: 0.88rem; }
 #messages .preview span { color: var(--muted); font-size: 0.78rem; }
-#messages .reactions, #messages .actions {
+#messages .reactions {
   display: flex;
   flex-wrap: wrap;
   gap: 0.3rem;
   margin-top: 0.4rem;
 }
-#messages .reactions button, #messages .actions button {
+#messages .reactions button {
   width: auto;
   margin: 0;
-  min-height: 2rem;
-  padding: 0.25rem 0.7rem;
+  min-height: 1.7rem;
+  padding: 0.12rem 0.55rem;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--bg);
   color: var(--ink);
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   cursor: pointer;
 }
 #messages .reactions button.mine { border-color: var(--accent-2); }
+#messages .msg-toolbar {
+  position: absolute;
+  top: -0.95rem;
+  right: 0.5rem;
+  z-index: 6;
+  display: none;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.18rem 0.25rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.38);
+}
+#messages .theirs .msg-toolbar {
+  right: auto;
+  left: 0.5rem;
+}
+#messages li.msg:hover .msg-toolbar,
+#messages li.msg:focus-within .msg-toolbar,
+#messages li.msg.toolbar-open .msg-toolbar {
+  display: flex;
+}
+#messages .toolbar-btn {
+  width: auto;
+  margin: 0;
+  min-height: 1.65rem;
+  padding: 0.15rem 0.5rem;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#messages .toolbar-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ink);
+  filter: none;
+}
+#messages .toolbar-btn.danger:hover {
+  color: var(--error);
+}
+#messages .react-picker {
+  position: absolute;
+  top: calc(100% + 0.3rem);
+  right: 0;
+  z-index: 8;
+  display: none;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.25rem 0.3rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+}
+#messages .theirs .react-picker {
+  right: auto;
+  left: 0;
+}
+#messages li.msg.picker-open .react-picker {
+  display: flex;
+}
+#messages .react-picker button {
+  width: 1.85rem;
+  height: 1.85rem;
+  margin: 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  background: transparent;
+  font-size: 0.95rem;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+#messages .react-picker button:hover {
+  background: rgba(255, 255, 255, 0.1);
+  filter: none;
+}
+#messages .react-picker button.mine {
+  border-color: var(--accent-2);
+  background: rgba(239, 196, 138, 0.12);
+}
 #messages .seen { color: var(--muted); font-size: 0.68rem; }
 .typing {
   margin: 0;
@@ -617,9 +728,15 @@ main {
   margin-left: auto;
   border-bottom-right-radius: 0.35rem;
 }
+#messages .mine.grouped {
+  border-top-right-radius: 0.35rem;
+}
 #messages .theirs {
   background: var(--theirs);
   border-bottom-left-radius: 0.35rem;
+}
+#messages .theirs.grouped {
+  border-top-left-radius: 0.35rem;
 }
 #messages .pm { background: var(--pm); }
 #messages .system {
@@ -629,6 +746,7 @@ main {
   text-align: center;
   max-width: none;
   font-size: 0.82rem;
+  margin-top: 0.5rem;
   padding: 0.2rem;
 }
 
