@@ -170,7 +170,7 @@ input:focus {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-.join-card button {
+.join-card button[type="submit"] {
   margin-top: 0.9rem;
   width: 100%;
   min-height: 2.9rem;
@@ -179,6 +179,25 @@ input:focus {
   background: var(--accent);
   color: white;
   font-weight: 650;
+  cursor: pointer;
+}
+
+.resume-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 0.6rem;
+}
+
+.inline-link-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-2);
+  font-size: 0.84rem;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
   cursor: pointer;
 }
 
@@ -222,6 +241,18 @@ aside {
   display: block;
   font-family: Georgia, serif;
   font-size: 1.35rem;
+}
+
+.me-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem 0.55rem;
+  margin-top: 0.12rem;
+}
+
+.me-row .inline-link-btn {
+  font-size: 0.74rem;
 }
 
 .aside-label {

@@ -22,6 +22,8 @@ const leaveButton = document.getElementById("leave");
 const nameFields = document.getElementById("name-fields");
 const resumeCopy = document.getElementById("resume-copy");
 const resumeName = document.getElementById("resume-name");
+const changeNameJoin = document.getElementById("change-name-join");
+const changeNameSidebar = document.getElementById("change-name-sidebar");
 const joinSubmit = document.getElementById("join-submit");
 const lifetimePicker = document.getElementById("lifetime");
 const roomStatus = document.getElementById("room-status");
@@ -1544,7 +1546,44 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+function resetSavedUsername(prefill = "") {
+  localStorage.removeItem(NAME_KEY);
+  me = "";
+  pendingUsername = "";
+  meLabel.textContent = "";
+  if (joined) {
+    exitRoom();
+  } else {
+    showJoinScreen();
+  }
+  usernameInput.value = prefill;
+  usernameInput.focus();
+  usernameInput.select();
+}
+
 leaveButton.addEventListener("click", exitRoom);
+
+if (changeNameJoin) {
+  changeNameJoin.addEventListener("click", () => {
+    const previous = lockedName() || pendingUsername || me;
+    resetSavedUsername(previous);
+  });
+}
+
+if (changeNameSidebar) {
+  changeNameSidebar.addEventListener("click", async () => {
+    const ok = await confirmModal({
+      title: "Change username?",
+      message: roomPrivate && !roomHasPassword
+        ? `You will leave #${currentRoom} to pick a new username. Invite-only rooms require an invite link to rejoin.`
+        : `You will leave #${currentRoom} and return to the join screen to pick a new username.`,
+      confirmLabel: "Change username"
+    });
+    if (!ok) return;
+    const previous = me || lockedName();
+    resetSavedUsername(previous);
+  });
+}
 
 messages.addEventListener("click", (event) => {
   const item = event.target.closest("li.msg");
@@ -1573,11 +1612,21 @@ document.addEventListener("keydown", (event) => {
 });
 
 window.addEventListener("storage", (event) => {
-  if (event.key !== NAME_KEY || !event.newValue) {
+  if (event.key !== NAME_KEY) {
+    return;
+  }
+  if (!event.newValue) {
+    if (!joined) {
+      me = "";
+      pendingUsername = "";
+      meLabel.textContent = "";
+      showJoinScreen();
+    }
     return;
   }
   me = event.newValue;
   pendingUsername = event.newValue;
+  meLabel.textContent = event.newValue;
 });
 
 const savedName = lockedName();
