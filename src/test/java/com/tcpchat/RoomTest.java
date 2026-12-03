@@ -151,6 +151,8 @@ public final class RoomTest {
             room.authorize("stranger");
             check(room.canJoin("stranger", "token-stranger-123", null, null),
                     "Authorized users can reconnect without credentials using their device token");
+            check(!room.canJoin("stranger", "token-stranger-123", null, "wrong password"),
+                    "Authorized users supplying a wrong password must be rejected");
             check(!room.canJoin("stranger", "different-token-123", null, null),
                     "Authorized username with a different device token must not bypass access");
 
@@ -158,6 +160,8 @@ public final class RoomTest {
             check(invite != null && invite.length() >= 40, "Owner should be able to create a strong invite");
             check(room.canJoin("invitee", "token-invitee-123", invite, null),
                     "Active invite grants access");
+            check(!room.canJoin("invitee", "token-invitee-123", invite, "wrong password"),
+                    "Active invite must not bypass an explicit wrong password");
             check(!room.revokeInvite("member", invite), "Non-owner cannot revoke invites");
             check(room.revokeInvite("owner", invite), "Owner can revoke invite");
             check(!room.canJoin("newinvitee", "token-newinvitee-123", invite, null),

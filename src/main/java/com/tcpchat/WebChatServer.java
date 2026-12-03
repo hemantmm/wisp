@@ -195,15 +195,29 @@ public final class WebChatServer {
             return;
         }
 
-        String suppliedPassword = incomingCredential(password, access);
-        String suppliedInvite = incomingCredential(invite, access);
+        boolean hasPassword = hasText(password);
+        boolean hasInvite = hasText(invite);
+        boolean hasAccess = hasText(access);
         synchronized (targetRoom) {
-            if (!targetRoom.isOpen() && suppliedInvite != null) {
+            if (!targetRoom.isOpen() && !hasPassword && (hasInvite || hasAccess)) {
                 send(ctx, error("This invite link is no longer valid."));
                 return;
             }
+            String effectivePassword = null;
+            String effectiveInvite = null;
+            if (hasPassword) {
+                effectivePassword = password;
+            } else if (hasInvite) {
+                effectiveInvite = invite;
+            } else if (hasAccess) {
+                if (targetRoom.hasInvite(access)) {
+                    effectiveInvite = access;
+                } else {
+                    effectivePassword = access;
+                }
+            }
             joinRoom(ctx, targetRoom, username, token, requestedLifetime, privateRoom,
-                    suppliedPassword, suppliedInvite);
+                    effectivePassword, effectiveInvite);
         }
     }
 
@@ -272,11 +286,8 @@ public final class WebChatServer {
         targetRoom.registry().broadcast(targetRoom.usersPayload());
     }
 
-    private static String incomingCredential(String specific, String shared) {
-        if (specific != null && !specific.isEmpty()) {
-            return specific;
-        }
-        return shared == null || shared.isEmpty() ? null : shared;
+    private static boolean hasText(String value) {
+        return value != null && !value.isEmpty();
     }
 
     private void broadcastChat(WsContext ctx, Room room, String from, String text, String replyTo) {

@@ -250,12 +250,20 @@ public final class Room {
             if (!privateRoom) {
                 return true;
             }
+            if (password != null && !password.isEmpty()) {
+                return passwordHash != null && passwordMatches(password);
+            }
             if (authorizedUsers.contains(Username.key(username))
                     && registry.matchesToken(username, deviceToken)) {
                 return true;
             }
-            return (invite != null && inviteTokens.contains(invite))
-                    || (passwordHash != null && passwordMatches(password));
+            return invite != null && inviteTokens.contains(invite);
+        }
+    }
+
+    public boolean hasInvite(String invite) {
+        synchronized (lock) {
+            return privateRoom && invite != null && inviteTokens.contains(invite);
         }
     }
 

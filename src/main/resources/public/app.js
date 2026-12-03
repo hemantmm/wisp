@@ -125,7 +125,7 @@ function joinPayload(room, username) {
     lifetime: pendingLifetime
   };
   const invite = new URLSearchParams(location.search).get("invite");
-  if (invite) payload.invite = invite;
+  if (invite && !pendingRoomPassword) payload.invite = invite;
   if (pendingRoomPassword) payload.password = pendingRoomPassword;
   if (pendingPrivateRoom) payload.privateRoom = true;
   return payload;
@@ -381,7 +381,7 @@ function updateRoomAccessControls() {
   changePasswordButton.hidden = !roomPrivate;
   createInviteButton.hidden = !roomPrivate;
   refreshInvitesButton.hidden = !roomPrivate;
-  copyLinkBtn.hidden = roomPrivate;
+  copyLinkBtn.hidden = roomPrivate && !roomHasPassword;
   if (!roomPrivate) inviteList.replaceChildren();
 }
 
@@ -950,15 +950,31 @@ async function refreshRoomOffer() {
     const lifetimeText = room.lifetime === "last"
       ? "Messages disappear when the last person leaves."
       : `It ends in ${formatRemaining(Date.parse(room.expiresAt) - Date.now())}.`;
-    roomStatus.textContent = room.private
-      ? `Room #${currentRoom} is private. Join with an invite link or${room.hasPassword ? " enter the room password below." : " request an invite from the owner."}`
-      : `Room #${currentRoom} is open. ${lifetimeText}`;
-    joinPasswordWrap.hidden = !room.private;
+    const inviteNeedsFallback = invitePresent && !joinError.hidden;
+    const showPasswordField = room.private && room.hasPassword && (!invitePresent || inviteNeedsFallback);
+    joinPasswordWrap.hidden = !showPasswordField;
+    if (joinPasswordWrap.hidden) {
+      joinPasswordInput.value = "";
+    }
+    if (room.private) {
+      if (invitePresent && !inviteNeedsFallback) {
+        roomStatus.textContent = `Room #${currentRoom} is private. You have an invite link ready to join.`;
+      } else if (room.hasPassword) {
+        roomStatus.textContent = `Room #${currentRoom} is private. Enter the room password below or use an invite link.`;
+      } else {
+        roomStatus.textContent = `Room #${currentRoom} is invite-only. Join with an invite link from the owner.`;
+      }
+    } else {
+      roomStatus.textContent = `Room #${currentRoom} is open. ${lifetimeText}`;
+    }
     joinSubmit.textContent = saved ? `Continue as ${saved}` : "Join the room";
   } else {
     joinSubmit.disabled = invitePresent;
     lifetimePicker.hidden = invitePresent;
-    joinPasswordWrap.hidden = true;
+    joinPasswordWrap.hidden = invitePresent || !makePrivateInput.checked;
+    if (joinPasswordWrap.hidden) {
+      joinPasswordInput.value = "";
+    }
     if (invitePresent) {
       roomStatus.hidden = false;
       roomStatus.textContent = "This invite link is invalid or the room has ended.";
@@ -1380,7 +1396,7 @@ joinForm.addEventListener("submit", (event) => {
   }
   pendingLifetime = selectedLifetime();
   pendingPrivateRoom = !lifetimePicker.hidden && makePrivateInput.checked;
-  pendingRoomPassword = joinPasswordInput.value;
+  pendingRoomPassword = joinPasswordWrap.hidden ? "" : joinPasswordInput.value;
   joinOnOpen = true;
   me = pendingUsername;
   joinError.hidden = true;
