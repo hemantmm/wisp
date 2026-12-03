@@ -118,6 +118,30 @@
     </main>
   </div>
 
+  <div id="modal-backdrop" class="modal-backdrop" hidden>
+    <div id="modal-dialog" class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h3 id="modal-title"></h3>
+      <p id="modal-message" class="lede modal-message" hidden></p>
+      <form id="modal-form" novalidate>
+        <div id="modal-field-wrap" hidden>
+          <label id="modal-field-label" for="modal-input"></label>
+          <div class="modal-input-wrap">
+            <span id="modal-prefix" class="room-prefix" hidden>#</span>
+            <input id="modal-input" autocomplete="off">
+            <button type="button" id="modal-toggle-pw" class="modal-eye" hidden>Show</button>
+          </div>
+        </div>
+        <p id="modal-error" class="error" hidden></p>
+        <div class="modal-actions">
+          <button type="button" id="modal-cancel" class="modal-btn secondary">Cancel</button>
+          <button type="submit" id="modal-confirm" class="modal-btn primary">Confirm</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
   <script src="/app.js"></script>
 </body>
 </html>

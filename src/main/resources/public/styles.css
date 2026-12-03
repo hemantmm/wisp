@@ -820,3 +820,154 @@ main {
   .chat-screen { grid-template-columns: 20rem 1fr; }
   #messages { padding-inline: 8vw; }
 }
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  padding: 1.25rem;
+  background: rgba(8, 6, 5, 0.65);
+  backdrop-filter: blur(4px);
+}
+
+.modal-card {
+  width: min(25rem, 100%);
+  padding: 1.4rem 1.5rem;
+  border-radius: 1.25rem;
+  background: color-mix(in srgb, var(--panel) 95%, black);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+
+.modal-card h3 {
+  margin: 0 0 0.5rem;
+  font-family: Georgia, "Iowan Old Style", serif;
+  font-size: 1.25rem;
+}
+
+.modal-message {
+  margin: 0 0 1rem;
+  font-size: 0.9rem;
+}
+
+.modal-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.modal-input-wrap.has-prefix input {
+  padding-left: 2rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.modal-input-wrap.has-toggle input {
+  padding-right: 4.2rem;
+}
+
+.modal-eye {
+  position: absolute;
+  right: 0.45rem;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--muted);
+  border-radius: 0.5rem;
+  padding: 0.25rem 0.55rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.modal-eye:hover {
+  color: var(--ink);
+  border-color: var(--accent-2);
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.55rem;
+  margin-top: 1.15rem;
+}
+
+.modal-btn {
+  min-height: 2.5rem;
+  padding: 0 1.05rem;
+  border-radius: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.modal-btn.secondary {
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--muted);
+}
+
+.modal-btn.secondary:hover {
+  color: var(--ink);
+  border-color: var(--accent-2);
+}
+
+.modal-btn.primary {
+  border: 0;
+  background: var(--accent);
+  color: white;
+}
+
+.modal-btn.primary.danger {
+  background: #c93b2b;
+}
+
+.toast-region {
+  position: fixed;
+  right: calc(1rem + var(--safe-right));
+  bottom: calc(4.8rem + var(--safe-bottom));
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.45rem;
+  pointer-events: none;
+  max-width: min(24rem, calc(100vw - 2rem));
+}
+
+.toast {
+  padding: 0.65rem 0.95rem;
+  border-radius: 0.85rem;
+  background: color-mix(in srgb, var(--panel) 95%, black);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 0.85rem;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+  animation: toast-in 0.18s ease-out;
+}
+
+.toast.success {
+  border-color: color-mix(in srgb, var(--accent-2) 65%, var(--line));
+}
+
+.toast.error {
+  border-color: color-mix(in srgb, var(--error) 65%, var(--line));
+  color: var(--error);
+}
+
+.toast.leaving {
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

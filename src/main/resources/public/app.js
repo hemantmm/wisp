@@ -43,6 +43,21 @@ const changePasswordButton = document.getElementById("change-password");
 const createInviteButton = document.getElementById("create-invite");
 const refreshInvitesButton = document.getElementById("refresh-invites");
 const inviteList = document.getElementById("invite-list");
+const modalBackdrop = document.getElementById("modal-backdrop");
+const modalDialog = document.getElementById("modal-dialog");
+const modalTitle = document.getElementById("modal-title");
+const modalMessage = document.getElementById("modal-message");
+const modalForm = document.getElementById("modal-form");
+const modalFieldWrap = document.getElementById("modal-field-wrap");
+const modalFieldLabel = document.getElementById("modal-field-label");
+const modalInputWrap = document.querySelector(".modal-input-wrap");
+const modalPrefix = document.getElementById("modal-prefix");
+const modalInput = document.getElementById("modal-input");
+const modalTogglePw = document.getElementById("modal-toggle-pw");
+const modalError = document.getElementById("modal-error");
+const modalCancel = document.getElementById("modal-cancel");
+const modalConfirm = document.getElementById("modal-confirm");
+const toastRegion = document.getElementById("toast-region");
 
 const HEARTBEAT_MS = 2000;
 const NAME_KEY = "wisp.username";
@@ -198,6 +213,7 @@ function handle(data) {
         showJoinError(data.text);
       } else {
         addSystem(data.text);
+        showToast(data.text, "error");
       }
       break;
     case "welcome":
@@ -380,9 +396,17 @@ async function copyInviteLink(token) {
   const url = inviteUrl(token);
   try {
     await navigator.clipboard.writeText(url);
-    addSystem("Invite link copied. Anyone with it can join until it is revoked.");
+    showToast("Invite link copied. Anyone with it can join until revoked.", "success");
   } catch {
-    prompt("Copy this room invite link:", url);
+    await promptModal({
+      title: "Copy invite link",
+      message: "Share this invite link carefully. Anyone with it can join until it is revoked.",
+      label: "Invite URL",
+      value: url,
+      readOnly: true,
+      confirmLabel: "Done",
+      cancelLabel: ""
+    });
   }
 }
 
@@ -410,18 +434,23 @@ function addModerationControls(item, name, userRole, isMuted) {
 
   const controls = document.createElement("span");
   controls.className = "user-moderation";
-  const addControl = (label, type, confirmText) => {
+  const addControl = (label, type, confirmOptions) => {
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = label;
-    button.addEventListener("click", (event) => {
+    button.addEventListener("click", async (event) => {
       event.stopPropagation();
-      if (confirmText && !confirm(confirmText)) return;
+      if (confirmOptions && !(await confirmModal(confirmOptions))) return;
       send({ type, to: name });
     });
     controls.append(button);
   };
-  addControl("Kick", "kick", `Remove ${name} from #${currentRoom}? They can rejoin.`);
+  addControl("Kick", "kick", {
+    title: `Remove ${name}?`,
+    message: `Remove ${name} from #${currentRoom}? They can rejoin.`,
+    confirmLabel: "Kick",
+    danger: true
+  });
   addControl(isMuted ? "Unmute" : "Mute", isMuted ? "unmute" : "mute");
   if (myRole === "owner") {
     addControl(userRole === "moderator" ? "Demote" : "Promote", userRole === "moderator" ? "demote" : "promote");
@@ -1039,34 +1068,225 @@ makePrivateInput.addEventListener("change", () => {
   joinPasswordWrap.hidden = !makePrivateInput.checked;
 });
 
-privacyToggle.addEventListener("click", () => {
+let activeModalCleanup = null;
+
+function showToast(message, tone = "info") {
+  if (!toastRegion || !message) return;
+  while (toastRegion.children.length >= 3) {
+    toastRegion.firstElementChild.remove();
+  }
+  const toast = document.createElement("div");
+  toast.className = `toast ${tone}`;
+  toast.textContent = message;
+  toastRegion.append(toast);
+  setTimeout(() => {
+    toast.classList.add("leaving");
+    setTimeout(() => toast.remove(), 200);
+  }, 3200);
+}
+
+function validateRoomPassword(password) {
+  if (!password) return "";
+  if (password.length < 8 || password.length > 128) {
+    return "Room passwords must be 8–128 characters.";
+  }
+  return "";
+}
+
+function openDialog(options) {
+  if (activeModalCleanup) {
+    activeModalCleanup(null);
+  }
+  const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const inputCfg = options.input || null;
+
+  modalTitle.textContent = options.title || "";
+  modalMessage.hidden = !options.message;
+  modalMessage.textContent = options.message || "";
+  modalError.hidden = true;
+  modalError.textContent = "";
+
+  modalConfirm.textContent = options.confirmLabel || "Confirm";
+  modalConfirm.classList.toggle("danger", Boolean(options.danger));
+  const hasCancel = options.cancelLabel !== "";
+  modalCancel.hidden = !hasCancel;
+  modalCancel.textContent = options.cancelLabel || "Cancel";
+
+  modalFieldWrap.hidden = !inputCfg;
+  modalInputWrap.classList.remove("has-prefix", "has-toggle");
+  modalPrefix.hidden = true;
+  modalTogglePw.hidden = true;
+
+  if (inputCfg) {
+    modalFieldLabel.textContent = inputCfg.label || "";
+    modalInput.type = inputCfg.type || "text";
+    modalInput.value = inputCfg.value || "";
+    modalInput.placeholder = inputCfg.placeholder || "";
+    modalInput.readOnly = Boolean(inputCfg.readOnly);
+    if (inputCfg.maxLength) {
+      modalInput.maxLength = inputCfg.maxLength;
+    } else {
+      modalInput.removeAttribute("maxlength");
+    }
+    if (inputCfg.prefix) {
+      modalPrefix.textContent = inputCfg.prefix;
+      modalPrefix.hidden = false;
+      modalInputWrap.classList.add("has-prefix");
+    }
+    if (inputCfg.type === "password") {
+      modalTogglePw.hidden = false;
+      modalTogglePw.textContent = "Show";
+      modalTogglePw.setAttribute("aria-label", "Show password");
+      modalInputWrap.classList.add("has-toggle");
+    }
+  }
+
+  modalBackdrop.hidden = false;
+
+  return new Promise((resolve) => {
+    const finish = (result) => {
+      if (!activeModalCleanup) return;
+      activeModalCleanup = null;
+      modalBackdrop.hidden = true;
+      modalForm.removeEventListener("submit", onSubmit);
+      modalCancel.removeEventListener("click", onCancel);
+      modalBackdrop.removeEventListener("click", onBackdrop);
+      modalTogglePw.removeEventListener("click", onTogglePw);
+      modalInput.removeEventListener("input", onInput);
+      document.removeEventListener("keydown", onKeyDown, true);
+      if (returnFocus && returnFocus.isConnected) {
+        returnFocus.focus();
+      }
+      resolve(result);
+    };
+
+    const onCancel = () => finish(null);
+    const onBackdrop = (event) => {
+      if (event.target === modalBackdrop) finish(null);
+    };
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        finish(null);
+      }
+    };
+    const onInput = () => {
+      modalError.hidden = true;
+      modalError.textContent = "";
+    };
+    const onTogglePw = () => {
+      const reveal = modalInput.type === "password";
+      modalInput.type = reveal ? "text" : "password";
+      modalTogglePw.textContent = reveal ? "Hide" : "Show";
+      modalTogglePw.setAttribute("aria-label", reveal ? "Hide password" : "Show password");
+      modalInput.focus();
+    };
+    const onSubmit = (event) => {
+      event.preventDefault();
+      if (!inputCfg) {
+        finish(true);
+        return;
+      }
+      if (inputCfg.validate) {
+        const message = inputCfg.validate(modalInput.value);
+        if (message) {
+          modalError.hidden = false;
+          modalError.textContent = message;
+          modalInput.focus();
+          return;
+        }
+      }
+      finish(modalInput.value);
+    };
+
+    activeModalCleanup = finish;
+    modalForm.addEventListener("submit", onSubmit);
+    modalCancel.addEventListener("click", onCancel);
+    modalBackdrop.addEventListener("click", onBackdrop);
+    modalTogglePw.addEventListener("click", onTogglePw);
+    modalInput.addEventListener("input", onInput);
+    document.addEventListener("keydown", onKeyDown, true);
+
+    requestAnimationFrame(() => {
+      if (inputCfg) {
+        modalInput.focus();
+        if (inputCfg.readOnly) modalInput.select();
+      } else {
+        modalConfirm.focus();
+      }
+    });
+  });
+}
+
+async function confirmModal(options) {
+  return (await openDialog(options)) === true;
+}
+
+function promptModal(options) {
+  return openDialog({
+    title: options.title,
+    message: options.message,
+    confirmLabel: options.confirmLabel || "Save",
+    cancelLabel: options.cancelLabel,
+    danger: options.danger,
+    input: {
+      label: options.label,
+      type: options.type || "text",
+      value: options.value || "",
+      placeholder: options.placeholder || "",
+      prefix: options.prefix || "",
+      maxLength: options.maxLength,
+      readOnly: options.readOnly,
+      validate: options.validate
+    }
+  });
+}
+
+privacyToggle.addEventListener("click", async () => {
   if (roomPrivate) {
-    if (confirm(`Make #${currentRoom} public? Anyone will be able to join.`)) {
+    const ok = await confirmModal({
+      title: `Make #${currentRoom} public?`,
+      message: "Anyone will be able to join and the room will appear in active channels.",
+      confirmLabel: "Make public"
+    });
+    if (ok) {
       send({ type: "privacy", private: false });
+      showToast(`#${currentRoom} is now public.`, "success");
     }
     return;
   }
-  if (!confirm(`Make #${currentRoom} private? Current members will keep access.`)) return;
-  const password = prompt("Optional room password (leave blank for invite-only):", "");
+  const password = await promptModal({
+    title: `Make #${currentRoom} private`,
+    message: "Current members will keep access. New members will need an invite link or this optional password.",
+    label: "Room password (optional)",
+    type: "password",
+    placeholder: "8–128 characters, or leave blank for invite-only",
+    maxLength: 128,
+    confirmLabel: "Make private",
+    validate: validateRoomPassword
+  });
   if (password === null) return;
-  if (password && (password.length < 8 || password.length > 128)) {
-    alert("Room passwords must be 8–128 characters.");
-    return;
-  }
   send({ type: "privacy", private: true, password });
+  showToast(`#${currentRoom} is now private.`, "success");
 });
 
-changePasswordButton.addEventListener("click", () => {
-  const promptText = roomHasPassword
-    ? "New room password (leave blank to remove the password):"
-    : "Optional room password (leave blank for invite-only):";
-  const password = prompt(promptText, "");
+changePasswordButton.addEventListener("click", async () => {
+  const password = await promptModal({
+    title: roomHasPassword ? "Change room password" : "Set room password",
+    message: roomHasPassword
+      ? "Enter a new password, or leave blank to switch to invite-only."
+      : "Set an optional room password, or leave blank for invite-only.",
+    label: "Room password",
+    type: "password",
+    placeholder: "8–128 characters (optional)",
+    maxLength: 128,
+    confirmLabel: "Save password",
+    validate: validateRoomPassword
+  });
   if (password === null) return;
-  if (password && (password.length < 8 || password.length > 128)) {
-    alert("Room passwords must be 8–128 characters.");
-    return;
-  }
   send({ type: "privacy", private: true, password });
+  showToast(password ? "Room password updated." : "Room password removed.", "success");
 });
 
 createInviteButton.addEventListener("click", () => send({ type: "create-invite" }));
@@ -1084,23 +1304,39 @@ if (copyLinkBtn) {
       await navigator.clipboard.writeText(url);
       const orig = copyLinkBtn.textContent;
       copyLinkBtn.textContent = "Copied!";
+      showToast("Room link copied to clipboard.", "success");
       setTimeout(() => { copyLinkBtn.textContent = orig; }, 2000);
     } catch (err) {
-      prompt("Copy room link:", url);
+      await promptModal({
+        title: "Copy room link",
+        message: "Copy this link to invite others to the channel:",
+        label: "Room URL",
+        value: url,
+        readOnly: true,
+        confirmLabel: "Done",
+        cancelLabel: ""
+      });
     }
   });
 }
 
 if (newRoomBtn) {
-  newRoomBtn.addEventListener("click", () => {
-    const entered = prompt("Enter a channel or room name (e.g. engineering, random):", "");
-    if (!entered) return;
-    const clean = normalizeRoom(entered);
-    if (clean) {
-      switchRoom(clean);
-    } else {
-      alert("Use 1–30 letters, digits, dashes, or underscores.");
-    }
+  newRoomBtn.addEventListener("click", async () => {
+    const entered = await promptModal({
+      title: "Join or create channel",
+      message: "Switch to an active channel or start a new one.",
+      label: "Channel name",
+      prefix: "#",
+      placeholder: "engineering",
+      maxLength: 30,
+      confirmLabel: "Open channel",
+      validate: (raw) => {
+        const slug = raw.replace(/^#/, "").trim().toLowerCase();
+        return ROOM_PATTERN.test(slug) ? "" : "Use 1–30 letters, digits, dashes, or underscores.";
+      }
+    });
+    if (entered === null) return;
+    switchRoom(entered.replace(/^#/, "").trim().toLowerCase());
   });
 }
 
