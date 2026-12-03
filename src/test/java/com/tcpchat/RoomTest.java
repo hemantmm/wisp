@@ -1,15 +1,20 @@
 package com.tcpchat;
 
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class RoomTest {
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         System.out.println("Running Room & RoomManager verification tests...");
         testNormalizeAndValidation();
         testRoomOpenAndLifetime();
@@ -18,6 +23,8 @@ public final class RoomTest {
         testPrivateRoomAccess();
         testLastPersonLeavesClosesRoom();
         testMultiRoomManager();
+        testLinkPreviewsAsyncAndCache();
+        testHistoryAttachPreview();
         System.out.println("All verification tests passed successfully!");
     }
 
@@ -260,6 +267,76 @@ public final class RoomTest {
         } finally {
             scheduler.shutdownNow();
         }
+    }
+
+    private static void testLinkPreviewsAsyncAndCache() throws Exception {
+        AtomicInteger calls = new AtomicInteger(0);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+
+        LinkPreviews previews = new LinkPreviews(uri -> {
+            int n = calls.incrementAndGet();
+            if ("https://example.com/slow".equals(uri.toString())) {
+                started.countDown();
+                release.await(3, TimeUnit.SECONDS);
+                return Map.of("url", uri.toString(), "title", "Slow Example", "site", "example.com");
+            }
+            if ("https://example.com/empty".equals(uri.toString())) {
+                return null;
+            }
+            return Map.of("url", uri.toString(), "title", "Call " + n);
+        });
+
+        check(previews.cachedForText("check https://example.com/slow.") == null,
+                "Uncached URL should return null immediately");
+
+        CompletableFuture<Map<String, Object>> f1 = previews.forTextAsync("look https://example.com/slow.");
+        CompletableFuture<Map<String, Object>> f2 = previews.forTextAsync("again https://example.com/slow)");
+        check(started.await(2, TimeUnit.SECONDS), "Async fetch should run in background");
+        check(calls.get() == 1, "Concurrent requests for same URL should deduplicate in-flight");
+        release.countDown();
+
+        Map<String, Object> r1 = f1.get(2, TimeUnit.SECONDS);
+        Map<String, Object> r2 = f2.get(2, TimeUnit.SECONDS);
+        check(r1 != null && "Slow Example".equals(r1.get("title")), "First future should receive preview");
+        check(r2 != null && "Slow Example".equals(r2.get("title")), "Second future should share result");
+        check(r1 != r2, "Each caller should receive an isolated preview copy");
+
+        Map<String, Object> cached = previews.cachedForText("https://example.com/slow");
+        check(cached != null && "Slow Example".equals(cached.get("title")), "Subsequent lookup should hit cache");
+        check(previews.forTextAsync("https://example.com/slow").get(1, TimeUnit.SECONDS) != null,
+                "Cached async lookup should succeed");
+        check(calls.get() == 1, "Cache hit should not invoke fetcher again");
+
+        check(previews.forTextAsync("https://example.com/empty").get(2, TimeUnit.SECONDS) == null,
+                "Null preview should resolve cleanly");
+        check(previews.forTextAsync("https://example.com/empty").get(2, TimeUnit.SECONDS) == null,
+                "Negative cache should resolve cleanly");
+        check(calls.get() == 2, "Negative cache should prevent repeated fetches");
+
+        check(!LinkPreviews.isPublicHttp(URI.create("http://127.0.0.1/test")), "Loopback must be blocked");
+        check(!LinkPreviews.isPublicHttp(URI.create("http://100.64.0.1/test")), "CGNAT must be blocked");
+        check(!LinkPreviews.isPublicHttp(URI.create("http://[fc00::1]/test")), "IPv6 ULA must be blocked");
+        check(!LinkPreviews.isPublicHttp(URI.create("http://localhost:8080/")), "Localhost must be blocked");
+        System.out.println("✓ LinkPreviews async and caching checks passed");
+    }
+
+    private static void testHistoryAttachPreview() {
+        RoomHistory history = new RoomHistory();
+        history.add(Map.of("id", "m1", "type", "chat", "from", "alice", "text", "see https://example.com/a"));
+        history.add(Map.of("id", "m2", "type", "chat", "from", "alice", "text", "see https://example.com/b"));
+
+        check(history.attachPreview("m1", "stale text", Map.of("url", "https://example.com/a")) == null,
+                "Stale preview must not attach after message text changed");
+        Map<String, Object> attached = history.attachPreview("m1", "see https://example.com/a",
+                Map.of("url", "https://example.com/a", "title", "Example A"));
+        check(attached != null && attached.get("preview") != null,
+                "Matching text should attach preview");
+
+        history.delete("m2", "alice");
+        check(history.attachPreview("m2", "see https://example.com/b", Map.of("url", "https://example.com/b")) == null,
+                "Deleted message must not receive delayed preview");
+        System.out.println("✓ RoomHistory preview attachment checks passed");
     }
 
     private static void check(boolean condition, String message) {

@@ -1,6 +1,7 @@
 package com.tcpchat;
 
 import java.io.InputStream;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -8,31 +9,151 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class LinkPreviews {
+    @FunctionalInterface
+    interface Fetcher {
+        Map<String, Object> fetch(URI uri) throws Exception;
+    }
+
     private static final Pattern URL = Pattern.compile("https?://[^\\s<>\"]+");
     private static final int MAX_BODY = 65_536;
+    private static final int MAX_CACHE_ENTRIES = 256;
+    private static final long HIT_TTL_MS = Duration.ofMinutes(10).toMillis();
+    private static final long MISS_TTL_MS = Duration.ofMinutes(2).toMillis();
+
     private final HttpClient http = HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.NEVER)
             .connectTimeout(Duration.ofSeconds(2))
             .build();
+    private final ExecutorService executor = Executors.newFixedThreadPool(4, task -> {
+        Thread thread = new Thread(task, "link-previews");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final Object cacheLock = new Object();
+    private final Map<String, CacheEntry> cache = new LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, CacheEntry> eldest) {
+            return size() > MAX_CACHE_ENTRIES;
+        }
+    };
+    private final ConcurrentHashMap<String, CompletableFuture<Map<String, Object>>> inFlight = new ConcurrentHashMap<>();
+    private final Fetcher fetcher;
 
-    Map<String, Object> forText(String text) {
+    LinkPreviews() {
+        this.fetcher = null;
+    }
+
+    LinkPreviews(Fetcher fetcher) {
+        this.fetcher = fetcher;
+    }
+
+    private record CacheEntry(Map<String, Object> preview, long expiresAtMs) {}
+
+    static String extractUrl(String text) {
+        if (text == null || text.isEmpty()) {
+            return null;
+        }
         Matcher matcher = URL.matcher(text);
         if (!matcher.find()) {
             return null;
         }
-        String raw = trimTrailing(matcher.group());
+        return trimTrailing(matcher.group());
+    }
+
+    Map<String, Object> cachedForText(String text) {
+        String raw = extractUrl(text);
+        if (raw == null) {
+            return null;
+        }
+        CacheEntry entry = cachedEntry(raw);
+        return entry == null ? null : copyPreview(entry.preview());
+    }
+
+    CompletableFuture<Map<String, Object>> forTextAsync(String text) {
+        String raw = extractUrl(text);
+        if (raw == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        CacheEntry entry = cachedEntry(raw);
+        if (entry != null) {
+            return CompletableFuture.completedFuture(copyPreview(entry.preview()));
+        }
+        URI uri;
         try {
-            return fetch(URI.create(raw), 0);
+            uri = URI.create(raw);
+        } catch (Exception e) {
+            cacheResult(raw, null);
+            return CompletableFuture.completedFuture(null);
+        }
+
+        CompletableFuture<Map<String, Object>> created = new CompletableFuture<>();
+        CompletableFuture<Map<String, Object>> existing = inFlight.putIfAbsent(raw, created);
+        if (existing != null) {
+            return existing.thenApply(LinkPreviews::copyPreview);
+        }
+
+        CompletableFuture.runAsync(() -> {
+            Map<String, Object> result = null;
+            try {
+                result = fetcher != null ? fetcher.fetch(uri) : fetch(uri, 0);
+            } catch (Exception ignored) {
+                result = null;
+            } finally {
+                Map<String, Object> immutable = cacheResult(raw, result);
+                inFlight.remove(raw, created);
+                created.complete(immutable);
+            }
+        }, executor);
+
+        return created.thenApply(LinkPreviews::copyPreview);
+    }
+
+    Map<String, Object> forText(String text) {
+        try {
+            return forTextAsync(text).join();
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private CacheEntry cachedEntry(String url) {
+        long now = System.currentTimeMillis();
+        synchronized (cacheLock) {
+            CacheEntry entry = cache.get(url);
+            if (entry == null) {
+                return null;
+            }
+            if (entry.expiresAtMs() <= now) {
+                cache.remove(url);
+                return null;
+            }
+            return entry;
+        }
+    }
+
+    private Map<String, Object> cacheResult(String url, Map<String, Object> preview) {
+        Map<String, Object> stored = preview == null ? null : Collections.unmodifiableMap(new LinkedHashMap<>(preview));
+        long ttl = stored == null ? MISS_TTL_MS : HIT_TTL_MS;
+        synchronized (cacheLock) {
+            cache.put(url, new CacheEntry(stored, System.currentTimeMillis() + ttl));
+        }
+        return stored;
+    }
+
+    private static Map<String, Object> copyPreview(Map<String, Object> preview) {
+        return preview == null ? null : new LinkedHashMap<>(preview);
     }
 
     private Map<String, Object> fetch(URI uri, int redirects) throws Exception {
@@ -91,7 +212,7 @@ final class LinkPreviews {
         return preview;
     }
 
-    private static boolean isPublicHttp(URI uri) throws Exception {
+    static boolean isPublicHttp(URI uri) throws Exception {
         String scheme = uri.getScheme();
         if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))) {
             return false;
@@ -108,15 +229,31 @@ final class LinkPreviews {
             return false;
         }
         for (InetAddress address : InetAddress.getAllByName(host)) {
-            if (address.isAnyLocalAddress()
-                    || address.isLoopbackAddress()
-                    || address.isLinkLocalAddress()
-                    || address.isSiteLocalAddress()
-                    || address.isMulticastAddress()) {
+            if (isBlockedAddress(address)) {
                 return false;
             }
         }
         return true;
+    }
+
+    private static boolean isBlockedAddress(InetAddress address) {
+        if (address.isAnyLocalAddress()
+                || address.isLoopbackAddress()
+                || address.isLinkLocalAddress()
+                || address.isSiteLocalAddress()
+                || address.isMulticastAddress()) {
+            return true;
+        }
+        byte[] bytes = address.getAddress();
+        if (bytes.length == 4) {
+            int first = bytes[0] & 0xFF;
+            int second = bytes[1] & 0xFF;
+            return first == 0 || (first == 100 && second >= 64 && second <= 127);
+        }
+        if (address instanceof Inet6Address) {
+            return (bytes[0] & 0xFE) == 0xFC;
+        }
+        return false;
     }
 
     private static String meta(String html, String property) {

@@ -305,6 +305,9 @@ public final class WebChatServer {
             return;
         }
         room.registry().broadcast(payload);
+        if (!payload.containsKey("preview")) {
+            schedulePreview(room, stringify(payload.get("id")), message);
+        }
     }
 
     private void sendPrivate(WsContext ctx, Room room, String from, String to, String text, String replyTo) {
@@ -338,6 +341,9 @@ public final class WebChatServer {
             return;
         }
         deliver(room, payload, false);
+        if (!payload.containsKey("preview")) {
+            schedulePreview(room, stringify(payload.get("id")), message);
+        }
     }
 
     private String checkedText(WsContext ctx, String from, String text) {
@@ -369,11 +375,26 @@ public final class WebChatServer {
         if (reply != null) {
             payload.put("reply", reply);
         }
-        Map<String, Object> preview = linkPreviews.forText(text);
+        Map<String, Object> preview = linkPreviews.cachedForText(text);
         if (preview != null) {
             payload.put("preview", preview);
         }
         return payload;
+    }
+
+    private void schedulePreview(Room room, String messageId, String expectedText) {
+        if (LinkPreviews.extractUrl(expectedText) == null) {
+            return;
+        }
+        linkPreviews.forTextAsync(expectedText).thenAccept(preview -> {
+            if (preview == null || !room.isOpen()) {
+                return;
+            }
+            Map<String, Object> updated = room.history().attachPreview(messageId, expectedText, preview);
+            if (updated != null && room.isOpen()) {
+                deliver(room, updated, true);
+            }
+        });
     }
 
     private void showTyping(Room room, String username, String to) {
@@ -421,12 +442,16 @@ public final class WebChatServer {
         if (message == null) {
             return;
         }
-        Map<String, Object> updated = room.history().edit(id, username, message, linkPreviews.forText(message));
+        Map<String, Object> cachedPreview = linkPreviews.cachedForText(message);
+        Map<String, Object> updated = room.history().edit(id, username, message, cachedPreview);
         if (updated == null) {
             send(ctx, error("You can only edit your own messages."));
             return;
         }
         deliver(room, updated, true);
+        if (cachedPreview == null) {
+            schedulePreview(room, id, message);
+        }
     }
 
     private void deleteMessage(WsContext ctx, Room room, String username, String id) {

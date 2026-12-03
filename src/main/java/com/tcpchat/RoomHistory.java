@@ -64,6 +64,21 @@ final class RoomHistory {
         return copy(message);
     }
 
+    synchronized Map<String, Object> attachPreview(String id, String expectedText, Map<String, Object> preview) {
+        if (preview == null) {
+            return null;
+        }
+        Map<String, Object> message = messages.get(id);
+        if (message == null || Boolean.TRUE.equals(message.get("deleted"))) {
+            return null;
+        }
+        if (!expectedText.equals(message.get("text"))) {
+            return null;
+        }
+        message.put("preview", copyValue(preview));
+        return copy(message);
+    }
+
     synchronized Map<String, Object> delete(String id, String username) {
         Map<String, Object> message = owned(id, username);
         if (message == null) {
