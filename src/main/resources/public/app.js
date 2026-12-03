@@ -564,6 +564,14 @@ function refreshGroupingAround(item) {
   }
 }
 
+function syncPickerReactions(item, data) {
+  const reactions = data.reactions || {};
+  for (const btn of item.querySelectorAll(".react-picker button[data-emoji]")) {
+    const people = reactions[btn.dataset.emoji] || [];
+    btn.classList.toggle("mine", people.some((name) => sameName(name, me)));
+  }
+}
+
 function renderMessage(data) {
   lastSystem = "";
   const kind = messageKind(data);
@@ -573,68 +581,145 @@ function renderMessage(data) {
     item = document.createElement("li");
     if (data.id) item.dataset.id = data.id;
   }
-  item.className = sameName(data.from, me) ? "msg mine" : "msg theirs";
-  if (kind === "pm") item.classList.add("pm");
-  if (data.edited && !data.deleted) item.classList.add("edited");
+  item._msgData = data;
+
+  const isMine = sameName(data.from, me);
+  item.classList.add("msg");
+  item.classList.toggle("mine", isMine);
+  item.classList.toggle("theirs", !isMine);
+  item.classList.toggle("pm", kind === "pm");
+  item.classList.toggle("edited", Boolean(data.edited && !data.deleted));
   item.dataset.from = data.from || "";
   item.dataset.kind = kind;
   item.dataset.peer = kind === "pm"
-    ? String(sameName(data.from, me) ? (data.to || "") : (data.from || "")).toLowerCase()
+    ? String(isMine ? (data.to || "") : (data.from || "")).toLowerCase()
     : "";
   item.dataset.timeMs = String(parseTimeMs(data.time));
   item.dataset.deleted = data.deleted ? "true" : "false";
-  item.replaceChildren();
 
-  if (!data.deleted) {
-    item.append(messageToolbar(data, item));
+  let toolbar = item.querySelector(":scope > .msg-toolbar");
+  if (data.deleted) {
+    if (toolbar) toolbar.remove();
+    toolbar = null;
+    item.classList.remove("toolbar-open", "picker-open");
+  } else if (!toolbar) {
+    toolbar = messageToolbar(data, item);
+    item.prepend(toolbar);
+  } else {
+    syncPickerReactions(item, data);
   }
 
-  const meta = document.createElement("span");
-  meta.className = "meta";
-  meta.textContent = kind === "pm"
-    ? sameName(data.from, me)
+  const metaText = kind === "pm"
+    ? isMine
       ? `whisper to ${data.to}`
       : `whisper from ${data.from}`
     : data.from;
-  item.append(meta);
+  let meta = item.querySelector(":scope > .meta");
+  if (!meta) {
+    meta = document.createElement("span");
+    meta.className = "meta";
+    item.insertBefore(meta, toolbar ? toolbar.nextSibling : item.firstChild);
+  }
+  if (meta.textContent !== metaText) meta.textContent = metaText;
 
+  let quote = item.querySelector(":scope > .quote");
   if (data.reply) {
-    const quote = document.createElement("span");
-    quote.className = "quote";
-    quote.textContent = `${data.reply.from}: ${data.reply.text}`;
-    item.append(quote);
+    const quoteText = `${data.reply.from}: ${data.reply.text}`;
+    if (!quote) {
+      quote = document.createElement("span");
+      quote.className = "quote";
+      meta.insertAdjacentElement("afterend", quote);
+    }
+    if (quote.textContent !== quoteText) quote.textContent = quoteText;
+  } else if (quote) {
+    quote.remove();
+    quote = null;
   }
 
-  const body = document.createElement("span");
-  body.className = data.deleted ? "body deleted" : "body";
+  let body = item.querySelector(":scope > .body");
+  if (!body) {
+    body = document.createElement("span");
+    body.className = "body";
+    (quote || meta).insertAdjacentElement("afterend", body);
+  }
+  const text = data.text || "";
   if (data.deleted) {
-    body.textContent = "This message was deleted";
-  } else {
-    appendTextWithLinks(body, data.text || "");
-  }
-  item.append(body);
-
-  if (!data.deleted && data.preview && /^https?:\/\//.test(data.preview.url || "")) {
-    item.append(previewCard(data.preview));
-  }
-  if (!data.deleted) {
-    const reactions = reactionRow(data);
-    if (reactions) item.append(reactions);
+    if (!body.classList.contains("deleted")) {
+      body.className = "body deleted";
+      body.textContent = "This message was deleted";
+      delete item.dataset.rawText;
+    }
+  } else if (created || body.classList.contains("deleted") || item.dataset.rawText !== text) {
+    body.className = "body";
+    body.replaceChildren();
+    appendTextWithLinks(body, text);
+    item.dataset.rawText = text;
   }
 
-  const time = document.createElement("time");
-  time.className = "time";
-  time.dateTime = data.time || new Date().toISOString();
-  time.textContent = formatTime(data.time) + (data.edited && !data.deleted ? " · edited" : "");
-  item.title = time.textContent;
-  item.append(time);
+  const hasPreview = !data.deleted && data.preview && /^https?:\/\//.test(data.preview.url || "");
+  const previewKey = hasPreview ? JSON.stringify(data.preview) : "";
+  let previewEl = item.querySelector(":scope > .preview");
+  if (!hasPreview) {
+    if (previewEl) previewEl.remove();
+    previewEl = null;
+    delete item.dataset.previewKey;
+  } else if (!previewEl || item.dataset.previewKey !== previewKey) {
+    const nextPreview = previewCard(data.preview);
+    if (previewEl) {
+      previewEl.replaceWith(nextPreview);
+    } else {
+      body.insertAdjacentElement("afterend", nextPreview);
+    }
+    previewEl = nextPreview;
+    item.dataset.previewKey = previewKey;
+  }
+
+  const reactionsKey = !data.deleted ? JSON.stringify(data.reactions || {}) : "";
+  let reactionsEl = item.querySelector(":scope > .reactions");
+  if (data.deleted) {
+    if (reactionsEl) reactionsEl.remove();
+    reactionsEl = null;
+    delete item.dataset.reactionsKey;
+  } else if (item.dataset.reactionsKey !== reactionsKey) {
+    const nextReactions = reactionRow(data);
+    if (nextReactions) {
+      if (reactionsEl) {
+        reactionsEl.replaceWith(nextReactions);
+      } else {
+        (previewEl || body).insertAdjacentElement("afterend", nextReactions);
+      }
+      reactionsEl = nextReactions;
+    } else if (reactionsEl) {
+      reactionsEl.remove();
+      reactionsEl = null;
+    }
+    item.dataset.reactionsKey = reactionsKey;
+  }
+
+  let time = item.querySelector(":scope > .time");
+  const timeText = formatTime(data.time) + (data.edited && !data.deleted ? " · edited" : "");
+  if (!time) {
+    time = document.createElement("time");
+    time.className = "time";
+    (reactionsEl || previewEl || body).insertAdjacentElement("afterend", time);
+  }
+  const isoTime = data.time || new Date().toISOString();
+  if (time.dateTime !== isoTime) time.dateTime = isoTime;
+  if (time.textContent !== timeText) time.textContent = timeText;
+  if (item.title !== timeText) item.title = timeText;
 
   const seen = (data.seen || []).filter((name) => !sameName(name, data.from));
-  if (seen.length) {
-    const receipt = document.createElement("span");
-    receipt.className = "seen";
-    receipt.textContent = `Seen by ${seen.join(", ")}`;
-    item.append(receipt);
+  const seenText = seen.length ? `Seen by ${seen.join(", ")}` : "";
+  let receipt = item.querySelector(":scope > .seen");
+  if (seenText) {
+    if (!receipt) {
+      receipt = document.createElement("span");
+      receipt.className = "seen";
+      time.insertAdjacentElement("afterend", receipt);
+    }
+    if (receipt.textContent !== seenText) receipt.textContent = seenText;
+  } else if (receipt) {
+    receipt.remove();
   }
 
   if (created) messages.append(item);
@@ -740,6 +825,7 @@ function messageToolbar(data, item) {
     const people = reactions[emoji] || [];
     const btn = document.createElement("button");
     btn.type = "button";
+    btn.dataset.emoji = emoji;
     btn.textContent = emoji;
     btn.setAttribute("aria-label", `React with ${emoji}`);
     if (people.some((name) => sameName(name, me))) btn.classList.add("mine");
@@ -759,7 +845,7 @@ function messageToolbar(data, item) {
   reply.addEventListener("click", (event) => {
     event.stopPropagation();
     closeMessageToolbars();
-    startReply(data);
+    startReply(item._msgData || data);
   });
   bar.append(reply);
 
@@ -771,7 +857,7 @@ function messageToolbar(data, item) {
     edit.addEventListener("click", (event) => {
       event.stopPropagation();
       closeMessageToolbars();
-      startEdit(data);
+      startEdit(item._msgData || data);
     });
     const remove = document.createElement("button");
     remove.type = "button";

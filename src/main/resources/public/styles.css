@@ -371,7 +371,7 @@ aside {
   border: 1px solid var(--line);
   border-radius: 0.4rem;
   background: var(--bg);
-  color: var(--text);
+  color: var(--ink);
   font-size: 0.68rem;
   cursor: pointer;
 }
@@ -400,7 +400,7 @@ aside {
   border: 1px solid var(--line);
   border-radius: 0.4rem;
   background: var(--bg);
-  color: var(--text);
+  color: var(--ink);
   padding: 0.3rem 0.5rem;
   font-size: 0.72rem;
   cursor: pointer;
