@@ -1,0 +1,404 @@
+package com.tcpchat;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class WebChatServerIntegrationTest {
+    private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private WebChatServer server;
+    private HttpClient http;
+    private URI wsUri;
+    private URI baseUri;
+
+    @BeforeEach
+    void setUp() {
+        server = new WebChatServer();
+        server.start(0);
+        int port = server.port();
+        wsUri = URI.create("ws://localhost:" + port + "/ws");
+        baseUri = URI.create("http://localhost:" + port);
+        http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (server != null) {
+            server.stop();
+        }
+    }
+
+    @Test
+    void chatPrivateMessagesAndBatchedSeen() throws Exception {
+        try (TestClient alice = connectClient();
+             TestClient bob = connectClient()) {
+
+            alice.send(Map.of(
+                    "type", "join",
+                    "room", "general",
+                    "username", "alice",
+                    "token", "token-alice-1234",
+                    "lifetime", "1h"
+            ));
+            Map<String, Object> aliceWelcome = alice.awaitType("welcome");
+            assertEquals("general", aliceWelcome.get("room"));
+            assertEquals("owner", aliceWelcome.get("role"));
+
+            alice.send(Map.of("type", "chat", "text", "Hello world"));
+            Map<String, Object> msg1 = alice.awaitType("chat");
+            String msg1Id = String.valueOf(msg1.get("id"));
+
+            alice.send(Map.of("type", "chat", "text", "Second message"));
+            Map<String, Object> msg2 = alice.awaitType("chat");
+            String msg2Id = String.valueOf(msg2.get("id"));
+
+            // Bob joins and marks both historical messages seen in one batch
+            bob.send(Map.of(
+                    "type", "join",
+                    "room", "general",
+                    "username", "bob",
+                    "token", "token-bob-123456"
+            ));
+            Map<String, Object> bobWelcome = bob.awaitType("welcome");
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> history = (List<Map<String, Object>>) bobWelcome.get("history");
+            assertEquals(2, history.size());
+
+            bob.send(Map.of("type", "seen", "ids", List.of(msg1Id, msg2Id)));
+            Map<String, Object> seenEvent = alice.awaitType("seen");
+            assertEquals("bob", seenEvent.get("user"));
+            assertEquals(List.of(msg1Id, msg2Id), seenEvent.get("ids"));
+            // Should NOT send update storms for seen receipts
+            assertFalse(alice.hasPendingType("update"));
+
+            // PM and PM seen only go to participants
+            try (TestClient carol = connectClient()) {
+                carol.send(Map.of(
+                        "type", "join",
+                        "room", "general",
+                        "username", "carol",
+                        "token", "token-carol-1234"
+                ));
+                carol.awaitType("welcome");
+
+                alice.send(Map.of("type", "pm", "to", "bob", "text", "Secret note"));
+                Map<String, Object> pm = bob.awaitType("pm");
+                String pmId = String.valueOf(pm.get("id"));
+                assertEquals("Secret note", pm.get("text"));
+
+                bob.send(Map.of("type", "seen", "ids", List.of(pmId)));
+                Map<String, Object> pmSeen = alice.awaitType("seen");
+                assertEquals(List.of(pmId), pmSeen.get("ids"));
+                assertFalse(carol.hasPendingType("pm"));
+                assertFalse(carol.hasPendingType("seen"));
+            }
+        }
+    }
+
+    @Test
+    void failedRoomSwitchPreservesOriginalSessionAndLeaveUnlocksUsername() throws Exception {
+        try (TestClient owner = connectClient();
+             TestClient alice = connectClient();
+             TestClient newcomer = connectClient()) {
+
+            owner.send(Map.of(
+                    "type", "join",
+                    "room", "vault",
+                    "username", "owner",
+                    "token", "token-owner-1234",
+                    "lifetime", "1h",
+                    "privateRoom", true,
+                    "password", "supersecret99"
+            ));
+            owner.awaitType("welcome");
+
+            alice.send(Map.of(
+                    "type", "join",
+                    "room", "lobby",
+                    "username", "alice",
+                    "token", "token-alice-1234",
+                    "lifetime", "1h"
+            ));
+            alice.awaitType("welcome");
+
+            // Attempt switch to #vault with wrong password -> rejected, stays in #lobby
+            alice.send(Map.of(
+                    "type", "join",
+                    "room", "vault",
+                    "username", "alice",
+                    "token", "token-alice-1234",
+                    "password", "wrongpass"
+            ));
+            Map<String, Object> err = alice.awaitType("error");
+            assertTrue(String.valueOf(err.get("text")).contains("private"));
+
+            alice.send(Map.of("type", "chat", "text", "Still in lobby"));
+            Map<String, Object> lobbyChat = alice.awaitType("chat");
+            assertEquals("lobby", lobbyChat.get("room"));
+            assertEquals("Still in lobby", lobbyChat.get("text"));
+
+            // Valid switch to #vault frees alice's username in #lobby immediately
+            alice.send(Map.of(
+                    "type", "join",
+                    "room", "vault",
+                    "username", "alice",
+                    "token", "token-alice-1234",
+                    "password", "supersecret99"
+            ));
+            Map<String, Object> vaultWelcome = alice.awaitType("welcome");
+            assertEquals("vault", vaultWelcome.get("room"));
+
+            newcomer.send(Map.of(
+                    "type", "join",
+                    "room", "lobby",
+                    "username", "alice",
+                    "token", "token-other-9999"
+            ));
+            Map<String, Object> newcomerWelcome = newcomer.awaitType("welcome");
+            assertEquals("lobby", newcomerWelcome.get("room"));
+            assertEquals("alice", newcomerWelcome.get("username"));
+
+            // Explicit leave unlocks username in #vault too
+            alice.send(Map.of("type", "leave"));
+            Map<String, Object> leftNotice = owner.await(m ->
+                    "system".equals(m.get("type")) && String.valueOf(m.get("text")).contains("alice left"));
+            assertNotNull(leftNotice);
+
+            newcomer.send(Map.of(
+                    "type", "join",
+                    "room", "vault",
+                    "username", "alice",
+                    "token", "token-other-9999",
+                    "password", "supersecret99"
+            ));
+            assertEquals("vault", newcomer.awaitType("welcome").get("room"));
+        }
+    }
+
+    @Test
+    void kickPreservesMuteOverWebSocket() throws Exception {
+        try (TestClient owner = connectClient();
+             TestClient troublemaker = connectClient()) {
+
+            owner.send(Map.of(
+                    "type", "join",
+                    "room", "modroom",
+                    "username", "owner",
+                    "token", "token-owner-1234",
+                    "lifetime", "1h"
+            ));
+            owner.awaitType("welcome");
+
+            troublemaker.send(Map.of(
+                    "type", "join",
+                    "room", "modroom",
+                    "username", "troll",
+                    "token", "token-troll-1234"
+            ));
+            troublemaker.awaitType("welcome");
+
+            owner.send(Map.of("type", "mute", "to", "troll"));
+            owner.await(m -> "system".equals(m.get("type")) && String.valueOf(m.get("text")).contains("muted"));
+
+            owner.send(Map.of("type", "kick", "to", "troll"));
+            Map<String, Object> kicked = troublemaker.awaitType("kicked");
+            assertEquals("modroom", kicked.get("room"));
+
+            // Rejoin as same username: should still be muted
+            troublemaker.send(Map.of(
+                    "type", "join",
+                    "room", "modroom",
+                    "username", "troll",
+                    "token", "token-troll-1234"
+            ));
+            troublemaker.awaitType("welcome");
+            troublemaker.send(Map.of("type", "chat", "text", "Can I talk?"));
+            Map<String, Object> muteErr = troublemaker.awaitType("error");
+            assertEquals("You are muted in this room.", muteErr.get("text"));
+        }
+    }
+
+    @Test
+    void passwordBruteForceTriggersBackoffOverWebSocket() throws Exception {
+        try (TestClient owner = connectClient();
+             TestClient attacker = connectClient()) {
+
+            owner.send(Map.of(
+                    "type", "join",
+                    "room", "lockedroom",
+                    "username", "owner",
+                    "token", "token-owner-1234",
+                    "lifetime", "1h",
+                    "privateRoom", true,
+                    "password", "correcthorse123"
+            ));
+            owner.awaitType("welcome");
+
+            for (int attempt = 1; attempt <= 2; attempt++) {
+                attacker.send(Map.of(
+                        "type", "join",
+                        "room", "lockedroom",
+                        "username", "guest",
+                        "token", "token-guest-1234",
+                        "password", "wrongpass-" + attempt
+                ));
+                Map<String, Object> err = attacker.awaitType("error");
+                assertTrue(String.valueOf(err.get("text")).contains("This room is private"));
+            }
+
+            // 3rd failed attempt triggers backoff lock
+            attacker.send(Map.of(
+                    "type", "join",
+                    "room", "lockedroom",
+                    "username", "guest",
+                    "token", "token-guest-1234",
+                    "password", "wrongpass-3"
+            ));
+            Map<String, Object> lockedErr = attacker.awaitType("error");
+            assertTrue(String.valueOf(lockedErr.get("text")).contains("Too many failed attempts"));
+
+            // Even the right password is blocked during active backoff
+            attacker.send(Map.of(
+                    "type", "join",
+                    "room", "lockedroom",
+                    "username", "guest",
+                    "token", "token-guest-1234",
+                    "password", "correcthorse123"
+            ));
+            Map<String, Object> blockedErr = attacker.awaitType("error");
+            assertTrue(String.valueOf(blockedErr.get("text")).contains("Too many failed attempts"));
+        }
+    }
+
+    @Test
+    void httpRoomEndpointsHidePrivateRooms() throws Exception {
+        try (TestClient pub = connectClient();
+             TestClient priv = connectClient()) {
+
+            pub.send(Map.of(
+                    "type", "join",
+                    "room", "public-hub",
+                    "username", "alice",
+                    "token", "token-alice-1234",
+                    "lifetime", "1h"
+            ));
+            pub.awaitType("welcome");
+
+            priv.send(Map.of(
+                    "type", "join",
+                    "room", "hidden-hub",
+                    "username", "bob",
+                    "token", "token-bob-123456",
+                    "lifetime", "1h",
+                    "privateRoom", true,
+                    "password", "secretpass99"
+            ));
+            priv.awaitType("welcome");
+
+            HttpResponse<String> roomsResp = http.send(
+                    HttpRequest.newBuilder(baseUri.resolve("/rooms")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, roomsResp.statusCode());
+            assertTrue(roomsResp.body().contains("public-hub"));
+            assertFalse(roomsResp.body().contains("hidden-hub"));
+
+            HttpResponse<String> invalidRoomResp = http.send(
+                    HttpRequest.newBuilder(baseUri.resolve("/room?name=bad%20room")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(400, invalidRoomResp.statusCode());
+        }
+    }
+
+    private TestClient connectClient() {
+        TestClient client = new TestClient();
+        WebSocket ws = http.newWebSocketBuilder()
+                .connectTimeout(Duration.ofSeconds(3))
+                .buildAsync(wsUri, client)
+                .join();
+        client.ws = ws;
+        return client;
+    }
+
+    private static final class TestClient implements WebSocket.Listener, AutoCloseable {
+        private final BlockingQueue<Map<String, Object>> inbox = new LinkedBlockingQueue<>();
+        private final StringBuilder buffer = new StringBuilder();
+        private volatile WebSocket ws;
+
+        @Override
+        public void onOpen(WebSocket webSocket) {
+            webSocket.request(1);
+        }
+
+        @Override
+        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+            buffer.append(data);
+            if (last) {
+                try {
+                    inbox.add(MAPPER.readValue(buffer.toString(), MAP_TYPE));
+                } catch (Exception ignored) {
+                }
+                buffer.setLength(0);
+            }
+            webSocket.request(1);
+            return null;
+        }
+
+        void send(Map<String, Object> payload) throws Exception {
+            ws.sendText(MAPPER.writeValueAsString(payload), true).join();
+        }
+
+        Map<String, Object> awaitType(String type) throws InterruptedException {
+            return await(m -> type.equals(m.get("type")));
+        }
+
+        Map<String, Object> await(Predicate<Map<String, Object>> predicate) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+            while (System.nanoTime() < deadline) {
+                long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+                Map<String, Object> next = inbox.poll(remainingMs, TimeUnit.MILLISECONDS);
+                if (next != null && predicate.test(next)) {
+                    return next;
+                }
+            }
+            throw new AssertionError("Timed out waiting for expected WebSocket message");
+        }
+
+        boolean hasPendingType(String type) throws InterruptedException {
+            Thread.sleep(60);
+            return inbox.stream().anyMatch(m -> type.equals(m.get("type")));
+        }
+
+        @Override
+        public void close() {
+            if (ws != null) {
+                try {
+                    ws.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+}

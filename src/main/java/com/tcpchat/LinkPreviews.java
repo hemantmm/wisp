@@ -1,8 +1,11 @@
 package com.tcpchat;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -17,6 +20,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -31,6 +40,7 @@ final class LinkPreviews {
     private static final int MAX_CACHE_ENTRIES = 256;
     private static final long HIT_TTL_MS = Duration.ofMinutes(10).toMillis();
     private static final long MISS_TTL_MS = Duration.ofMinutes(2).toMillis();
+    private static final Duration DEFAULT_FETCH_TIMEOUT = Duration.ofSeconds(3);
 
     private final HttpClient http = HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.NEVER)
@@ -38,6 +48,11 @@ final class LinkPreviews {
             .build();
     private final ExecutorService executor = Executors.newFixedThreadPool(4, task -> {
         Thread thread = new Thread(task, "link-previews");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor(task -> {
+        Thread thread = new Thread(task, "link-previews-watchdog");
         thread.setDaemon(true);
         return thread;
     });
@@ -50,13 +65,26 @@ final class LinkPreviews {
     };
     private final ConcurrentHashMap<String, CompletableFuture<Map<String, Object>>> inFlight = new ConcurrentHashMap<>();
     private final Fetcher fetcher;
+    private final Duration fetchTimeout;
 
     LinkPreviews() {
-        this.fetcher = null;
+        this(null, DEFAULT_FETCH_TIMEOUT);
     }
 
     LinkPreviews(Fetcher fetcher) {
+        this(fetcher, DEFAULT_FETCH_TIMEOUT);
+    }
+
+    LinkPreviews(Fetcher fetcher, Duration fetchTimeout) {
         this.fetcher = fetcher;
+        this.fetchTimeout = fetchTimeout != null && !fetchTimeout.isNegative() && !fetchTimeout.isZero()
+                ? fetchTimeout
+                : DEFAULT_FETCH_TIMEOUT;
+    }
+
+    void close() {
+        executor.shutdownNow();
+        watchdog.shutdownNow();
     }
 
     private record CacheEntry(Map<String, Object> preview, long expiresAtMs) {}
@@ -104,18 +132,41 @@ final class LinkPreviews {
             return existing.thenApply(LinkPreviews::copyPreview);
         }
 
-        CompletableFuture.runAsync(() -> {
+        AtomicBoolean settled = new AtomicBoolean(false);
+        AtomicReference<Future<?>> workerFuture = new AtomicReference<>();
+        long timeoutMs = Math.max(1L, fetchTimeout.toMillis());
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+
+        ScheduledFuture<?> timeoutTask = watchdog.schedule(() -> {
+            if (settled.compareAndSet(false, true)) {
+                cacheResult(raw, null);
+                inFlight.remove(raw, created);
+                created.complete(null);
+                Future<?> running = workerFuture.get();
+                if (running != null) {
+                    running.cancel(true);
+                }
+            }
+        }, timeoutMs, TimeUnit.MILLISECONDS);
+
+        Future<?> submitted = executor.submit(() -> {
             Map<String, Object> result = null;
             try {
-                result = fetcher != null ? fetcher.fetch(uri) : fetch(uri, 0);
+                result = fetcher != null ? fetcher.fetch(uri) : fetch(uri, 0, deadlineNanos);
             } catch (Exception ignored) {
                 result = null;
             } finally {
-                Map<String, Object> immutable = cacheResult(raw, result);
-                inFlight.remove(raw, created);
-                created.complete(immutable);
+                timeoutTask.cancel(false);
+                if (settled.compareAndSet(false, true)) {
+                    Map<String, Object> immutable = cacheResult(raw, result);
+                    inFlight.remove(raw, created);
+                    created.complete(immutable);
+                } else {
+                    inFlight.remove(raw, created);
+                }
             }
-        }, executor);
+        });
+        workerFuture.set(submitted);
 
         return created.thenApply(LinkPreviews::copyPreview);
     }
@@ -156,12 +207,13 @@ final class LinkPreviews {
         return preview == null ? null : new LinkedHashMap<>(preview);
     }
 
-    private Map<String, Object> fetch(URI uri, int redirects) throws Exception {
-        if (!isPublicHttp(uri)) {
+    private Map<String, Object> fetch(URI uri, int redirects, long deadlineNanos) throws Exception {
+        long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+        if (remainingMs <= 0 || !isPublicHttp(uri)) {
             return null;
         }
         HttpRequest request = HttpRequest.newBuilder(uri)
-                .timeout(Duration.ofSeconds(2))
+                .timeout(Duration.ofMillis(Math.min(2_000L, remainingMs)))
                 .header("User-Agent", "WispLinkPreview")
                 .header("Accept", "text/html,application/xhtml+xml")
                 .GET()
@@ -170,24 +222,17 @@ final class LinkPreviews {
         int status = response.statusCode();
         if (status >= 300 && status < 400 && redirects < 2) {
             String location = response.headers().firstValue("location").orElse("");
-            if (response.body() != null) {
-                response.body().close();
-            }
+            closeQuietly(response.body());
             if (location.isBlank()) {
                 return null;
             }
-            return fetch(uri.resolve(location), redirects + 1);
+            return fetch(uri.resolve(location), redirects + 1, deadlineNanos);
         }
         if (status < 200 || status >= 300) {
-            if (response.body() != null) {
-                response.body().close();
-            }
+            closeQuietly(response.body());
             return null;
         }
-        String body;
-        try (InputStream stream = response.body()) {
-            body = stream == null ? "" : new String(stream.readNBytes(MAX_BODY), StandardCharsets.UTF_8);
-        }
+        String body = readBody(response.body(), deadlineNanos);
         Map<String, Object> preview = new LinkedHashMap<>();
         preview.put("url", uri.toString());
         preview.put("site", uri.getHost());
@@ -210,6 +255,47 @@ final class LinkPreviews {
             }
         }
         return preview;
+    }
+
+    String readBody(InputStream stream, long deadlineNanos) throws IOException {
+        if (stream == null) {
+            return "";
+        }
+        long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+        if (remainingMs <= 0) {
+            closeQuietly(stream);
+            throw new SocketTimeoutException("Link preview body read timed out");
+        }
+        ScheduledFuture<?> abort = watchdog.schedule(() -> closeQuietly(stream), remainingMs, TimeUnit.MILLISECONDS);
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int remaining = MAX_BODY;
+            while (remaining > 0) {
+                if (System.nanoTime() - deadlineNanos >= 0) {
+                    throw new SocketTimeoutException("Link preview body read timed out");
+                }
+                int read = stream.read(buffer, 0, Math.min(buffer.length, remaining));
+                if (read == -1) {
+                    break;
+                }
+                out.write(buffer, 0, read);
+                remaining -= read;
+            }
+            return out.toString(StandardCharsets.UTF_8);
+        } finally {
+            abort.cancel(false);
+            closeQuietly(stream);
+        }
+    }
+
+    private static void closeQuietly(InputStream stream) {
+        if (stream != null) {
+            try {
+                stream.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     static boolean isPublicHttp(URI uri) throws Exception {

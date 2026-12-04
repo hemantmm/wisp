@@ -1,6 +1,13 @@
 package com.tcpchat;
 
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -12,80 +19,71 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
-public final class RoomTest {
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
-    public static void main(String[] args) throws Exception {
-        System.out.println("Running Room & RoomManager verification tests...");
-        testNormalizeAndValidation();
-        testRoomOpenAndLifetime();
-        testRoomHistoryIsolation();
-        testRoomModeration();
-        testPrivateRoomAccess();
-        testLastPersonLeavesClosesRoom();
-        testMultiRoomManager();
-        testLinkPreviewsAsyncAndCache();
-        testHistoryAttachPreview();
-        testKickPreservesMuteAndRevokesAccess();
-        testLeaveReleasesUsernameAndTransfersOwner();
-        testBatchedSeenReceipts();
-        System.out.println("All verification tests passed successfully!");
+class RoomTest {
+
+    @Test
+    void normalizeAndValidation() {
+        assertEquals("general", Room.normalize(null));
+        assertEquals("general", Room.normalize(""));
+        assertEquals("general", Room.normalize("   "));
+        assertEquals("general", Room.normalize("#"));
+        assertEquals("engineering", Room.normalize("#engineering"));
+        assertEquals("engineering", Room.normalize("engineering"));
+        assertEquals("team-alpha_1", Room.normalize("#team-alpha_1"));
+        assertNull(Room.normalize("invalid with spaces"));
+        assertNull(Room.normalize("name$#special!"));
+        assertNull(Room.normalize("a".repeat(35)));
     }
 
-    private static void testNormalizeAndValidation() {
-        check("general".equals(Room.normalize(null)), "null should normalize to general");
-        check("general".equals(Room.normalize("")), "empty should normalize to general");
-        check("general".equals(Room.normalize("   ")), "spaces should normalize to general");
-        check("general".equals(Room.normalize("#")), "# should normalize to general");
-        check("engineering".equals(Room.normalize("#engineering")), "#engineering should normalize to engineering");
-        check("engineering".equals(Room.normalize("engineering")), "engineering should normalize to engineering");
-        check("team-alpha_1".equals(Room.normalize("#team-alpha_1")), "valid slug should normalize");
-        check(Room.normalize("invalid with spaces") == null, "spaces in name should be invalid");
-        check(Room.normalize("name$#special!") == null, "special chars should be invalid");
-        check(Room.normalize("a".repeat(35)) == null, "names > 30 chars should be invalid");
-        System.out.println("✓ Room.normalize and validation checks passed");
-    }
-
-    private static void testRoomOpenAndLifetime() {
+    @Test
+    void roomOpenAndLifetime() {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
         try {
             Room room = new Room("test", scheduler, null);
-            check(!room.isOpen(), "Room should initially be closed");
+            assertFalse(room.isOpen());
 
-            check(room.open("alice", "1h"), "Room open with 1h should succeed");
-            check(room.isOpen(), "Room should be open");
-            check("1h".equals(room.roomFields().get("lifetime")), "Lifetime should be 1h");
-            check("alice".equals(room.roomFields().get("creator")), "Creator should be alice");
-            check(room.roomFields().get("expiresAt") != null, "ExpiresAt should be set");
+            assertTrue(room.open("alice", "1h"));
+            assertTrue(room.isOpen());
+            assertEquals("1h", room.roomFields().get("lifetime"));
+            assertEquals("alice", room.roomFields().get("creator"));
+            assertNotNull(room.roomFields().get("expiresAt"));
 
-            // Subsequent open should preserve initial lifetime
-            check(room.open("bob", "24h"), "Second open should return true without changing lifetime");
-            check("1h".equals(room.roomFields().get("lifetime")), "Lifetime must remain 1h");
-            System.out.println("✓ Room open and lifetime checks passed");
+            assertTrue(room.open("bob", "24h"));
+            assertEquals("1h", room.roomFields().get("lifetime"));
         } finally {
             scheduler.shutdownNow();
         }
     }
 
-    private static void testRoomHistoryIsolation() {
+    @Test
+    void roomHistoryIsolation() {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
         try {
             Room room = new Room("standup", scheduler, null);
             Map<String, Object> msg = Map.of("id", "msg-1", "from", "alice", "text", "Morning team!");
 
-            check(!room.remember(msg), "Unopened room cannot remember messages");
+            assertFalse(room.remember(msg));
             room.open("alice", "last");
-            check(room.remember(msg), "Open room remembers messages");
+            assertTrue(room.remember(msg));
 
             List<Map<String, Object>> history = room.history().forUser("alice");
-            check(history.size() == 1, "Alice should see 1 message");
-            check("Morning team!".equals(history.get(0).get("text")), "Message text matches");
-            System.out.println("✓ Room history checks passed");
+            assertEquals(1, history.size());
+            assertEquals("Morning team!", history.get(0).get("text"));
         } finally {
             scheduler.shutdownNow();
         }
     }
 
-    private static void testRoomModeration() {
+    @Test
+    void roomModeration() {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
         try {
             Room room = new Room("moderated", scheduler, null);
@@ -96,104 +94,94 @@ public final class RoomTest {
             room.registry().claim("member", "token-member-123", connection);
             room.open("owner", "1h");
 
-            check("owner".equals(room.roleOf("owner")), "Room creator should be owner");
-            check(!room.promote("member", "mod"), "Members cannot promote moderators");
-            check(!room.canModerateUser("member", "mod"), "Members cannot moderate other users");
-            check(room.promote("owner", "mod"), "Owner should promote a known room user");
-            check(room.promote("owner", "othermod"), "Owner can promote a second moderator");
-            check("moderator".equals(room.roleOf("mod")), "Promoted user should have moderator role");
-            check(room.canModerateUser("mod", "member"), "Moderators can act on members");
-            check(!room.canModerateUser("mod", "othermod"), "Moderators cannot act on moderators");
-            check(!room.canModerateUser("mod", "owner"), "Moderators cannot act on the owner");
-            check(!room.canModerateUser("mod", "mod"), "Moderators cannot act on themselves");
+            assertEquals("owner", room.roleOf("owner"));
+            assertFalse(room.promote("member", "mod"));
+            assertFalse(room.canModerateUser("member", "mod"));
+            assertTrue(room.promote("owner", "mod"));
+            assertTrue(room.promote("owner", "othermod"));
+            assertEquals("moderator", room.roleOf("mod"));
+            assertTrue(room.canModerateUser("mod", "member"));
+            assertFalse(room.canModerateUser("mod", "othermod"));
+            assertFalse(room.canModerateUser("mod", "owner"));
+            assertFalse(room.canModerateUser("mod", "mod"));
 
-            check(room.setMuted("mod", "member", true), "Moderator can mute a member");
-            check(room.isMuted("member"), "Muted state should be recorded");
-            check(!room.setMuted("mod", "othermod", true), "Moderator cannot mute another moderator");
-            check(room.setMuted("owner", "mod", true), "Owner can mute a moderator");
-            check(room.setMuted("owner", "member", false), "Owner can unmute a member");
-            check(!room.isMuted("member"), "Unmuted state should be cleared");
-            check(room.demote("owner", "mod"), "Owner can demote a moderator");
-            check("member".equals(room.roleOf("mod")), "Demoted user should return to member role");
+            assertTrue(room.setMuted("mod", "member", true));
+            assertTrue(room.isMuted("member"));
+            assertFalse(room.setMuted("mod", "othermod", true));
+            assertTrue(room.setMuted("owner", "mod", true));
+            assertTrue(room.setMuted("owner", "member", false));
+            assertFalse(room.isMuted("member"));
+            assertTrue(room.demote("owner", "mod"));
+            assertEquals("member", room.roleOf("mod"));
 
             room.remember(Map.of("id", "public-1", "type", "chat", "from", "member", "text", "Public"));
-            room.remember(Map.of("id", "private-1", "type", "pm", "from", "member",
-                    "to", "owner", "text", "Private"));
-            check(room.history().deleteByModerator("public-1") != null, "Moderator deletion can target public messages");
-            check(room.history().deleteByModerator("private-1") == null, "Moderator deletion cannot target private messages");
+            room.remember(Map.of("id", "private-1", "type", "pm", "from", "member", "to", "owner", "text", "Private"));
+            assertNotNull(room.history().deleteByModerator("public-1"));
+            assertNull(room.history().deleteByModerator("private-1"));
+
             room.endRoom(false);
-            check(!room.isMuted("mod"), "Room end clears mute state");
-            check("member".equals(room.roleOf("othermod")), "Room end clears moderator roles");
-            System.out.println("✓ Room moderation checks passed");
+            assertFalse(room.isMuted("mod"));
+            assertEquals("member", room.roleOf("othermod"));
         } finally {
             scheduler.shutdownNow();
         }
     }
 
-    private static void testPrivateRoomAccess() {
+    @Test
+    void privateRoomAccess() {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
         try {
             Room invalidPasswordRoom = new Room("invalid-password", scheduler, null);
-            check(!invalidPasswordRoom.open("owner", "1h", true, "short"),
-                    "Private room creation must reject short passwords");
-            check(!invalidPasswordRoom.isOpen(), "Invalid private-room password must not open the room");
+            assertFalse(invalidPasswordRoom.open("owner", "1h", true, "short"));
+            assertFalse(invalidPasswordRoom.isOpen());
 
             Room room = new Room("private-room", scheduler, null);
             ChatConnection ownerConnection = payload -> {};
             ChatConnection memberConnection = payload -> {};
             room.registry().claim("owner", "token-owner-123", ownerConnection);
             room.registry().claim("member", "token-member-123", memberConnection);
-            check(room.open("owner", "1h"), "Public room should open");
-            check(room.configurePrivacy("owner", true, "correct horse battery"), "Owner can make room private");
-            check(room.isPrivate(), "Room should report private");
-            check(room.hasPassword(), "Room password should be configured");
-            check(!room.roomFields().containsKey("password"), "Room status must not expose the password");
+            assertTrue(room.open("owner", "1h"));
+            assertTrue(room.configurePrivacy("owner", true, "correct horse battery"));
+            assertTrue(room.isPrivate());
+            assertTrue(room.hasPassword());
+            assertFalse(room.roomFields().containsKey("password"));
 
-            check(room.canJoin("member", "token-member-123", null, null),
-                    "Users present when privacy is enabled should keep access");
-            check(!room.canJoin("stranger", "token-stranger-123", null, null),
-                    "Room names alone must not grant access");
-            check(!room.canJoin("stranger", "token-stranger-123", null, "wrong password"),
-                    "Wrong password must be rejected");
-            check(room.canJoin("stranger", "token-stranger-123", null, "correct horse battery"),
-                    "Correct password should grant access");
+            assertTrue(room.canJoin("member", "token-member-123", null, null));
+            assertFalse(room.canJoin("stranger", "token-stranger-123", null, null));
+            assertFalse(room.canJoin("stranger", "token-stranger-123", null, "wrong password"));
+            assertTrue(room.canJoin("stranger", "token-stranger-123", null, "correct horse battery"));
+
             room.registry().claim("stranger", "token-stranger-123", memberConnection);
             room.authorize("stranger");
-            check(room.canJoin("stranger", "token-stranger-123", null, null),
-                    "Authorized users can reconnect without credentials using their device token");
-            check(!room.canJoin("stranger", "token-stranger-123", null, "wrong password"),
-                    "Authorized users supplying a wrong password must be rejected");
-            check(!room.canJoin("stranger", "different-token-123", null, null),
-                    "Authorized username with a different device token must not bypass access");
+            assertTrue(room.canJoin("stranger", "token-stranger-123", null, null));
+            assertFalse(room.canJoin("stranger", "token-stranger-123", null, "wrong password"));
+            assertFalse(room.canJoin("stranger", "different-token-123", null, null));
 
             String invite = room.createInvite("owner");
-            check(invite != null && invite.length() >= 40, "Owner should be able to create a strong invite");
-            check(room.canJoin("invitee", "token-invitee-123", invite, null),
-                    "Active invite grants access");
-            check(!room.canJoin("invitee", "token-invitee-123", invite, "wrong password"),
-                    "Active invite must not bypass an explicit wrong password");
-            check(!room.revokeInvite("member", invite), "Non-owner cannot revoke invites");
-            check(room.revokeInvite("owner", invite), "Owner can revoke invite");
-            check(!room.canJoin("newinvitee", "token-newinvitee-123", invite, null),
-                    "Revoked invite must no longer grant access");
-            check(room.invitesFor("member").isEmpty(), "Non-owner cannot list invites");
+            assertNotNull(invite);
+            assertTrue(invite.length() >= 40);
+            assertTrue(room.canJoin("invitee", "token-invitee-123", invite, null));
+            assertFalse(room.canJoin("invitee", "token-invitee-123", invite, "wrong password"));
+            assertFalse(room.revokeInvite("member", invite));
+            assertTrue(room.revokeInvite("owner", invite));
+            assertFalse(room.canJoin("newinvitee", "token-newinvitee-123", invite, null));
+            assertTrue(room.invitesFor("member").isEmpty());
 
-            check(!room.configurePrivacy("owner", true, "short"), "Short passwords must be rejected");
-            check(room.hasPassword(), "Rejected password update must not alter room state");
-            check(!room.configurePrivacy("member", false, null), "Only owner can change room privacy");
-            check(room.configurePrivacy("owner", false, null), "Owner can make room public");
-            check(!room.isPrivate() && !room.hasPassword(), "Making room public clears its password");
+            assertFalse(room.configurePrivacy("owner", true, "short"));
+            assertTrue(room.hasPassword());
+            assertFalse(room.configurePrivacy("member", false, null));
+            assertTrue(room.configurePrivacy("owner", false, null));
+            assertFalse(room.isPrivate());
+            assertFalse(room.hasPassword());
             room.endRoom(false);
-            check(room.invitesFor("owner").isEmpty(), "Ending room clears invite tokens");
+            assertTrue(room.invitesFor("owner").isEmpty());
 
             Room inviteOnly = new Room("invite-only", scheduler, null);
             inviteOnly.registry().claim("owner", "token-owner-456", ownerConnection);
-            check(inviteOnly.open("owner", "1h", true, ""), "Private invite-only room should open");
+            assertTrue(inviteOnly.open("owner", "1h", true, ""));
             String onlyInvite = inviteOnly.createInvite("owner");
-            check(!inviteOnly.canJoin("stranger", "token-stranger-456", null, null),
-                    "Invite-only room rejects joins without an invite");
-            check(inviteOnly.canJoin("stranger", "token-stranger-456", onlyInvite, null),
-                    "Invite-only room accepts active invite");
+            assertFalse(inviteOnly.canJoin("stranger", "token-stranger-456", null, null));
+            assertTrue(inviteOnly.canJoin("stranger", "token-stranger-456", onlyInvite, null));
 
             RoomManager manager = new RoomManager(scheduler);
             Room listed = manager.getOrCreate("listed");
@@ -201,16 +189,15 @@ public final class RoomTest {
             listed.open("listed-owner", "1h");
             hidden.open("hidden-owner", "1h");
             hidden.configurePrivacy("hidden-owner", true, "");
-            check(manager.listActiveRooms().size() == 1
-                            && "listed".equals(manager.listActiveRooms().get(0).get("room")),
-                    "Private rooms should not appear in public room listings");
-            System.out.println("✓ Private room access checks passed");
+            assertEquals(1, manager.listActiveRooms().size());
+            assertEquals("listed", manager.listActiveRooms().get(0).get("room"));
         } finally {
             scheduler.shutdownNow();
         }
     }
 
-    private static void testLastPersonLeavesClosesRoom() {
+    @Test
+    void lastPersonLeavesClosesRoom() {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
         try {
             AtomicBoolean closed = new AtomicBoolean(false);
@@ -220,30 +207,29 @@ public final class RoomTest {
             List<Map<String, Object>> received = new ArrayList<>();
             ChatConnection conn = received::add;
 
-            ClientRegistry.Claim claim = room.registry().claim("alice", "token-12345", conn);
-            check(claim == ClientRegistry.Claim.NEW, "Alice claim should be NEW");
-            check(room.registry().usernames().size() == 1, "User list should have 1 user");
+            assertEquals(ClientRegistry.Claim.NEW, room.registry().claim("alice", "token-12345", conn));
+            assertEquals(1, room.registry().usernames().size());
 
-            // Alice departs
             room.departIfStill("alice", conn);
-            check(!room.isOpen(), "Room with 'last' lifetime must close when empty");
-            check(closed.get(), "Closure callback must have fired");
-            check(room.registry().usernames().isEmpty(), "User list should be empty");
-            System.out.println("✓ Last person leaves closure checks passed");
+            assertFalse(room.isOpen());
+            assertTrue(closed.get());
+            assertTrue(room.registry().usernames().isEmpty());
         } finally {
             scheduler.shutdownNow();
         }
     }
 
-    private static void testMultiRoomManager() {
+    @Test
+    void multiRoomManagerIsolation() {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
         try {
             RoomManager manager = new RoomManager(scheduler);
             Room general = manager.getOrCreate("general");
             Room engineering = manager.getOrCreate("engineering");
 
-            check(general != null && engineering != null, "Rooms should be created");
-            check(general != engineering, "Rooms must be distinct instances");
+            assertNotNull(general);
+            assertNotNull(engineering);
+            assertNotSame(general, engineering);
 
             general.open("alice", "1h");
             engineering.open("bob", "24h");
@@ -253,26 +239,25 @@ public final class RoomTest {
             engineering.registry().claim("alice", "token-00000001", conn);
             engineering.registry().claim("bob", "token-00000002", conn);
 
-            check(general.registry().usernames().size() == 1, "General should have 1 user");
-            check(engineering.registry().usernames().size() == 2, "Engineering should have 2 users");
+            assertEquals(1, general.registry().usernames().size());
+            assertEquals(2, engineering.registry().usernames().size());
 
             List<Map<String, Object>> active = manager.listActiveRooms();
-            check(active.size() == 2, "There should be 2 active rooms");
-            check("engineering".equals(active.get(0).get("room")), "Engineering should be listed");
-            check("general".equals(active.get(1).get("room")), "General should be listed");
+            assertEquals(2, active.size());
+            assertEquals("engineering", active.get(0).get("room"));
+            assertEquals("general", active.get(1).get("room"));
 
-            // Closing engineering shouldn't touch general
             engineering.endRoom(false);
-            check(manager.get("engineering") == null, "Engineering should be unmapped after end");
-            check(manager.get("general") != null, "General should still be active");
-            check(manager.listActiveRooms().size() == 1, "Only 1 active room remains");
-            System.out.println("✓ Multi-room manager isolation checks passed");
+            assertNull(manager.get("engineering"));
+            assertNotNull(manager.get("general"));
+            assertEquals(1, manager.listActiveRooms().size());
         } finally {
             scheduler.shutdownNow();
         }
     }
 
-    private static void testLinkPreviewsAsyncAndCache() throws Exception {
+    @Test
+    void linkPreviewsAsyncAndCache() throws Exception {
         AtomicInteger calls = new AtomicInteger(0);
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -289,60 +274,91 @@ public final class RoomTest {
             }
             return Map.of("url", uri.toString(), "title", "Call " + n);
         });
+        try {
+            assertNull(previews.cachedForText("check https://example.com/slow."));
 
-        check(previews.cachedForText("check https://example.com/slow.") == null,
-                "Uncached URL should return null immediately");
+            CompletableFuture<Map<String, Object>> f1 = previews.forTextAsync("look https://example.com/slow.");
+            CompletableFuture<Map<String, Object>> f2 = previews.forTextAsync("again https://example.com/slow)");
+            assertTrue(started.await(2, TimeUnit.SECONDS));
+            assertEquals(1, calls.get());
+            release.countDown();
 
-        CompletableFuture<Map<String, Object>> f1 = previews.forTextAsync("look https://example.com/slow.");
-        CompletableFuture<Map<String, Object>> f2 = previews.forTextAsync("again https://example.com/slow)");
-        check(started.await(2, TimeUnit.SECONDS), "Async fetch should run in background");
-        check(calls.get() == 1, "Concurrent requests for same URL should deduplicate in-flight");
-        release.countDown();
+            Map<String, Object> r1 = f1.get(2, TimeUnit.SECONDS);
+            Map<String, Object> r2 = f2.get(2, TimeUnit.SECONDS);
+            assertNotNull(r1);
+            assertEquals("Slow Example", r1.get("title"));
+            assertNotNull(r2);
+            assertEquals("Slow Example", r2.get("title"));
+            assertNotSame(r1, r2);
 
-        Map<String, Object> r1 = f1.get(2, TimeUnit.SECONDS);
-        Map<String, Object> r2 = f2.get(2, TimeUnit.SECONDS);
-        check(r1 != null && "Slow Example".equals(r1.get("title")), "First future should receive preview");
-        check(r2 != null && "Slow Example".equals(r2.get("title")), "Second future should share result");
-        check(r1 != r2, "Each caller should receive an isolated preview copy");
+            Map<String, Object> cached = previews.cachedForText("https://example.com/slow");
+            assertNotNull(cached);
+            assertEquals("Slow Example", cached.get("title"));
+            assertNotNull(previews.forTextAsync("https://example.com/slow").get(1, TimeUnit.SECONDS));
+            assertEquals(1, calls.get());
 
-        Map<String, Object> cached = previews.cachedForText("https://example.com/slow");
-        check(cached != null && "Slow Example".equals(cached.get("title")), "Subsequent lookup should hit cache");
-        check(previews.forTextAsync("https://example.com/slow").get(1, TimeUnit.SECONDS) != null,
-                "Cached async lookup should succeed");
-        check(calls.get() == 1, "Cache hit should not invoke fetcher again");
+            assertNull(previews.forTextAsync("https://example.com/empty").get(2, TimeUnit.SECONDS));
+            assertNull(previews.forTextAsync("https://example.com/empty").get(2, TimeUnit.SECONDS));
+            assertEquals(2, calls.get());
 
-        check(previews.forTextAsync("https://example.com/empty").get(2, TimeUnit.SECONDS) == null,
-                "Null preview should resolve cleanly");
-        check(previews.forTextAsync("https://example.com/empty").get(2, TimeUnit.SECONDS) == null,
-                "Negative cache should resolve cleanly");
-        check(calls.get() == 2, "Negative cache should prevent repeated fetches");
-
-        check(!LinkPreviews.isPublicHttp(URI.create("http://127.0.0.1/test")), "Loopback must be blocked");
-        check(!LinkPreviews.isPublicHttp(URI.create("http://100.64.0.1/test")), "CGNAT must be blocked");
-        check(!LinkPreviews.isPublicHttp(URI.create("http://[fc00::1]/test")), "IPv6 ULA must be blocked");
-        check(!LinkPreviews.isPublicHttp(URI.create("http://localhost:8080/")), "Localhost must be blocked");
-        System.out.println("✓ LinkPreviews async and caching checks passed");
+            assertFalse(LinkPreviews.isPublicHttp(URI.create("http://127.0.0.1/test")));
+            assertFalse(LinkPreviews.isPublicHttp(URI.create("http://100.64.0.1/test")));
+            assertFalse(LinkPreviews.isPublicHttp(URI.create("http://[fc00::1]/test")));
+            assertFalse(LinkPreviews.isPublicHttp(URI.create("http://localhost:8080/")));
+        } finally {
+            previews.close();
+        }
     }
 
-    private static void testHistoryAttachPreview() {
+    @Test
+    void linkPreviewBodyReadTimesOutOnStalledStream() throws Exception {
+        LinkPreviews previews = new LinkPreviews(null, Duration.ofMillis(120));
+        try (PipedOutputStream out = new PipedOutputStream();
+             PipedInputStream in = new PipedInputStream(out)) {
+            out.write("<html><title>Slow".getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(120);
+            assertThrows(IOException.class, () -> previews.readBody(in, deadline));
+        } finally {
+            previews.close();
+        }
+    }
+
+    @Test
+    void linkPreviewAsyncCapsHungFetcher() throws Exception {
+        CountDownLatch hang = new CountDownLatch(1);
+        LinkPreviews previews = new LinkPreviews(uri -> {
+            hang.await(5, TimeUnit.SECONDS);
+            return Map.of("url", uri.toString(), "title", "Never");
+        }, Duration.ofMillis(100));
+        try {
+            Map<String, Object> result = previews.forTextAsync("https://example.com/hang")
+                    .get(1, TimeUnit.SECONDS);
+            assertNull(result);
+        } finally {
+            hang.countDown();
+            previews.close();
+        }
+    }
+
+    @Test
+    void historyAttachPreview() {
         RoomHistory history = new RoomHistory();
         history.add(Map.of("id", "m1", "type", "chat", "from", "alice", "text", "see https://example.com/a"));
         history.add(Map.of("id", "m2", "type", "chat", "from", "alice", "text", "see https://example.com/b"));
 
-        check(history.attachPreview("m1", "stale text", Map.of("url", "https://example.com/a")) == null,
-                "Stale preview must not attach after message text changed");
+        assertNull(history.attachPreview("m1", "stale text", Map.of("url", "https://example.com/a")));
         Map<String, Object> attached = history.attachPreview("m1", "see https://example.com/a",
                 Map.of("url", "https://example.com/a", "title", "Example A"));
-        check(attached != null && attached.get("preview") != null,
-                "Matching text should attach preview");
+        assertNotNull(attached);
+        assertNotNull(attached.get("preview"));
 
         history.delete("m2", "alice");
-        check(history.attachPreview("m2", "see https://example.com/b", Map.of("url", "https://example.com/b")) == null,
-                "Deleted message must not receive delayed preview");
-        System.out.println("✓ RoomHistory preview attachment checks passed");
+        assertNull(history.attachPreview("m2", "see https://example.com/b", Map.of("url", "https://example.com/b")));
     }
 
-    private static void testKickPreservesMuteAndRevokesAccess() {
+    @Test
+    void kickPreservesMuteAndRevokesAccess() {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
         try {
             Room room = new Room("kick-check", scheduler, null);
@@ -353,23 +369,22 @@ public final class RoomTest {
             room.open("owner", "1h", true, "secretpass");
             room.authorize("member");
             room.setMuted("owner", "member", true);
-            check(room.isMuted("member"), "Member should be muted before kick");
+            assertTrue(room.isMuted("member"));
 
-            check(room.onKicked("member", memberConn), "Kick should succeed");
-            check(room.isMuted("member"), "Kicking a muted user must preserve mute");
-            check(!room.registry().isKnown("member"), "Kicked user's username slot should be released");
-            check(!room.canJoin("member", "token-member-1234", null, null),
-                    "Kicked user must not retain private-room token bypass");
-            check(room.registry().claim("member", "token-newdev-1234", memberConn) == ClientRegistry.Claim.NEW,
-                    "Kicked user (or new device) should be able to rejoin");
-            check(room.isMuted("member"), "Rejoined user with same name remains muted");
-            System.out.println("✓ Kick preserves mute and revokes access checks passed");
+            assertTrue(room.onKicked("member", memberConn));
+            assertTrue(room.isMuted("member"));
+            assertFalse(room.registry().isKnown("member"));
+            assertFalse(room.canJoin("member", "token-member-1234", null, null));
+            assertEquals(ClientRegistry.Claim.NEW,
+                    room.registry().claim("member", "token-newdev-1234", memberConn));
+            assertTrue(room.isMuted("member"));
         } finally {
             scheduler.shutdownNow();
         }
     }
 
-    private static void testLeaveReleasesUsernameAndTransfersOwner() {
+    @Test
+    void leaveReleasesUsernameAndTransfersOwner() {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
         try {
             Room room = new Room("leave-check", scheduler, null);
@@ -383,20 +398,19 @@ public final class RoomTest {
             room.promote("alice", "bob");
 
             room.leaveNow("alice", ownerConn);
-            check("owner".equals(room.roleOf("bob")), "Online moderator should become owner when owner leaves");
-            check("member".equals(room.roleOf("alice")), "Departed owner must not retain owner role");
-            check(!room.canJoin("alice", "token-alice-1234", null, null),
-                    "Explicit leave from private room should revoke device-token reauth");
-            check(room.registry().claim("alice", "token-other-1234", otherConn) == ClientRegistry.Claim.NEW,
-                    "Username should be unlocked immediately after Leave");
-            check("member".equals(room.roleOf("alice")), "New user taking old owner's name must only be member");
-            System.out.println("✓ Leave releases username and transfers owner checks passed");
+            assertEquals("owner", room.roleOf("bob"));
+            assertEquals("member", room.roleOf("alice"));
+            assertFalse(room.canJoin("alice", "token-alice-1234", null, null));
+            assertEquals(ClientRegistry.Claim.NEW,
+                    room.registry().claim("alice", "token-other-1234", otherConn));
+            assertEquals("member", room.roleOf("alice"));
         } finally {
             scheduler.shutdownNow();
         }
     }
 
-    private static void testBatchedSeenReceipts() {
+    @Test
+    void batchedSeenReceipts() {
         RoomHistory history = new RoomHistory();
         history.add(Map.of("id", "c1", "type", "chat", "from", "alice", "text", "hi"));
         history.add(Map.of("id", "c2", "type", "chat", "from", "bob", "text", "self"));
@@ -404,20 +418,12 @@ public final class RoomTest {
         history.add(Map.of("id", "p2", "type", "pm", "from", "alice", "to", "carol", "text", "secret"));
 
         RoomHistory.SeenBatch batch = history.markSeen(List.of("c1", "c2", "p1", "p2", "c1"), "bob");
-        check(batch.publicIds().size() == 1 && "c1".equals(batch.publicIds().get(0)),
-                "Batch should include unseen public messages not authored by viewer");
-        check(batch.pmIdsByPeer().size() == 1 && List.of("p1").equals(batch.pmIdsByPeer().get("alice")),
-                "Batch should route only visible PM receipts to the sender");
+        assertEquals(List.of("c1"), batch.publicIds());
+        assertEquals(1, batch.pmIdsByPeer().size());
+        assertEquals(List.of("p1"), batch.pmIdsByPeer().get("alice"));
 
         RoomHistory.SeenBatch second = history.markSeen(List.of("c1", "p1"), "bob");
-        check(second.publicIds().isEmpty() && second.pmIdsByPeer().isEmpty(),
-                "Duplicate seen calls should produce empty batch");
-        System.out.println("✓ Batched seen receipts checks passed");
-    }
-
-    private static void check(boolean condition, String message) {
-        if (!condition) {
-            throw new AssertionError("Test failed: " + message);
-        }
+        assertTrue(second.publicIds().isEmpty());
+        assertTrue(second.pmIdsByPeer().isEmpty());
     }
 }

@@ -6,6 +6,8 @@ import io.javalin.Javalin;
 import io.javalin.http.staticfiles.Location;
 import io.javalin.websocket.WsContext;
 
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -26,11 +28,21 @@ public final class WebChatServer {
         return thread;
     });
     private final RoomManager roomManager = new RoomManager(departures);
-    private final MessageGuard guard = new MessageGuard();
-    private final LinkPreviews linkPreviews = new LinkPreviews();
+    private final MessageGuard guard;
+    private final LinkPreviews linkPreviews;
     private final ObjectMapper mapper = new ObjectMapper();
     private final ConcurrentHashMap<WsContext, Session> sessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<WsContext, Object> writeLocks = new ConcurrentHashMap<>();
+    private volatile Javalin app;
+
+    public WebChatServer() {
+        this(new MessageGuard(), new LinkPreviews());
+    }
+
+    WebChatServer(MessageGuard guard, LinkPreviews linkPreviews) {
+        this.guard = guard;
+        this.linkPreviews = linkPreviews;
+    }
 
     public static void main(String[] args) {
         int port = DEFAULT_PORT;
@@ -44,12 +56,12 @@ public final class WebChatServer {
     }
 
     void start(int port) {
-        Javalin app = Javalin.create(config -> {
+        Javalin server = Javalin.create(config -> {
             config.staticFiles.add("/public", Location.CLASSPATH);
             config.bundledPlugins.enableCors(cors -> cors.addRule(rule -> rule.anyHost()));
         });
 
-        app.get("/room", ctx -> {
+        server.get("/room", ctx -> {
             String roomName = ctx.queryParam("name");
             if (roomName == null || roomName.isBlank()) {
                 roomName = ctx.queryParam("room");
@@ -70,15 +82,15 @@ public final class WebChatServer {
             }
         });
 
-        app.get("/rooms", ctx -> ctx.json(roomManager.listActiveRooms()));
+        server.get("/rooms", ctx -> ctx.json(roomManager.listActiveRooms()));
 
-        app.get("/r/{room}", ctx -> {
+        server.get("/r/{room}", ctx -> {
             String room = ctx.pathParam("room");
             String normalized = Room.normalize(room);
             ctx.redirect("/#" + (normalized != null ? normalized : Room.DEFAULT_ROOM));
         });
 
-        app.ws("/ws", ws -> {
+        server.ws("/ws", ws -> {
             ws.onConnect(ctx -> {
                 writeLocks.putIfAbsent(ctx, new Object());
                 ctx.enableAutomaticPings(8, TimeUnit.SECONDS);
@@ -88,8 +100,24 @@ public final class WebChatServer {
             ws.onError(ctx -> leave(ctx));
         });
 
-        app.start(port);
-        System.out.println("Chat app listening on http://localhost:" + port);
+        server.start(port);
+        this.app = server;
+        System.out.println("Chat app listening on http://localhost:" + server.port());
+    }
+
+    int port() {
+        Javalin server = app;
+        return server != null ? server.port() : -1;
+    }
+
+    void stop() {
+        Javalin server = app;
+        app = null;
+        if (server != null) {
+            server.stop();
+        }
+        departures.shutdownNow();
+        linkPreviews.close();
     }
 
     private void handleMessage(WsContext ctx, String raw) {
@@ -223,9 +251,21 @@ public final class WebChatServer {
 
     private void joinRoom(WsContext ctx, Room targetRoom, String username, String token, String requestedLifetime,
                          boolean privateRoom, String password, String invite) {
-        if (targetRoom.isOpen() && !targetRoom.canJoin(username, token, invite, password)) {
-            send(ctx, error("This room is private. Join with a valid invite link or room password."));
-            return;
+        String authKey = clientAddress(ctx) + ":" + targetRoom.name();
+        if (targetRoom.isOpen() && targetRoom.isPrivate()) {
+            long retryAfter = guard.authRetryAfterSeconds(authKey);
+            if (retryAfter > 0) {
+                send(ctx, error("Too many failed attempts. Try again in " + retryAfter + "s."));
+                return;
+            }
+            if (!targetRoom.canJoin(username, token, invite, password)) {
+                long lockedFor = guard.recordAuthFailure(authKey);
+                send(ctx, error(lockedFor > 0
+                        ? "Too many failed attempts. Try again in " + lockedFor + "s."
+                        : "This room is private. Join with a valid invite link or room password."));
+                return;
+            }
+            guard.clearAuthFailures(authKey);
         }
         if (!targetRoom.isOpen() && privateRoom && password != null && !password.isEmpty()
                 && (password.length() < 8 || password.length() > 128)) {
@@ -706,6 +746,18 @@ public final class WebChatServer {
         payload.put("type", "system");
         payload.put("text", text);
         return payload;
+    }
+
+    private static String clientAddress(WsContext ctx) {
+        try {
+            SocketAddress remote = ctx.session != null ? ctx.session.getRemoteAddress() : null;
+            if (remote instanceof InetSocketAddress inet && inet.getAddress() != null) {
+                return inet.getAddress().getHostAddress();
+            }
+            return remote != null ? remote.toString() : "unknown";
+        } catch (Exception e) {
+            return "unknown";
+        }
     }
 
     private static String stringify(Object value) {
