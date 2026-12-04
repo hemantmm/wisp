@@ -101,6 +101,7 @@ let pendingPrivateRoom = false;
 let pendingRoomPassword = "";
 let clockTimer;
 let roomOfferTimer;
+let pendingSwitchRoom = null;
 
 function getRoomFromUrl() {
   const hash = (location.hash || "").replace(/^#\/?/, "").trim();
@@ -108,9 +109,12 @@ function getRoomFromUrl() {
 }
 
 function normalizeRoom(name) {
-  if (!name) return "general";
-  const clean = name.replace(/^#/, "").trim().toLowerCase();
-  return ROOM_PATTERN.test(clean) ? clean : "general";
+  if (name === null || name === undefined) return "general";
+  let clean = String(name).trim();
+  if (clean.startsWith("#")) clean = clean.slice(1).trim();
+  if (!clean) return "general";
+  clean = clean.toLowerCase();
+  return ROOM_PATTERN.test(clean) ? clean : null;
 }
 
 function wsUrl() {
@@ -213,6 +217,10 @@ function handle(data) {
         stayInRoom = false;
         showJoinScreen();
         showJoinError(data.text);
+      } else if (pendingSwitchRoom) {
+        pendingSwitchRoom = null;
+        if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+        showToast(data.text, "error");
       } else {
         addSystem(data.text);
         showToast(data.text, "error");
@@ -220,6 +228,7 @@ function handle(data) {
       break;
     case "welcome":
       joined = true;
+      pendingSwitchRoom = null;
       me = data.username;
       myRole = data.role || "member";
       roomPrivate = Boolean(data.private);
@@ -273,6 +282,7 @@ function handle(data) {
       break;
     case "users":
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
+      updateRoomAccessControls();
       refreshActiveRooms();
       break;
     case "system":
@@ -298,16 +308,35 @@ function handle(data) {
       if (data.room && data.room !== currentRoom) break;
       joined = false;
       stayInRoom = false;
+      pendingSwitchRoom = null;
       whisperTo = null;
       messages.replaceChildren();
       showJoinScreen();
       showJoinError(data.text || "You were removed from this room.");
+      break;
+    case "replaced":
+      if (data.room && data.room !== currentRoom) break;
+      joined = false;
+      stayInRoom = false;
+      pendingSwitchRoom = null;
+      stopClock();
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      stopHeartbeat();
+      whisperTo = null;
+      messages.replaceChildren();
+      showJoinScreen();
+      showJoinError(data.text || "You connected from another tab or window.");
       break;
     case "chat":
     case "pm":
     case "update":
       renderMessage(data);
       noteSeen(data);
+      break;
+    case "seen":
+      if (data.room && data.room !== currentRoom) break;
+      applySeenEvent(data.user, data.ids);
       break;
     case "typing":
       showTyping(data.from, data.to);
@@ -479,27 +508,70 @@ function setTarget(name) {
   textInput.focus();
 }
 
-function switchRoom(rawTarget) {
+async function switchRoom(rawTarget) {
   const target = normalizeRoom(rawTarget);
-  if (!target) return;
-  if (joined && target === currentRoom) return;
-  currentRoom = target;
-  location.hash = currentRoom;
-  if (roomInput) roomInput.value = currentRoom;
-  if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;
-  document.title = `#${currentRoom} — Wisp`;
-  whisperTo = null;
-  pendingPrivateRoom = false;
-  pendingRoomPassword = "";
-  joinPasswordInput.value = "";
-
-  if (joined) {
-    messages.replaceChildren();
-    setTarget(null);
-    send({ type: "join", room: currentRoom, username: me, token: deviceToken(), lifetime: pendingLifetime });
-  } else {
-    refreshRoomOffer();
+  if (!target) {
+    if (joined) {
+      showToast("Room names must be 1–30 letters, digits, dashes, or underscores.", "error");
+      if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+    } else {
+      showJoinError("Room names must be 1–30 letters, digits, dashes, or underscores.");
+    }
+    return;
   }
+  if (joined && target === currentRoom) return;
+
+  if (!joined) {
+    currentRoom = target;
+    location.hash = currentRoom;
+    if (roomInput) roomInput.value = currentRoom;
+    if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;
+    document.title = `#${currentRoom} — Wisp`;
+    whisperTo = null;
+    pendingPrivateRoom = false;
+    pendingRoomPassword = "";
+    joinPasswordInput.value = "";
+    refreshRoomOffer();
+    return;
+  }
+
+  let roomInfo = null;
+  try {
+    const resp = await fetch(`/room?name=${encodeURIComponent(target)}`);
+    if (resp.ok) roomInfo = await resp.json();
+  } catch {
+    roomInfo = null;
+  }
+
+  let password = "";
+  if (roomInfo && roomInfo.open && roomInfo.private && roomInfo.hasPassword) {
+    const entered = await promptModal({
+      title: `Join #${target}`,
+      message: "This room is private. Enter the room password or cancel to stay here.",
+      label: "Room password",
+      type: "password",
+      placeholder: "8–128 characters",
+      maxLength: 128,
+      confirmLabel: "Join room",
+      validate: (value) => (value ? "" : "Enter the room password.")
+    });
+    if (entered === null) {
+      if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+      return;
+    }
+    password = entered;
+  }
+
+  pendingSwitchRoom = target;
+  const payload = {
+    type: "join",
+    room: target,
+    username: me,
+    token: deviceToken(),
+    lifetime: pendingLifetime
+  };
+  if (password) payload.password = password;
+  send(payload);
 }
 
 function addSystem(text) {
@@ -921,6 +993,36 @@ function clearComposeContext() {
   composeContext.hidden = true;
   composeLabel.textContent = "";
   sendButton.textContent = "Send";
+}
+
+function applySeenEvent(user, ids) {
+  if (!user || !Array.isArray(ids)) return;
+  for (const id of ids) {
+    const item = id ? messages.querySelector(`[data-id="${CSS.escape(id)}"]`) : null;
+    if (!item || !item._msgData) continue;
+    const data = item._msgData;
+    if (sameName(data.from, user)) continue;
+    const seenList = Array.isArray(data.seen) ? data.seen : (data.seen = []);
+    if (!seenList.some((name) => sameName(name, user))) {
+      seenList.push(user);
+    }
+    const visibleSeen = seenList.filter((name) => !sameName(name, data.from));
+    const seenText = visibleSeen.length ? `Seen by ${visibleSeen.join(", ")}` : "";
+    let receipt = item.querySelector(":scope > .seen");
+    if (seenText) {
+      if (!receipt) {
+        receipt = document.createElement("span");
+        receipt.className = "seen";
+        const time = item.querySelector(":scope > .time");
+        if (time) {
+          time.insertAdjacentElement("afterend", receipt);
+        } else {
+          item.append(receipt);
+        }
+      }
+      if (receipt.textContent !== seenText) receipt.textContent = seenText;
+    }
+  }
 }
 
 function noteSeen(data) {
@@ -1447,7 +1549,12 @@ if (newRoomBtn) {
 if (roomInput) {
   roomInput.addEventListener("input", () => {
     const val = normalizeRoom(roomInput.value);
-    if (val && val !== currentRoom) {
+    if (!val) {
+      showJoinError("Room names must be 1–30 letters, digits, dashes, or underscores.");
+      return;
+    }
+    joinError.hidden = true;
+    if (val !== currentRoom) {
       currentRoom = val;
       makePrivateInput.checked = false;
       joinPasswordInput.value = "";
@@ -1459,6 +1566,15 @@ if (roomInput) {
 
 window.addEventListener("hashchange", () => {
   const target = normalizeRoom(getRoomFromUrl());
+  if (!target) {
+    if (joined) {
+      showToast("Room names must be 1–30 letters, digits, dashes, or underscores.", "error");
+      location.hash = currentRoom;
+    } else {
+      showJoinError("Room names must be 1–30 letters, digits, dashes, or underscores.");
+    }
+    return;
+  }
   if (target !== currentRoom) {
     switchRoom(target);
   }
@@ -1637,7 +1753,7 @@ if (savedName) {
 }
 
 async function boot() {
-  currentRoom = normalizeRoom(getRoomFromUrl());
+  currentRoom = normalizeRoom(getRoomFromUrl()) || "general";
   location.hash = currentRoom;
   if (roomInput) roomInput.value = currentRoom;
   if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;

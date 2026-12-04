@@ -25,6 +25,9 @@ public final class RoomTest {
         testMultiRoomManager();
         testLinkPreviewsAsyncAndCache();
         testHistoryAttachPreview();
+        testKickPreservesMuteAndRevokesAccess();
+        testLeaveReleasesUsernameAndTransfersOwner();
+        testBatchedSeenReceipts();
         System.out.println("All verification tests passed successfully!");
     }
 
@@ -337,6 +340,79 @@ public final class RoomTest {
         check(history.attachPreview("m2", "see https://example.com/b", Map.of("url", "https://example.com/b")) == null,
                 "Deleted message must not receive delayed preview");
         System.out.println("✓ RoomHistory preview attachment checks passed");
+    }
+
+    private static void testKickPreservesMuteAndRevokesAccess() {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Room room = new Room("kick-check", scheduler, null);
+            ChatConnection ownerConn = payload -> {};
+            ChatConnection memberConn = payload -> {};
+            room.registry().claim("owner", "token-owner-1234", ownerConn);
+            room.registry().claim("member", "token-member-1234", memberConn);
+            room.open("owner", "1h", true, "secretpass");
+            room.authorize("member");
+            room.setMuted("owner", "member", true);
+            check(room.isMuted("member"), "Member should be muted before kick");
+
+            check(room.onKicked("member", memberConn), "Kick should succeed");
+            check(room.isMuted("member"), "Kicking a muted user must preserve mute");
+            check(!room.registry().isKnown("member"), "Kicked user's username slot should be released");
+            check(!room.canJoin("member", "token-member-1234", null, null),
+                    "Kicked user must not retain private-room token bypass");
+            check(room.registry().claim("member", "token-newdev-1234", memberConn) == ClientRegistry.Claim.NEW,
+                    "Kicked user (or new device) should be able to rejoin");
+            check(room.isMuted("member"), "Rejoined user with same name remains muted");
+            System.out.println("✓ Kick preserves mute and revokes access checks passed");
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    private static void testLeaveReleasesUsernameAndTransfersOwner() {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Room room = new Room("leave-check", scheduler, null);
+            ChatConnection ownerConn = payload -> {};
+            ChatConnection modConn = payload -> {};
+            ChatConnection otherConn = payload -> {};
+            room.registry().claim("alice", "token-alice-1234", ownerConn);
+            room.registry().claim("bob", "token-bob-123456", modConn);
+            room.open("alice", "1h", true, "secretpass");
+            room.authorize("bob");
+            room.promote("alice", "bob");
+
+            room.leaveNow("alice", ownerConn);
+            check("owner".equals(room.roleOf("bob")), "Online moderator should become owner when owner leaves");
+            check("member".equals(room.roleOf("alice")), "Departed owner must not retain owner role");
+            check(!room.canJoin("alice", "token-alice-1234", null, null),
+                    "Explicit leave from private room should revoke device-token reauth");
+            check(room.registry().claim("alice", "token-other-1234", otherConn) == ClientRegistry.Claim.NEW,
+                    "Username should be unlocked immediately after Leave");
+            check("member".equals(room.roleOf("alice")), "New user taking old owner's name must only be member");
+            System.out.println("✓ Leave releases username and transfers owner checks passed");
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    private static void testBatchedSeenReceipts() {
+        RoomHistory history = new RoomHistory();
+        history.add(Map.of("id", "c1", "type", "chat", "from", "alice", "text", "hi"));
+        history.add(Map.of("id", "c2", "type", "chat", "from", "bob", "text", "self"));
+        history.add(Map.of("id", "p1", "type", "pm", "from", "alice", "to", "bob", "text", "psst"));
+        history.add(Map.of("id", "p2", "type", "pm", "from", "alice", "to", "carol", "text", "secret"));
+
+        RoomHistory.SeenBatch batch = history.markSeen(List.of("c1", "c2", "p1", "p2", "c1"), "bob");
+        check(batch.publicIds().size() == 1 && "c1".equals(batch.publicIds().get(0)),
+                "Batch should include unseen public messages not authored by viewer");
+        check(batch.pmIdsByPeer().size() == 1 && List.of("p1").equals(batch.pmIdsByPeer().get("alice")),
+                "Batch should route only visible PM receipts to the sender");
+
+        RoomHistory.SeenBatch second = history.markSeen(List.of("c1", "p1"), "bob");
+        check(second.publicIds().isEmpty() && second.pmIdsByPeer().isEmpty(),
+                "Duplicate seen calls should produce empty batch");
+        System.out.println("✓ Batched seen receipts checks passed");
     }
 
     private static void check(boolean condition, String message) {

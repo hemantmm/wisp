@@ -236,7 +236,7 @@ public final class WebChatServer {
         Session existingSession = sessions.get(ctx);
         if (existingSession != null) {
             if (existingSession.room() != targetRoom || !Username.same(existingSession.username(), username)) {
-                existingSession.room().departIfStill(existingSession.username(), existingSession.connection());
+                existingSession.room().leaveNow(existingSession.username(), existingSession.connection());
             }
         }
 
@@ -255,16 +255,24 @@ public final class WebChatServer {
         String displayName = targetRoom.registry().displayName(username);
 
         if (!targetRoom.open(displayName, requestedLifetime, privateRoom, password)) {
-            targetRoom.registry().disconnect(displayName, connection);
+            targetRoom.registry().release(displayName, connection);
             send(ctx, error("Pick 1 hour, 24 hours, or when the last person leaves."));
             return;
         }
         targetRoom.authorize(displayName);
 
-        sessions.entrySet().removeIf(entry ->
-                entry.getValue().room() == targetRoom
-                && Username.same(entry.getValue().username(), displayName)
-                && entry.getKey() != ctx);
+        sessions.entrySet().removeIf(entry -> {
+            boolean sameUser = entry.getValue().room() == targetRoom
+                    && Username.same(entry.getValue().username(), displayName)
+                    && entry.getKey() != ctx;
+            if (sameUser) {
+                send(entry.getKey(), Map.of(
+                        "type", "replaced",
+                        "room", targetRoom.name(),
+                        "text", "You connected to #" + targetRoom.name() + " from another tab or window."));
+            }
+            return sameUser;
+        });
 
         sessions.put(ctx, new Session(targetRoom, displayName, connection));
 
@@ -417,19 +425,26 @@ public final class WebChatServer {
     }
 
     private void markSeen(Room room, String username, Object rawIds) {
-        if (!(rawIds instanceof List<?> ids)) {
+        if (!(rawIds instanceof List<?> ids) || ids.isEmpty()) {
             return;
         }
-        int counted = 0;
-        for (Object rawId : ids) {
-            if (counted >= 30) {
-                break;
-            }
-            counted++;
-            Map<String, Object> updated = room.history().seen(stringify(rawId), username);
-            if (updated != null) {
-                deliver(room, updated, true);
-            }
+        RoomHistory.SeenBatch batch = room.history().markSeen(ids, username);
+        if (!batch.publicIds().isEmpty()) {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("type", "seen");
+            payload.put("room", room.name());
+            payload.put("user", username);
+            payload.put("ids", batch.publicIds());
+            room.registry().broadcast(payload);
+        }
+        for (Map.Entry<String, List<String>> entry : batch.pmIdsByPeer().entrySet()) {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("type", "seen");
+            payload.put("room", room.name());
+            payload.put("user", username);
+            payload.put("ids", entry.getValue());
+            room.registry().sendTo(entry.getKey(), payload);
+            room.registry().sendTo(username, payload);
         }
     }
 
@@ -489,7 +504,7 @@ public final class WebChatServer {
             send(ctx, error("That user is no longer in this room."));
             return;
         }
-        if (!room.registry().disconnect(target, targetSession.getValue().connection())) {
+        if (!room.onKicked(target, targetSession.getValue().connection())) {
             send(ctx, error("That user is no longer in this room."));
             return;
         }
@@ -499,7 +514,6 @@ public final class WebChatServer {
                 "room", room.name(),
                 "text", "You were removed from #" + room.name() + " by " + actor + ". You may rejoin."));
         guard.forget(targetSession.getKey());
-        room.forgetUserState(target);
         room.registry().broadcast(system(target + " was removed from the room by " + actor + "."));
         room.registry().broadcast(room.usersPayload());
     }
@@ -553,7 +567,8 @@ public final class WebChatServer {
             send(ctx, error("You cannot moderate that user."));
             return null;
         }
-        if (requireOnline ? !room.registry().isOnline(target) : !room.registry().isKnown(target)) {
+        boolean known = requireOnline ? room.registry().isOnline(target) : (room.registry().isKnown(target) || room.isMuted(target));
+        if (!known) {
             send(ctx, error(requireOnline ? "That user is not online in this room." : "That user is not known in this room."));
             return null;
         }
@@ -654,7 +669,7 @@ public final class WebChatServer {
         writeLocks.remove(ctx);
         guard.forget(ctx);
         if (session != null) {
-            session.room().departIfStill(session.username(), session.connection());
+            session.room().leaveNow(session.username(), session.connection());
         }
     }
 

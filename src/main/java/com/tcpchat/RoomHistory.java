@@ -135,9 +135,45 @@ final class RoomHistory {
         return copy(message);
     }
 
+    record SeenBatch(List<String> publicIds, Map<String, List<String>> pmIdsByPeer) {}
+
+    synchronized SeenBatch markSeen(List<?> rawIds, String username) {
+        List<String> publicIds = new ArrayList<>();
+        Map<String, List<String>> pmIdsByPeer = new LinkedHashMap<>();
+        int counted = 0;
+        for (Object rawId : rawIds) {
+            if (counted >= 30) {
+                break;
+            }
+            counted++;
+            String id = stringify(rawId);
+            Map<String, Object> message = messages.get(id);
+            if (message == null || Boolean.TRUE.equals(message.get("deleted"))
+                    || !visible(message, username)
+                    || Username.same(stringify(message.get("from")), username)) {
+                continue;
+            }
+            @SuppressWarnings("unchecked")
+            List<String> seen = (List<String>) message.computeIfAbsent("seen", ignored -> new ArrayList<String>());
+            if (seen.stream().anyMatch(name -> Username.same(name, username))) {
+                continue;
+            }
+            seen.add(username);
+            if ("pm".equals(message.get("type"))) {
+                String peer = stringify(message.get("from"));
+                pmIdsByPeer.computeIfAbsent(peer, ignored -> new ArrayList<>()).add(id);
+            } else {
+                publicIds.add(id);
+            }
+        }
+        return new SeenBatch(publicIds, pmIdsByPeer);
+    }
+
     synchronized Map<String, Object> seen(String id, String username) {
         Map<String, Object> message = messages.get(id);
-        if (message == null || !visible(message, username) || Username.same(stringify(message.get("from")), username)) {
+        if (message == null || Boolean.TRUE.equals(message.get("deleted"))
+                || !visible(message, username)
+                || Username.same(stringify(message.get("from")), username)) {
             return null;
         }
         @SuppressWarnings("unchecked")

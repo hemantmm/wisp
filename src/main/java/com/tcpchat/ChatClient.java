@@ -18,10 +18,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
@@ -225,13 +227,18 @@ public final class ChatClient implements WebSocket.Listener {
                     printUsers(data.get("users"), data.get("roles"), data.get("mutedUsers"));
                     if (data.get("history") instanceof List<?> history && !history.isEmpty()) {
                         System.out.println("Recent messages in #" + currentRoom + ":");
+                        List<String> unseenIds = new ArrayList<>();
                         for (Object item : history) {
                             if (item instanceof Map<?, ?> message) {
                                 Map<String, Object> typedMessage = stringMap(message);
                                 printMessage(typedMessage, "");
-                                noteSeen(typedMessage);
+                                String unseenId = collectUnseenId(typedMessage);
+                                if (unseenId != null) {
+                                    unseenIds.add(unseenId);
+                                }
                             }
                         }
+                        sendSeenBatch(unseenIds);
                     }
                 }
                 case "users" -> printUsers(data.get("users"), data.get("roles"), data.get("mutedUsers"));
@@ -245,10 +252,19 @@ public final class ChatClient implements WebSocket.Listener {
                     noteSeen(data);
                 }
                 case "update" -> {
-                    printMessage(data, "* Updated ");
+                    if (shouldPrintUpdate(data)) {
+                        printMessage(data, "* Updated ");
+                    } else {
+                        remember(data);
+                    }
                     noteSeen(data);
                 }
+                case "seen" -> applySeen(data);
                 case "ended" -> {
+                    joined = false;
+                    System.out.println(data.get("text"));
+                }
+                case "replaced" -> {
                     joined = false;
                     System.out.println(data.get("text"));
                 }
@@ -378,21 +394,74 @@ public final class ChatClient implements WebSocket.Listener {
         }
     }
 
-    private void noteSeen(Map<String, Object> message) throws Exception {
+    private String collectUnseenId(Map<String, Object> message) {
         Object rawId = message.get("id");
         if (!(rawId instanceof String id) || id.isBlank()
                 || Boolean.TRUE.equals(message.get("deleted"))
                 || Username.same(String.valueOf(message.get("from")), me)
                 || seenByMe(message.get("seen"))) {
-            return;
+            return null;
         }
         if (!seenMessageIds.add(id)) {
-            return;
+            return null;
         }
         while (seenMessageIds.size() > MessageGuard.HISTORY_LIMIT) {
             seenMessageIds.remove(seenMessageIds.iterator().next());
         }
-        send(Map.of("type", "seen", "ids", List.of(id)));
+        return id;
+    }
+
+    private void sendSeenBatch(List<String> ids) throws Exception {
+        for (int i = 0; i < ids.size(); i += 30) {
+            List<String> chunk = ids.subList(i, Math.min(i + 30, ids.size()));
+            send(Map.of("type", "seen", "ids", List.copyOf(chunk)));
+        }
+    }
+
+    private void noteSeen(Map<String, Object> message) throws Exception {
+        String id = collectUnseenId(message);
+        if (id != null) {
+            send(Map.of("type", "seen", "ids", List.of(id)));
+        }
+    }
+
+    private boolean shouldPrintUpdate(Map<String, Object> data) {
+        Object rawId = data.get("id");
+        if (!(rawId instanceof String id) || id.isBlank()) {
+            return true;
+        }
+        Map<String, Object> previous = recentMessages.get(id);
+        if (previous == null) {
+            return true;
+        }
+        return !Objects.equals(previous.get("text"), data.get("text"))
+                || !Objects.equals(Boolean.TRUE.equals(previous.get("deleted")), Boolean.TRUE.equals(data.get("deleted")))
+                || !Objects.equals(Boolean.TRUE.equals(previous.get("edited")), Boolean.TRUE.equals(data.get("edited")))
+                || !Objects.equals(previous.get("reactions"), data.get("reactions"));
+    }
+
+    private void applySeen(Map<String, Object> data) {
+        String user = data.get("user") == null ? "" : String.valueOf(data.get("user"));
+        if (user.isBlank() || !(data.get("ids") instanceof List<?> ids)) {
+            return;
+        }
+        for (Object rawId : ids) {
+            if (!(rawId instanceof String id)) {
+                continue;
+            }
+            Map<String, Object> message = recentMessages.get(id);
+            if (message == null || Username.same(String.valueOf(message.get("from")), user)) {
+                continue;
+            }
+            @SuppressWarnings("unchecked")
+            List<String> seen = message.get("seen") instanceof List<?> existing
+                    ? new ArrayList<>(existing.stream().map(String::valueOf).toList())
+                    : new ArrayList<>();
+            if (seen.stream().noneMatch(name -> Username.same(name, user))) {
+                seen.add(user);
+                message.put("seen", seen);
+            }
+        }
     }
 
     private boolean seenByMe(Object rawSeen) {
@@ -475,6 +544,7 @@ public final class ChatClient implements WebSocket.Listener {
                 continue;
             }
             if (handleCommand(line)) {
+                send(Map.of("type", "leave"));
                 ws.sendClose(WebSocket.NORMAL_CLOSURE, "quit");
                 break;
             }

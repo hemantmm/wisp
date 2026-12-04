@@ -36,7 +36,7 @@ public final class Room {
     private final Object lock = new Object();
     private final Set<String> moderators = new LinkedHashSet<>();
     private final Set<String> mutedUsers = new LinkedHashSet<>();
-    private final Set<String> authorizedUsers = new LinkedHashSet<>();
+    private final Map<String, String> authorizedUsers = new LinkedHashMap<>();
     private final Set<String> inviteTokens = new LinkedHashSet<>();
 
     private String lifetime;
@@ -138,11 +138,16 @@ public final class Room {
         }
     }
 
-    public void forgetUserState(String username) {
-        synchronized (lock) {
-            moderators.remove(Username.key(username));
-            mutedUsers.remove(Username.key(username));
+    public boolean onKicked(String username, ChatConnection connection) {
+        if (!registry.release(username, connection)) {
+            return false;
         }
+        synchronized (lock) {
+            String key = Username.key(username);
+            moderators.remove(key);
+            authorizedUsers.remove(key);
+        }
+        return true;
     }
 
     public Map<String, Object> usersPayload() {
@@ -190,7 +195,10 @@ public final class Room {
             authorizedUsers.clear();
             inviteTokens.clear();
             if (privateRoom) {
-                authorizedUsers.add(Username.key(displayName));
+                String token = registry.tokenOf(displayName);
+                if (token != null) {
+                    authorizedUsers.put(Username.key(displayName), token);
+                }
             }
             expiresAt = null;
             if (expiryTask != null) {
@@ -235,7 +243,12 @@ public final class Room {
                 return true;
             }
             if (!privateRoom) {
-                authorizedUsers.addAll(registry.knownUsernames().stream().map(Username::key).toList());
+                for (String known : registry.knownUsernames()) {
+                    String token = registry.tokenOf(known);
+                    if (token != null) {
+                        authorizedUsers.put(Username.key(known), token);
+                    }
+                }
                 privateRoom = true;
             }
             if (password != null) {
@@ -253,8 +266,8 @@ public final class Room {
             if (password != null && !password.isEmpty()) {
                 return passwordHash != null && passwordMatches(password);
             }
-            if (authorizedUsers.contains(Username.key(username))
-                    && registry.matchesToken(username, deviceToken)) {
+            String authorizedToken = authorizedUsers.get(Username.key(username));
+            if (authorizedToken != null && authorizedToken.equals(deviceToken)) {
                 return true;
             }
             return invite != null && inviteTokens.contains(invite);
@@ -270,7 +283,10 @@ public final class Room {
     public void authorize(String username) {
         synchronized (lock) {
             if (privateRoom) {
-                authorizedUsers.add(Username.key(username));
+                String token = registry.tokenOf(username);
+                if (token != null) {
+                    authorizedUsers.put(Username.key(username), token);
+                }
             }
         }
     }
@@ -353,18 +369,48 @@ public final class Room {
     }
 
     public void departIfStill(String username, ChatConnection connection) {
-        if (registry.disconnect(username, connection)) {
-            boolean wipe = false;
-            synchronized (lock) {
-                wipe = "last".equals(lifetime) && registry.usernames().isEmpty();
-            }
-            if (wipe) {
-                endRoom(false);
-                return;
-            }
-            registry.broadcast(WebChatServer.system(username + " left #" + name));
-            registry.broadcast(usersPayload());
+        depart(username, connection, false);
+    }
+
+    public void leaveNow(String username, ChatConnection connection) {
+        depart(username, connection, true);
+    }
+
+    private void depart(String username, ChatConnection connection, boolean explicitLeave) {
+        if (!registry.release(username, connection)) {
+            return;
         }
+        boolean wipe;
+        String newOwner = null;
+        synchronized (lock) {
+            wipe = "last".equals(lifetime) && registry.usernames().isEmpty();
+            if (!wipe) {
+                String key = Username.key(username);
+                moderators.remove(key);
+                if (explicitLeave) {
+                    authorizedUsers.remove(key);
+                }
+                if (Username.same(creator, username)) {
+                    for (String modKey : moderators) {
+                        if (registry.isOnline(modKey)) {
+                            newOwner = registry.displayName(modKey);
+                            moderators.remove(modKey);
+                            break;
+                        }
+                    }
+                    creator = newOwner;
+                }
+            }
+        }
+        if (wipe) {
+            endRoom(false);
+            return;
+        }
+        registry.broadcast(WebChatServer.system(username + " left #" + name));
+        if (newOwner != null) {
+            registry.broadcast(WebChatServer.system(newOwner + " is now the room owner."));
+        }
+        registry.broadcast(usersPayload());
     }
 
     public void endRoom(boolean tellPeople) {

@@ -57,6 +57,14 @@ final class ClientRegistry {
         return Username.isValid(username) && identities.containsKey(Username.key(username));
     }
 
+    String tokenOf(String username) {
+        if (!Username.isValid(username)) {
+            return null;
+        }
+        Identity identity = identities.get(Username.key(username));
+        return identity == null ? null : identity.token;
+    }
+
     boolean matchesToken(String username, String token) {
         if (!Username.isValid(username) || !Username.isValidToken(token)) {
             return false;
@@ -86,6 +94,19 @@ final class ClientRegistry {
             return false;
         }
         identity.connection = null;
+        return true;
+    }
+
+    synchronized boolean release(String username, ChatConnection connection) {
+        if (!Username.isValid(username)) {
+            return false;
+        }
+        String key = Username.key(username);
+        Identity identity = identities.get(key);
+        if (identity == null || identity.connection != connection) {
+            return false;
+        }
+        identities.remove(key, identity);
         return true;
     }
 
