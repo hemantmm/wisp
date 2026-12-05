@@ -36,7 +36,7 @@ html, body {
   color: var(--ink);
 }
 
-button, input { font: inherit; color: inherit; }
+button, input, textarea { font: inherit; color: inherit; }
 
 .screen {
   min-height: 100%;
@@ -141,7 +141,7 @@ input {
   background: var(--bg);
 }
 
-input:focus {
+input:focus, textarea:focus {
   outline: 2px solid color-mix(in srgb, var(--accent-2) 70%, transparent);
   outline-offset: 1px;
 }
@@ -294,6 +294,17 @@ aside {
   color: var(--ink);
   border-color: var(--accent-2);
   background: rgba(239, 196, 138, 0.08);
+}
+
+.text-btn.danger {
+  color: var(--error);
+  border-color: color-mix(in srgb, var(--error) 45%, var(--line));
+}
+
+.text-btn.danger:hover {
+  color: #fff;
+  border-color: var(--error);
+  background: color-mix(in srgb, var(--error) 22%, transparent);
 }
 
 .current-room-badge {
@@ -588,6 +599,30 @@ main {
 
 #messages .body { display: block; white-space: pre-wrap; }
 #messages .body a { color: var(--accent-2); }
+#messages .body code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.86em;
+  padding: 0.1rem 0.34rem;
+  border-radius: 0.35rem;
+  background: rgba(0, 0, 0, 0.28);
+}
+#messages .body pre {
+  margin: 0.45rem 0;
+  padding: 0.65rem 0.8rem;
+  border-radius: 0.6rem;
+  background: rgba(0, 0, 0, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  overflow-x: auto;
+  white-space: pre;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+#messages .body pre code {
+  padding: 0;
+  background: transparent;
+  font-size: inherit;
+}
 #messages .deleted { font-style: italic; color: var(--muted); }
 #messages .quote {
   display: block;
@@ -752,7 +787,7 @@ main {
   background: var(--bg);
   cursor: pointer;
 }
-.compose-row { display: flex; gap: 0.55rem; }
+.compose-row { display: flex; align-items: flex-end; gap: 0.55rem; }
 
 #messages .mine {
   background: var(--mine);
@@ -790,7 +825,22 @@ main {
   background: var(--panel);
 }
 
-#composer input { flex: 1; min-width: 0; }
+#composer input,
+#composer textarea {
+  flex: 1;
+  min-width: 0;
+}
+#composer textarea {
+  resize: none;
+  min-height: 2.8rem;
+  max-height: 9rem;
+  padding: 0.72rem 0.95rem;
+  border-radius: 0.8rem;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  line-height: 1.4;
+  overflow-y: auto;
+}
 .compose-row button {
   width: auto;
   margin: 0;

@@ -189,6 +189,7 @@ public final class WebChatServer {
             case "create-invite" -> createInvite(ctx, room, username);
             case "list-invites" -> listInvites(ctx, room, username);
             case "revoke-invite" -> revokeInvite(ctx, room, username, stringify(incoming.get("invite")));
+            case "end-room" -> endRoomNow(ctx, room, username);
             case "users" -> send(ctx, room.usersPayload());
             case "leave" -> departNow(ctx);
             default -> send(ctx, error("Unknown message type."));
@@ -652,6 +653,15 @@ public final class WebChatServer {
             return;
         }
         send(ctx, Map.of("type", "invites", "room", room.name(), "invites", room.invitesFor(username)));
+    }
+
+    private void endRoomNow(WsContext ctx, Room room, String username) {
+        if (!room.isOwner(username)) {
+            send(ctx, error("Only the room owner can end this room."));
+            return;
+        }
+        sessions.entrySet().removeIf(entry -> entry.getValue().room() == room);
+        room.endRoom(true, "This room was ended by " + username + ". Every message is gone.");
     }
 
     private void revokeInvite(WsContext ctx, Room room, String username, String invite) {

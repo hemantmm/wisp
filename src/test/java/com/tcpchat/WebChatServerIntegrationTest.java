@@ -332,6 +332,46 @@ class WebChatServerIntegrationTest {
         }
     }
 
+    @Test
+    void ownerCanEndRoomNowAndNonOwnersAreRejected() throws Exception {
+        try (TestClient owner = connectClient();
+             TestClient guest = connectClient()) {
+
+            owner.send(Map.of(
+                    "type", "join",
+                    "room", "temp-hub",
+                    "username", "alice",
+                    "token", "token-alice-1234",
+                    "lifetime", "24h"
+            ));
+            owner.awaitType("welcome");
+
+            guest.send(Map.of(
+                    "type", "join",
+                    "room", "temp-hub",
+                    "username", "bob",
+                    "token", "token-bob-123456"
+            ));
+            guest.awaitType("welcome");
+
+            guest.send(Map.of("type", "end-room"));
+            Map<String, Object> err = guest.awaitType("error");
+            assertEquals("Only the room owner can end this room.", err.get("text"));
+
+            owner.send(Map.of("type", "end-room"));
+            Map<String, Object> ownerEnded = owner.awaitType("ended");
+            Map<String, Object> guestEnded = guest.awaitType("ended");
+            assertTrue(String.valueOf(ownerEnded.get("text")).contains("alice"));
+            assertEquals(ownerEnded.get("text"), guestEnded.get("text"));
+
+            HttpResponse<String> statusResp = http.send(
+                    HttpRequest.newBuilder(baseUri.resolve("/room?name=temp-hub")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, statusResp.statusCode());
+            assertTrue(statusResp.body().contains("\"open\":false"));
+        }
+    }
+
     private TestClient connectClient() {
         TestClient client = new TestClient();
         WebSocket ws = http.newWebSocketBuilder()

@@ -426,4 +426,20 @@ class RoomTest {
         assertTrue(second.publicIds().isEmpty());
         assertTrue(second.pmIdsByPeer().isEmpty());
     }
+
+    @Test
+    void cliShortMessageIdsResolveAndStayStable() {
+        ChatClient client = new ChatClient("general");
+        client.remember(Map.of("id", "uuid-first", "type", "chat", "from", "alice", "text", "first"));
+        client.remember(Map.of("id", "uuid-second", "type", "chat", "from", "bob", "text", "second"));
+        // Updating existing message preserves its short ID
+        client.remember(Map.of("id", "uuid-first", "type", "chat", "from", "alice", "text", "edited", "edited", true));
+
+        assertEquals(1, client.shortIdFor("uuid-first"));
+        assertEquals(2, client.shortIdFor("uuid-second"));
+        assertEquals("uuid-first", client.resolveMessageId("#1"));
+        assertEquals("uuid-first", client.resolveMessageId("1"));
+        assertEquals("uuid-second", client.resolveMessageId("#2"));
+        assertEquals("uuid-unknown", client.resolveMessageId("uuid-unknown"));
+    }
 }

@@ -414,6 +414,10 @@ public final class Room {
     }
 
     public void endRoom(boolean tellPeople) {
+        endRoom(tellPeople, "This room ended. Every message is gone.");
+    }
+
+    public void endRoom(boolean tellPeople, String message) {
         synchronized (lock) {
             if (lifetime == null && expiryTask == null) {
                 return;
@@ -438,7 +442,9 @@ public final class Room {
             Map<String, Object> ended = new LinkedHashMap<>();
             ended.put("type", "ended");
             ended.put("room", name);
-            ended.put("text", "This room ended. Every message is gone.");
+            ended.put("text", message != null && !message.isBlank()
+                    ? message
+                    : "This room ended. Every message is gone.");
             registry.broadcast(ended);
         }
 

@@ -44,6 +44,7 @@ const privacyToggle = document.getElementById("privacy-toggle");
 const changePasswordButton = document.getElementById("change-password");
 const createInviteButton = document.getElementById("create-invite");
 const refreshInvitesButton = document.getElementById("refresh-invites");
+const endRoomButton = document.getElementById("end-room-btn");
 const inviteList = document.getElementById("invite-list");
 const modalBackdrop = document.getElementById("modal-backdrop");
 const modalDialog = document.getElementById("modal-dialog");
@@ -273,7 +274,11 @@ function handle(data) {
       }
       joined = false;
       stayInRoom = false;
+      pendingSwitchRoom = null;
       stopClock();
+      clearComposeContext();
+      textInput.value = "";
+      resizeComposer();
       messages.replaceChildren();
       showJoinScreen();
       roomStatus.hidden = false;
@@ -351,6 +356,29 @@ function initial(name) {
   return letter.toUpperCase();
 }
 
+const AVATAR_PALETTE = [
+  { bg: "#8c3b2b", fg: "#fde8e1", meta: "#f29b82" },
+  { bg: "#2d5e4f", fg: "#ddf5ec", meta: "#86d8bd" },
+  { bg: "#6d4790", fg: "#efe4fa", meta: "#c8a6ee" },
+  { bg: "#8f5b1e", fg: "#faecd6", meta: "#efc48a" },
+  { bg: "#2c557d", fg: "#dfeefc", meta: "#92c4f5" },
+  { bg: "#874162", fg: "#fae3ee", meta: "#eb9ec2" },
+  { bg: "#4b6327", fg: "#ebf5dc", meta: "#b2d97b" },
+  { bg: "#9c4923", fg: "#fde8dc", meta: "#f5a77f" },
+  { bg: "#27646c", fg: "#dcf5f7", meta: "#82d4de" },
+  { bg: "#704e32", fg: "#f5ebe1", meta: "#d9b491" }
+];
+
+function avatarStyle(name) {
+  const key = String(name || "").toLowerCase();
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return AVATAR_PALETTE[(hash >>> 0) % AVATAR_PALETTE.length];
+}
+
 function addPerson(target, avatarText, label, className) {
   const item = document.createElement("li");
   item.dataset.target = target;
@@ -360,6 +388,11 @@ function addPerson(target, avatarText, label, className) {
   const avatar = document.createElement("span");
   avatar.className = target === "" ? "avatar room" : "avatar";
   avatar.textContent = avatarText;
+  if (target !== "") {
+    const palette = avatarStyle(target);
+    avatar.style.background = palette.bg;
+    avatar.style.color = palette.fg;
+  }
   const caption = document.createElement("span");
   caption.textContent = label;
   item.append(avatar, caption);
@@ -412,6 +445,7 @@ function updateRoomAccessControls() {
   changePasswordButton.hidden = !roomPrivate;
   createInviteButton.hidden = !roomPrivate;
   refreshInvitesButton.hidden = !roomPrivate;
+  if (endRoomButton) endRoomButton.hidden = myRole !== "owner";
   copyLinkBtn.hidden = roomPrivate && !roomHasPassword;
   if (!roomPrivate) inviteList.replaceChildren();
 }
@@ -695,6 +729,7 @@ function renderMessage(data) {
     item.insertBefore(meta, toolbar ? toolbar.nextSibling : item.firstChild);
   }
   if (meta.textContent !== metaText) meta.textContent = metaText;
+  meta.style.color = !isMine && kind !== "pm" && data.from ? avatarStyle(data.from).meta : "";
 
   let quote = item.querySelector(":scope > .quote");
   if (data.reply) {
@@ -726,7 +761,7 @@ function renderMessage(data) {
   } else if (created || body.classList.contains("deleted") || item.dataset.rawText !== text) {
     body.className = "body";
     body.replaceChildren();
-    appendTextWithLinks(body, text);
+    renderFormattedBody(body, text);
     item.dataset.rawText = text;
   }
 
@@ -801,6 +836,89 @@ function renderMessage(data) {
   if (created) item.scrollIntoView({ block: "end" });
 }
 
+function renderFormattedBody(parent, text) {
+  const fencePattern = /```(?:[A-Za-z0-9_+-]+)?[ \t]*\n?([\s\S]*?)```/g;
+  let last = 0;
+  for (const match of text.matchAll(fencePattern)) {
+    if (match.index > last) {
+      appendInlineMarkdown(parent, text.slice(last, match.index));
+    }
+    const pre = document.createElement("pre");
+    const code = document.createElement("code");
+    code.textContent = match[1].replace(/\n$/, "");
+    pre.append(code);
+    parent.append(pre);
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) {
+    appendInlineMarkdown(parent, text.slice(last));
+  }
+}
+
+function appendInlineMarkdown(parent, text) {
+  const codePattern = /`([^`\n]+)`/g;
+  let last = 0;
+  for (const match of text.matchAll(codePattern)) {
+    if (match.index > last) {
+      appendStyledText(parent, text.slice(last, match.index), 0);
+    }
+    const code = document.createElement("code");
+    code.textContent = match[1];
+    parent.append(code);
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) {
+    appendStyledText(parent, text.slice(last), 0);
+  }
+}
+
+function appendStyledText(parent, text, depth) {
+  if (depth > 2) {
+    appendTextWithLinks(parent, text);
+    return;
+  }
+  const tokenPattern = /(https?:\/\/[^\s<]+)|(\*\*[^*\n]+?\*\*)|(\*[^\s*\n](?:[^*\n]*?[^\s*\n])?\*)/gi;
+  let last = 0;
+  for (const match of text.matchAll(tokenPattern)) {
+    if (match.index > last) {
+      parent.append(document.createTextNode(text.slice(last, match.index)));
+    }
+    if (match[1]) {
+      appendSingleUrl(parent, match[1]);
+    } else if (match[2]) {
+      const strong = document.createElement("strong");
+      appendStyledText(strong, match[2].slice(2, -2), depth + 1);
+      parent.append(strong);
+    } else if (match[3]) {
+      const em = document.createElement("em");
+      appendStyledText(em, match[3].slice(1, -1), depth + 1);
+      parent.append(em);
+    }
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) {
+    parent.append(document.createTextNode(text.slice(last)));
+  }
+}
+
+function appendSingleUrl(parent, rawUrl) {
+  const url = rawUrl.replace(/[.,!?;:)]+$/, "");
+  const trailing = rawUrl.slice(url.length);
+  if (/^https?:\/\//i.test(url)) {
+    const link = document.createElement("a");
+    link.href = url;
+    link.textContent = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    parent.append(link);
+    if (trailing) {
+      parent.append(document.createTextNode(trailing));
+    }
+  } else {
+    parent.append(document.createTextNode(rawUrl));
+  }
+}
+
 function appendTextWithLinks(parent, text) {
   URL_PATTERN.lastIndex = 0;
   let last = 0;
@@ -808,17 +926,7 @@ function appendTextWithLinks(parent, text) {
     if (match.index > last) {
       parent.append(document.createTextNode(text.slice(last, match.index)));
     }
-    const url = match[0].replace(/[.,!?;:)]+$/, "");
-    if (/^https?:\/\//i.test(url)) {
-      const link = document.createElement("a");
-      link.href = url;
-      link.textContent = url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      parent.append(link);
-    } else {
-      parent.append(document.createTextNode(match[0]));
-    }
+    appendSingleUrl(parent, match[0]);
     last = match.index + match[0].length;
   }
   if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
@@ -971,6 +1079,12 @@ function startReply(data) {
   textInput.focus();
 }
 
+function resizeComposer() {
+  if (!textInput) return;
+  textInput.style.height = "auto";
+  textInput.style.height = `${Math.min(textInput.scrollHeight, 144)}px`;
+}
+
 function startEdit(data) {
   if (!data.id) {
     addSystem("This message cannot be edited.");
@@ -979,6 +1093,7 @@ function startEdit(data) {
   replyTo = null;
   editingId = data.id;
   textInput.value = data.text || "";
+  resizeComposer();
   composeContext.hidden = false;
   composeLabel.textContent = "Editing your message. Change it, then press Save.";
   sendButton.textContent = "Save";
@@ -1498,6 +1613,20 @@ changePasswordButton.addEventListener("click", async () => {
 createInviteButton.addEventListener("click", () => send({ type: "create-invite" }));
 refreshInvitesButton.addEventListener("click", () => send({ type: "list-invites" }));
 
+if (endRoomButton) {
+  endRoomButton.addEventListener("click", async () => {
+    const ok = await confirmModal({
+      title: `End #${currentRoom} now?`,
+      message: "All messages, invite links, and active sessions in this room will be permanently wiped for everyone.",
+      confirmLabel: "End room",
+      danger: true
+    });
+    if (ok) {
+      send({ type: "end-room" });
+    }
+  });
+}
+
 peopleToggle.addEventListener("click", openPeople);
 onlinePill.addEventListener("click", openPeople);
 sidebarClose.addEventListener("click", closePeople);
@@ -1636,10 +1765,19 @@ composer.addEventListener("submit", (event) => {
     send(payload);
   }
   textInput.value = "";
+  resizeComposer();
   clearComposeContext();
 });
 
+textInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    composer.requestSubmit();
+  }
+});
+
 textInput.addEventListener("input", () => {
+  resizeComposer();
   if (editingId || !socket || socket.readyState !== WebSocket.OPEN) return;
   const now = Date.now();
   if (now - lastTypingSent < 1500) return;
@@ -1651,6 +1789,7 @@ textInput.addEventListener("input", () => {
 
 composeCancel.addEventListener("click", () => {
   textInput.value = "";
+  resizeComposer();
   clearComposeContext();
 });
 

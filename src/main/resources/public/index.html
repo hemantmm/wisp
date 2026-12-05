@@ -78,6 +78,7 @@
           <button type="button" id="change-password" class="text-btn" hidden>Change password</button>
           <button type="button" id="create-invite" class="text-btn" hidden>Create invite link</button>
           <button type="button" id="refresh-invites" class="text-btn" hidden>Manage invites</button>
+          <button type="button" id="end-room-btn" class="text-btn danger" hidden>End room now</button>
         </div>
         <ul id="invite-list" class="invite-list"></ul>
       </div>
@@ -117,7 +118,7 @@
           <button type="button" id="compose-cancel">Cancel</button>
         </div>
         <div class="compose-row">
-          <input id="text" autocomplete="off" enterkeyhint="send" maxlength="2000" placeholder="Message #general">
+          <textarea id="text" rows="1" autocomplete="off" enterkeyhint="send" maxlength="2000" placeholder="Message #general"></textarea>
           <button type="submit">Send</button>
         </div>
       </form>

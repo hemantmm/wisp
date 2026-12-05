@@ -35,7 +35,7 @@ public final class ChatClient implements WebSocket.Listener {
             Commands:
               <message>            broadcast to everyone in room
               /msg <user> <text>   private message
-              /reply <id> <text>   reply to a message (use its full ID)
+              /reply <id> <text>   reply to a message (use #num or ID)
               /edit <id> <text>    edit one of your messages
               /delete <id>         delete your message or one you moderate
               /react <id> <emoji>  toggle a reaction
@@ -49,6 +49,7 @@ public final class ChatClient implements WebSocket.Listener {
               /invite               create a private-room invite link (owner only)
               /invites              list active invite links (owner only)
               /revokeinvite <token> revoke a private-room invite link (owner only)
+              /endroom             end and wipe this room now (owner only)
               /join <room>         switch or create room
               /access <credential> join a private room with an invite token or password
               /room                show current room
@@ -60,6 +61,9 @@ public final class ChatClient implements WebSocket.Listener {
     private final StringBuilder fragments = new StringBuilder();
     private final CountDownLatch closed = new CountDownLatch(1);
     private final Map<String, Map<String, Object>> recentMessages = new LinkedHashMap<>();
+    private final Map<String, Integer> idToShort = new LinkedHashMap<>();
+    private final Map<Integer, String> shortToId = new LinkedHashMap<>();
+    private int nextShortId = 1;
     private final Set<String> seenMessageIds = new LinkedHashSet<>();
     private final URI serverUri;
     private volatile WebSocket webSocket;
@@ -215,6 +219,9 @@ public final class ChatClient implements WebSocket.Listener {
                     privateAccess = "";
                     System.out.println("Welcome, " + me + " to #" + currentRoom + " (" + role + "). Type /help for commands.");
                     recentMessages.clear();
+                    idToShort.clear();
+                    shortToId.clear();
+                    nextShortId = 1;
                     seenMessageIds.clear();
                     if (data.get("expiresAt") != null) {
                         System.out.println("This room ends at " + data.get("expiresAt") + ".");
@@ -327,7 +334,8 @@ public final class ChatClient implements WebSocket.Listener {
         String text = Boolean.TRUE.equals(data.get("deleted"))
                 ? "This message was deleted"
                 : String.valueOf(data.getOrDefault("text", ""));
-        String messageId = id.isBlank() ? "" : "[" + id + "] ";
+        int shortNum = shortIdFor(id);
+        String messageId = shortNum > 0 ? "[#" + shortNum + "] " : "";
         String edited = Boolean.TRUE.equals(data.get("edited")) && !Boolean.TRUE.equals(data.get("deleted"))
                 ? " (edited)"
                 : "";
@@ -378,11 +386,12 @@ public final class ChatClient implements WebSocket.Listener {
         }
     }
 
-    private void remember(Map<String, Object> message) {
+    void remember(Map<String, Object> message) {
         Object rawId = message.get("id");
         if (!(rawId instanceof String id) || id.isBlank()) {
             return;
         }
+        shortIdFor(id);
         Map<String, Object> snapshot = new LinkedHashMap<>(message);
         if (snapshot.containsKey("messageType")) {
             snapshot.put("type", snapshot.get("messageType"));
@@ -391,7 +400,43 @@ public final class ChatClient implements WebSocket.Listener {
         while (recentMessages.size() > MessageGuard.HISTORY_LIMIT) {
             String oldest = recentMessages.keySet().iterator().next();
             recentMessages.remove(oldest);
+            Integer oldShort = idToShort.remove(oldest);
+            if (oldShort != null) {
+                shortToId.remove(oldShort);
+            }
         }
+    }
+
+    int shortIdFor(String id) {
+        if (id == null || id.isBlank()) {
+            return -1;
+        }
+        Integer existing = idToShort.get(id);
+        if (existing != null) {
+            return existing;
+        }
+        int assigned = nextShortId++;
+        idToShort.put(id, assigned);
+        shortToId.put(assigned, id);
+        return assigned;
+    }
+
+    String resolveMessageId(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        String numeric = trimmed.startsWith("#") ? trimmed.substring(1) : trimmed;
+        if (!numeric.isEmpty() && isNumeric(numeric)) {
+            try {
+                String resolved = shortToId.get(Integer.parseInt(numeric));
+                if (resolved != null) {
+                    return resolved;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return trimmed;
     }
 
     private String collectUnseenId(Map<String, Object> message) {
@@ -615,6 +660,7 @@ public final class ChatClient implements WebSocket.Listener {
                     send(Map.of("type", "revoke-invite", "invite", parts[1]));
                 }
             }
+            case "/endroom" -> send(Map.of("type", "end-room"));
             case "/msg" -> {
                 if (parts.length < 3 || parts[2].isBlank()) {
                     System.out.println("Usage: /msg <user> <text>");
@@ -630,11 +676,12 @@ public final class ChatClient implements WebSocket.Listener {
             }
             case "/reply" -> {
                 if (parts.length < 3 || parts[1].isBlank() || parts[2].isBlank()) {
-                    System.out.println("Usage: /reply <id> <text>");
+                    System.out.println("Usage: /reply <#num|id> <text>");
                 } else {
-                    Map<String, Object> original = recentMessages.get(parts[1]);
+                    String targetId = resolveMessageId(parts[1]);
+                    Map<String, Object> original = recentMessages.get(targetId);
                     if (original == null) {
-                        System.out.println("Message not found. Use the full ID shown with a recent message.");
+                        System.out.println("Message not found. Use the #num or ID shown with a recent message.");
                     } else if (parts[2].length() > MessageGuard.MAX_TEXT) {
                         System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
                     } else if ("pm".equals(original.get("type"))) {
@@ -642,33 +689,33 @@ public final class ChatClient implements WebSocket.Listener {
                         String recipient = Username.same(from, me)
                                 ? String.valueOf(original.get("to"))
                                 : from;
-                        send(Map.of("type", "pm", "to", recipient, "text", parts[2], "replyTo", parts[1]));
+                        send(Map.of("type", "pm", "to", recipient, "text", parts[2], "replyTo", targetId));
                     } else {
-                        send(Map.of("type", "chat", "text", parts[2], "replyTo", parts[1]));
+                        send(Map.of("type", "chat", "text", parts[2], "replyTo", targetId));
                     }
                 }
             }
             case "/edit" -> {
                 if (parts.length < 3 || parts[1].isBlank() || parts[2].isBlank()) {
-                    System.out.println("Usage: /edit <id> <text>");
+                    System.out.println("Usage: /edit <#num|id> <text>");
                 } else if (parts[2].length() > MessageGuard.MAX_TEXT) {
                     System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
                 } else {
-                    send(Map.of("type", "edit", "id", parts[1], "text", parts[2]));
+                    send(Map.of("type", "edit", "id", resolveMessageId(parts[1]), "text", parts[2]));
                 }
             }
             case "/delete" -> {
                 if (parts.length < 2 || parts[1].isBlank()) {
-                    System.out.println("Usage: /delete <id>");
+                    System.out.println("Usage: /delete <#num|id>");
                 } else {
-                    send(Map.of("type", "delete", "id", parts[1]));
+                    send(Map.of("type", "delete", "id", resolveMessageId(parts[1])));
                 }
             }
             case "/react" -> {
                 if (parts.length < 3 || parts[1].isBlank() || parts[2].isBlank()) {
-                    System.out.println("Usage: /react <id> <emoji>");
+                    System.out.println("Usage: /react <#num|id> <emoji>");
                 } else {
-                    send(Map.of("type", "react", "id", parts[1], "emoji", parts[2]));
+                    send(Map.of("type", "react", "id", resolveMessageId(parts[1]), "emoji", parts[2]));
                 }
             }
             case "/kick", "/mute", "/unmute", "/promote", "/demote" -> {
