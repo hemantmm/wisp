@@ -46,6 +46,17 @@ const createInviteButton = document.getElementById("create-invite");
 const refreshInvitesButton = document.getElementById("refresh-invites");
 const endRoomButton = document.getElementById("end-room-btn");
 const inviteList = document.getElementById("invite-list");
+const joinRoomsWrap = document.getElementById("join-rooms-wrap");
+const joinRoomsList = document.getElementById("join-rooms-list");
+const emptyRoomCard = document.getElementById("empty-room-card");
+const emptyRoomEyebrow = document.getElementById("empty-room-eyebrow");
+const emptyRoomTitle = document.getElementById("empty-room-title");
+const emptyRoomCopy = document.getElementById("empty-room-copy");
+const emptyCopyLink = document.getElementById("empty-copy-link");
+const emptyCopyCli = document.getElementById("empty-copy-cli");
+const emptyCliCmd = document.getElementById("empty-cli-cmd");
+const newMessagesBtn = document.getElementById("new-messages-btn");
+const slashMenu = document.getElementById("slash-menu");
 const modalBackdrop = document.getElementById("modal-backdrop");
 const modalDialog = document.getElementById("modal-dialog");
 const modalTitle = document.getElementById("modal-title");
@@ -103,6 +114,42 @@ let pendingRoomPassword = "";
 let clockTimer;
 let roomOfferTimer;
 let pendingSwitchRoom = null;
+let unreadTabCount = 0;
+let unreadBelowCount = 0;
+let replayingHistory = false;
+let slashMatches = [];
+let slashIndex = 0;
+
+function updateDocumentTitle() {
+  if (!joined) {
+    document.title = currentRoom ? `#${currentRoom} — Wisp` : "Wisp — live chat";
+    return;
+  }
+  document.title = unreadTabCount > 0
+    ? `(${unreadTabCount}) #${currentRoom} — Wisp`
+    : `#${currentRoom} — Wisp`;
+}
+
+function isNearBottom() {
+  return messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 80;
+}
+
+function scrollToBottom(smooth = false) {
+  unreadBelowCount = 0;
+  if (newMessagesBtn) newMessagesBtn.hidden = true;
+  messages.scrollTo({
+    top: messages.scrollHeight,
+    behavior: smooth ? "smooth" : "auto"
+  });
+}
+
+function showNewMessagesPill() {
+  if (!newMessagesBtn) return;
+  newMessagesBtn.hidden = false;
+  newMessagesBtn.textContent = unreadBelowCount === 1
+    ? "↓ 1 new message"
+    : `↓ ${unreadBelowCount} new messages`;
+}
 
 function getRoomFromUrl() {
   const hash = (location.hash || "").replace(/^#\/?/, "").trim();
@@ -252,7 +299,10 @@ function handle(data) {
       chatScreen.hidden = false;
       meLabel.textContent = me;
       if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;
-      document.title = `#${currentRoom} — Wisp`;
+      unreadTabCount = 0;
+      unreadBelowCount = 0;
+      if (newMessagesBtn) newMessagesBtn.hidden = true;
+      updateDocumentTitle();
       setTarget(null);
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       messages.replaceChildren();
@@ -261,10 +311,14 @@ function handle(data) {
       if (!data.reconnected) {
         addSystem(`Welcome, ${me} to #${currentRoom}.`);
       }
+      replayingHistory = true;
       for (const item of data.history || []) {
         renderMessage(item);
         noteSeen(item);
       }
+      replayingHistory = false;
+      scrollToBottom();
+      updateEmptyRoomCard();
       textInput.focus();
       refreshActiveRooms();
       break;
@@ -275,12 +329,18 @@ function handle(data) {
       joined = false;
       stayInRoom = false;
       pendingSwitchRoom = null;
+      unreadTabCount = 0;
+      unreadBelowCount = 0;
+      if (newMessagesBtn) newMessagesBtn.hidden = true;
+      if (emptyRoomCard) emptyRoomCard.hidden = true;
+      closeSlashMenu();
       stopClock();
       clearComposeContext();
       textInput.value = "";
       resizeComposer();
       messages.replaceChildren();
       showJoinScreen();
+      updateDocumentTitle();
       roomStatus.hidden = false;
       roomStatus.textContent = data.text;
       refreshActiveRooms();
@@ -288,6 +348,7 @@ function handle(data) {
     case "users":
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       updateRoomAccessControls();
+      updateEmptyRoomCard();
       refreshActiveRooms();
       break;
     case "system":
@@ -298,6 +359,7 @@ function handle(data) {
       roomPrivate = Boolean(data.private);
       roomHasPassword = Boolean(data.hasPassword);
       updateRoomAccessControls();
+      updateEmptyRoomCard();
       refreshActiveRooms();
       break;
     case "invite-created":
@@ -314,9 +376,15 @@ function handle(data) {
       joined = false;
       stayInRoom = false;
       pendingSwitchRoom = null;
+      unreadTabCount = 0;
+      unreadBelowCount = 0;
+      if (newMessagesBtn) newMessagesBtn.hidden = true;
+      if (emptyRoomCard) emptyRoomCard.hidden = true;
+      closeSlashMenu();
       whisperTo = null;
       messages.replaceChildren();
       showJoinScreen();
+      updateDocumentTitle();
       showJoinError(data.text || "You were removed from this room.");
       break;
     case "replaced":
@@ -324,6 +392,11 @@ function handle(data) {
       joined = false;
       stayInRoom = false;
       pendingSwitchRoom = null;
+      unreadTabCount = 0;
+      unreadBelowCount = 0;
+      if (newMessagesBtn) newMessagesBtn.hidden = true;
+      if (emptyRoomCard) emptyRoomCard.hidden = true;
+      closeSlashMenu();
       stopClock();
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -331,6 +404,7 @@ function handle(data) {
       whisperTo = null;
       messages.replaceChildren();
       showJoinScreen();
+      updateDocumentTitle();
       showJoinError(data.text || "You connected from another tab or window.");
       break;
     case "chat":
@@ -542,7 +616,7 @@ function setTarget(name) {
   textInput.focus();
 }
 
-async function switchRoom(rawTarget) {
+async function switchRoom(rawTarget, accessCredential = "") {
   const target = normalizeRoom(rawTarget);
   if (!target) {
     if (joined) {
@@ -560,12 +634,13 @@ async function switchRoom(rawTarget) {
     location.hash = currentRoom;
     if (roomInput) roomInput.value = currentRoom;
     if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;
-    document.title = `#${currentRoom} — Wisp`;
+    updateDocumentTitle();
     whisperTo = null;
     pendingPrivateRoom = false;
     pendingRoomPassword = "";
     joinPasswordInput.value = "";
     refreshRoomOffer();
+    refreshActiveRooms();
     return;
   }
 
@@ -578,7 +653,8 @@ async function switchRoom(rawTarget) {
   }
 
   let password = "";
-  if (roomInfo && roomInfo.open && roomInfo.private && roomInfo.hasPassword) {
+  let access = accessCredential || "";
+  if (!access && roomInfo && roomInfo.open && roomInfo.private && roomInfo.hasPassword) {
     const entered = await promptModal({
       title: `Join #${target}`,
       message: "This room is private. Enter the room password or cancel to stay here.",
@@ -605,17 +681,19 @@ async function switchRoom(rawTarget) {
     lifetime: pendingLifetime
   };
   if (password) payload.password = password;
+  if (access) payload.access = access;
   send(payload);
 }
 
 function addSystem(text) {
   if (text === lastSystem) return;
   lastSystem = text;
+  const shouldScroll = isNearBottom();
   const item = document.createElement("li");
   item.className = "system";
   item.textContent = text;
   messages.append(item);
-  item.scrollIntoView({ block: "end" });
+  if (shouldScroll) scrollToBottom();
 }
 
 function formatTime(iso) {
@@ -831,9 +909,22 @@ function renderMessage(data) {
     receipt.remove();
   }
 
+  const shouldScroll = created && (replayingHistory || isMine || isNearBottom());
   if (created) messages.append(item);
   refreshGroupingAround(item);
-  if (created) item.scrollIntoView({ block: "end" });
+  if (created) {
+    updateEmptyRoomCard();
+    if (shouldScroll) {
+      scrollToBottom();
+    } else if (!replayingHistory) {
+      unreadBelowCount += 1;
+      showNewMessagesPill();
+    }
+    if (!replayingHistory && !isMine && (document.hidden || !document.hasFocus())) {
+      unreadTabCount += 1;
+      updateDocumentTitle();
+    }
+  }
 }
 
 function renderFormattedBody(parent, text) {
@@ -1219,8 +1310,12 @@ function showJoinScreen() {
     resumeCopy.hidden = true;
   }
   refreshRoomOffer();
+  refreshActiveRooms();
   stopRoomOffer();
-  roomOfferTimer = setInterval(refreshRoomOffer, 5000);
+  roomOfferTimer = setInterval(() => {
+    refreshRoomOffer();
+    refreshActiveRooms();
+  }, 5000);
 }
 
 function selectedLifetime() {
@@ -1290,7 +1385,75 @@ async function refreshRoomOffer() {
   }
 }
 
+function renderJoinActiveRooms(list) {
+  if (!joinRoomsWrap || !joinRoomsList) return;
+  const openRooms = (list || []).filter((r) => r.open);
+  joinRoomsList.replaceChildren();
+  if (!openRooms.length) {
+    joinRoomsWrap.hidden = true;
+    return;
+  }
+  joinRoomsWrap.hidden = false;
+  for (const r of openRooms) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "join-room-chip" + (r.room === currentRoom ? " active" : "");
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = `#${r.room}`;
+    const badge = document.createElement("span");
+    badge.className = "room-user-badge";
+    badge.textContent = `${r.users || 0}`;
+    chip.append(nameSpan, badge);
+    chip.addEventListener("click", () => {
+      switchRoom(r.room);
+      if (nameFields && !nameFields.hidden && usernameInput) {
+        usernameInput.focus();
+      }
+    });
+    joinRoomsList.append(chip);
+  }
+}
+
+function updateEmptyRoomCard() {
+  if (!emptyRoomCard) return;
+  const hasMessages = Boolean(messages.querySelector("li.msg"));
+  if (!joined || hasMessages) {
+    emptyRoomCard.hidden = true;
+    return;
+  }
+  emptyRoomCard.hidden = false;
+  const othersOnline = Math.max(0, onlineUsers.length - 1);
+  if (emptyRoomEyebrow) {
+    emptyRoomEyebrow.textContent = roomPrivate
+      ? (roomHasPassword ? "Private room · password" : "Private room · invite-only")
+      : "Public room";
+  }
+  if (emptyRoomTitle) {
+    emptyRoomTitle.textContent = othersOnline === 0
+      ? `You're the first one in #${currentRoom}`
+      : `No messages in #${currentRoom} yet`;
+  }
+  if (emptyRoomCopy) {
+    emptyRoomCopy.textContent = othersOnline === 0
+      ? "Share the room link or connect from a terminal to chat both ways."
+      : `${onlineUsers.length} people are here — say hello below or copy the link to invite someone else.`;
+  }
+  if (emptyCopyLink) {
+    emptyCopyLink.textContent = roomPrivate && !roomHasPassword && myRole === "owner"
+      ? "Create invite link"
+      : "Copy room link";
+    emptyCopyLink.hidden = roomPrivate && !roomHasPassword && myRole !== "owner";
+  }
+  if (emptyCliCmd) {
+    const cliHost = location.hostname === "localhost" && (location.port === "8080" || !location.port)
+      ? `java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient ${currentRoom}`
+      : `java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient ${wsUrl()} ${currentRoom}`;
+    emptyCliCmd.textContent = cliHost;
+  }
+}
+
 function renderActiveRooms(list) {
+  renderJoinActiveRooms(list);
   if (!activeRoomsList) return;
   activeRoomsList.replaceChildren();
   const rooms = (list || []).filter((r) => r.open || r.room === currentRoom);
@@ -1368,9 +1531,15 @@ function formatRemaining(ms) {
   return pad(minutes) + ":" + pad(seconds);
 }
 
-function exitRoom() {
+async function exitRoom() {
   joined = false;
   stayInRoom = false;
+  pendingSwitchRoom = null;
+  unreadTabCount = 0;
+  unreadBelowCount = 0;
+  if (newMessagesBtn) newMessagesBtn.hidden = true;
+  if (emptyRoomCard) emptyRoomCard.hidden = true;
+  closeSlashMenu();
   stopClock();
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
@@ -1383,6 +1552,7 @@ function exitRoom() {
   messages.replaceChildren();
   closePeople();
   showJoinScreen();
+  updateDocumentTitle();
 }
 
 makePrivateInput.addEventListener("change", () => {
@@ -1740,15 +1910,216 @@ joinForm.addEventListener("submit", (event) => {
   }
 });
 
-composer.addEventListener("submit", (event) => {
+const SLASH_COMMANDS = [
+  { name: "/msg", usage: "/msg <user> <text>", desc: "Send private whisper", roles: ["owner", "moderator", "member"] },
+  { name: "/join", usage: "/join <room> [access]", desc: "Switch or create room", roles: ["owner", "moderator", "member"] },
+  { name: "/kick", usage: "/kick <user>", desc: "Remove user from room", roles: ["owner", "moderator"] },
+  { name: "/mute", usage: "/mute <user>", desc: "Mute user in room", roles: ["owner", "moderator"] },
+  { name: "/unmute", usage: "/unmute <user>", desc: "Unmute user in room", roles: ["owner", "moderator"] },
+  { name: "/promote", usage: "/promote <user>", desc: "Make user a moderator", roles: ["owner"] },
+  { name: "/demote", usage: "/demote <user>", desc: "Remove moderator role", roles: ["owner"] },
+  { name: "/private", usage: "/private [password]", desc: "Make room private", roles: ["owner"] },
+  { name: "/public", usage: "/public", desc: "Make room public", roles: ["owner"] },
+  { name: "/invite", usage: "/invite", desc: "Create private invite link", roles: ["owner"] },
+  { name: "/invites", usage: "/invites", desc: "List active invite links", roles: ["owner"] },
+  { name: "/endroom", usage: "/endroom", desc: "End and wipe room now", roles: ["owner"] },
+  { name: "/users", usage: "/users", desc: "Show online users", roles: ["owner", "moderator", "member"] },
+  { name: "/leave", usage: "/leave", desc: "Leave current room", roles: ["owner", "moderator", "member"] },
+  { name: "/help", usage: "/help", desc: "List slash commands", roles: ["owner", "moderator", "member"] }
+];
+
+function closeSlashMenu() {
+  slashMatches = [];
+  slashIndex = 0;
+  if (slashMenu) {
+    slashMenu.hidden = true;
+    slashMenu.replaceChildren();
+  }
+}
+
+function updateSlashMenu() {
+  if (!slashMenu || editingId) {
+    closeSlashMenu();
+    return;
+  }
+  const value = textInput.value;
+  if (!value.startsWith("/") || /\s/.test(value)) {
+    closeSlashMenu();
+    return;
+  }
+  const prefix = value.toLowerCase();
+  slashMatches = SLASH_COMMANDS.filter((cmd) =>
+    cmd.roles.includes(myRole) && cmd.name.startsWith(prefix)
+  );
+  if (!slashMatches.length) {
+    closeSlashMenu();
+    return;
+  }
+  if (slashIndex >= slashMatches.length) slashIndex = 0;
+  slashMenu.replaceChildren();
+  slashMatches.forEach((cmd, index) => {
+    const li = document.createElement("li");
+    li.setAttribute("role", "option");
+    li.classList.toggle("active", index === slashIndex);
+    const strong = document.createElement("strong");
+    strong.textContent = cmd.usage;
+    const span = document.createElement("span");
+    span.textContent = cmd.desc;
+    li.append(strong, span);
+    li.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      applySlashSelection(cmd);
+    });
+    slashMenu.append(li);
+  });
+  slashMenu.hidden = false;
+}
+
+function applySlashSelection(cmd) {
+  if (!cmd) return;
+  const needsArg = cmd.usage.includes(" ");
+  textInput.value = needsArg ? `${cmd.name} ` : cmd.name;
+  resizeComposer();
+  closeSlashMenu();
+  textInput.focus();
+}
+
+async function runSlashCommand(raw) {
+  const parts = raw.trim().split(/\s+/);
+  const cmd = parts[0].toLowerCase();
+  const rest = raw.trim().slice(parts[0].length).trim();
+
+  switch (cmd) {
+    case "/help": {
+      const available = SLASH_COMMANDS
+        .filter((c) => c.roles.includes(myRole))
+        .map((c) => `${c.usage} — ${c.desc}`)
+        .join(" · ");
+      addSystem(`Commands: ${available}`);
+      return true;
+    }
+    case "/msg":
+    case "/pm":
+    case "/w": {
+      const spaceIdx = rest.indexOf(" ");
+      if (spaceIdx <= 0) {
+        showToast("Usage: /msg <user> <text>", "error");
+        return false;
+      }
+      const target = rest.slice(0, spaceIdx).trim();
+      const body = rest.slice(spaceIdx + 1).trim();
+      if (!body) {
+        showToast("Usage: /msg <user> <text>", "error");
+        return false;
+      }
+      if (body.length > MAX_TEXT) {
+        showToast(`Messages can be at most ${MAX_TEXT} characters.`, "error");
+        return false;
+      }
+      const payload = { type: "pm", to: target, text: body };
+      if (replyTo) payload.replyTo = replyTo.id;
+      send(payload);
+      return true;
+    }
+    case "/join":
+    case "/switch": {
+      if (!parts[1]) {
+        showToast("Usage: /join <room> [password-or-invite]", "error");
+        return false;
+      }
+      const target = normalizeRoom(parts[1]);
+      if (!target) {
+        showToast("Room names must be 1–30 letters, digits, dashes, or underscores.", "error");
+        return false;
+      }
+      const access = parts.length > 2 ? parts.slice(2).join(" ") : "";
+      switchRoom(target, access);
+      return true;
+    }
+    case "/kick":
+    case "/mute":
+    case "/unmute":
+    case "/promote":
+    case "/demote": {
+      if (!parts[1]) {
+        showToast(`Usage: ${cmd} <user>`, "error");
+        return false;
+      }
+      send({ type: cmd.slice(1), to: parts[1] });
+      return true;
+    }
+    case "/private": {
+      if (rest && (rest.length < 8 || rest.length > 128)) {
+        showToast("Room passwords must be 8–128 characters.", "error");
+        return false;
+      }
+      send({ type: "privacy", private: true, password: rest });
+      return true;
+    }
+    case "/public":
+      send({ type: "privacy", private: false });
+      return true;
+    case "/invite":
+      send({ type: "create-invite" });
+      return true;
+    case "/invites":
+      send({ type: "list-invites" });
+      return true;
+    case "/revokeinvite":
+      if (!parts[1]) {
+        showToast("Usage: /revokeinvite <token>", "error");
+        return false;
+      }
+      send({ type: "revoke-invite", invite: parts[1] });
+      return true;
+    case "/endroom":
+      if (myRole !== "owner") {
+        showToast("Only the room owner can end this room.", "error");
+        return false;
+      }
+      if (await confirmModal({
+        title: `End #${currentRoom} now?`,
+        message: "All messages, invite links, and active sessions in this room will be permanently wiped for everyone.",
+        confirmLabel: "End room",
+        danger: true
+      })) {
+        send({ type: "end-room" });
+      }
+      return true;
+    case "/users":
+      send({ type: "users" });
+      addSystem(`Online in #${currentRoom}: ${onlineUsers.join(", ") || "(none)"}`);
+      return true;
+    case "/leave":
+    case "/quit":
+      exitRoom();
+      return true;
+    default:
+      showToast(`Unknown command ${cmd}. Type /help for available commands.`, "error");
+      return false;
+  }
+}
+
+composer.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const text = textInput.value.trim();
+  const raw = textInput.value;
+  const text = raw.trim();
   if (!socket || socket.readyState !== WebSocket.OPEN) return;
   if (editingId && !text) {
     composeLabel.textContent = "Type the new text, then press Save. Delete removes the message.";
     return;
   }
   if (!text) return;
+  if (!editingId && raw.startsWith("/")) {
+    closeSlashMenu();
+    const ok = await runSlashCommand(raw);
+    if (ok) {
+      textInput.value = "";
+      resizeComposer();
+      clearComposeContext();
+    }
+    return;
+  }
   if (text.length > MAX_TEXT) {
     addSystem("Messages can be at most " + MAX_TEXT + " characters.");
     return;
@@ -1767,9 +2138,34 @@ composer.addEventListener("submit", (event) => {
   textInput.value = "";
   resizeComposer();
   clearComposeContext();
+  closeSlashMenu();
 });
 
 textInput.addEventListener("keydown", (event) => {
+  if (slashMenu && !slashMenu.hidden && slashMatches.length) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      slashIndex = (slashIndex + 1) % slashMatches.length;
+      updateSlashMenu();
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      slashIndex = (slashIndex - 1 + slashMatches.length) % slashMatches.length;
+      updateSlashMenu();
+      return;
+    }
+    if (event.key === "Tab") {
+      event.preventDefault();
+      applySlashSelection(slashMatches[slashIndex]);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeSlashMenu();
+      return;
+    }
+  }
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
     composer.requestSubmit();
@@ -1778,7 +2174,9 @@ textInput.addEventListener("keydown", (event) => {
 
 textInput.addEventListener("input", () => {
   resizeComposer();
+  updateSlashMenu();
   if (editingId || !socket || socket.readyState !== WebSocket.OPEN) return;
+  if (textInput.value.startsWith("/")) return;
   const now = Date.now();
   if (now - lastTypingSent < 1500) return;
   lastTypingSent = now;
@@ -1791,13 +2189,65 @@ composeCancel.addEventListener("click", () => {
   textInput.value = "";
   resizeComposer();
   clearComposeContext();
+  closeSlashMenu();
 });
 
+if (newMessagesBtn) {
+  newMessagesBtn.addEventListener("click", () => scrollToBottom(true));
+}
+
+messages.addEventListener("scroll", () => {
+  if (isNearBottom()) {
+    unreadBelowCount = 0;
+    if (newMessagesBtn) newMessagesBtn.hidden = true;
+  }
+});
+
+if (emptyCopyLink) {
+  emptyCopyLink.addEventListener("click", () => {
+    if (roomPrivate && !roomHasPassword && myRole === "owner") {
+      send({ type: "create-invite" });
+    } else if (copyLinkBtn) {
+      copyLinkBtn.click();
+    }
+  });
+}
+
+if (emptyCopyCli && emptyCliCmd) {
+  emptyCopyCli.addEventListener("click", async () => {
+    const cmd = emptyCliCmd.textContent;
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showToast("CLI command copied to clipboard.", "success");
+    } catch {
+      await promptModal({
+        title: "Copy CLI command",
+        message: "Run this in a terminal from the project folder:",
+        label: "Command",
+        value: cmd,
+        readOnly: true,
+        confirmLabel: "Done",
+        cancelLabel: ""
+      });
+    }
+  });
+}
+
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && stayInRoom) {
-    if (!socket || socket.readyState === WebSocket.CLOSED) {
+  if (document.visibilityState === "visible") {
+    unreadTabCount = 0;
+    updateDocumentTitle();
+    if (stayInRoom && (!socket || socket.readyState === WebSocket.CLOSED)) {
       connect();
     }
+  }
+});
+
+window.addEventListener("focus", () => {
+  if (unreadTabCount > 0) {
+    unreadTabCount = 0;
+    updateDocumentTitle();
   }
 });
 
@@ -1858,6 +2308,9 @@ document.addEventListener("click", (event) => {
   if (!event.target.closest("#messages li.msg")) {
     closeMessageToolbars();
   }
+  if (!event.target.closest("#composer")) {
+    closeSlashMenu();
+  }
 });
 
 document.addEventListener("keydown", (event) => {
@@ -1915,6 +2368,7 @@ async function boot() {
   }
   showJoinScreen();
   connect();
+  refreshActiveRooms();
   setInterval(refreshActiveRooms, 8000);
 }
 

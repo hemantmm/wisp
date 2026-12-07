@@ -43,6 +43,10 @@
         <p id="room-status" class="lede" hidden></p>
         <button type="submit" id="join-submit">Join the room</button>
       </form>
+      <div id="join-rooms-wrap" class="join-rooms" hidden>
+        <span class="aside-label">Live public rooms</span>
+        <div id="join-rooms-list" class="join-rooms-list"></div>
+      </div>
     </div>
   </div>
 
@@ -110,9 +114,23 @@
           <span id="online-count">0</span>
         </button>
       </header>
-      <ol id="messages"></ol>
-      <p id="typing" class="typing" hidden></p>
+      <div class="messages-stage">
+        <ol id="messages"></ol>
+        <section id="empty-room-card" class="empty-room-card" hidden>
+          <p class="eyebrow" id="empty-room-eyebrow">Room ready</p>
+          <h3 id="empty-room-title">Say hello in #general</h3>
+          <p id="empty-room-copy" class="lede"></p>
+          <div class="empty-room-actions">
+            <button type="button" id="empty-copy-link" class="modal-btn primary">Copy room link</button>
+            <button type="button" id="empty-copy-cli" class="modal-btn secondary">Copy CLI command</button>
+          </div>
+          <code id="empty-cli-cmd" class="empty-cli-cmd"></code>
+        </section>
+        <button type="button" id="new-messages-btn" class="new-messages-btn" hidden>↓ New messages</button>
+        <p id="typing" class="typing" hidden></p>
+      </div>
       <form id="composer">
+        <ul id="slash-menu" class="slash-menu" role="listbox" hidden></ul>
         <div id="compose-context" hidden>
           <p id="compose-label"></p>
           <button type="button" id="compose-cancel">Cancel</button>
