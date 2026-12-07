@@ -5,8 +5,11 @@
 Wisp is a lightweight, multi-room chat application with a browser interface and a Java-based terminal client. It supports real-time messaging, private conversations, room moderation, invite-only rooms, and configurable room lifetimes.
 
 <p align="center">
-  <a href="https://wisp-nyx9.onrender.com">Live Demo</a> ·
-  <a href="https://github.com/hemantmm/wisp">Source Code</a>
+  
+
+https://github.com/user-attachments/assets/043593fe-f134-4a96-a733-5575784bb8b8
+
+
 </p>
 
 <p align="center">
