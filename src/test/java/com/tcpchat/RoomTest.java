@@ -3,8 +3,7 @@ package com.tcpchat;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
-import java.io.PipedInputStream;
-import java.io.PipedOutputStream;
+import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -313,13 +312,51 @@ class RoomTest {
     @Test
     void linkPreviewBodyReadTimesOutOnStalledStream() throws Exception {
         LinkPreviews previews = new LinkPreviews(null, Duration.ofMillis(120));
-        try (PipedOutputStream out = new PipedOutputStream();
-             PipedInputStream in = new PipedInputStream(out)) {
-            out.write("<html><title>Slow".getBytes(StandardCharsets.UTF_8));
-            out.flush();
+        InputStream stalled = new InputStream() {
+            private final byte[] initial = "<html><title>Slow".getBytes(StandardCharsets.UTF_8);
+            private int pos;
+            private volatile boolean closed;
+
+            @Override
+            public int read() throws IOException {
+                byte[] single = new byte[1];
+                int n = read(single, 0, 1);
+                return n == -1 ? -1 : single[0] & 0xFF;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                if (pos < initial.length) {
+                    int n = Math.min(len, initial.length - pos);
+                    System.arraycopy(initial, pos, b, off, n);
+                    pos += n;
+                    return n;
+                }
+                synchronized (this) {
+                    while (!closed) {
+                        try {
+                            wait(500);
+                        } catch (InterruptedException e) {
+                            throw new IOException("Interrupted", e);
+                        }
+                    }
+                    throw new IOException("Stream closed");
+                }
+            }
+
+            @Override
+            public void close() {
+                synchronized (this) {
+                    closed = true;
+                    notifyAll();
+                }
+            }
+        };
+        try {
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(120);
-            assertThrows(IOException.class, () -> previews.readBody(in, deadline));
+            assertThrows(IOException.class, () -> previews.readBody(stalled, deadline));
         } finally {
+            stalled.close();
             previews.close();
         }
     }

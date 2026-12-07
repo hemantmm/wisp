@@ -1434,14 +1434,17 @@ function updateEmptyRoomCard() {
       : `No messages in #${currentRoom} yet`;
   }
   if (emptyRoomCopy) {
+    const expiryText = roomExpiresAt
+      ? `Ends in ${formatRemaining(roomExpiresAt - Date.now())}.`
+      : "Ends when the last person leaves.";
     emptyRoomCopy.textContent = othersOnline === 0
-      ? "Share the room link or connect from a terminal to chat both ways."
-      : `${onlineUsers.length} people are here — say hello below or copy the link to invite someone else.`;
+      ? `${expiryText} Share the link below or connect from a terminal to talk both ways.`
+      : `${expiryText} ${onlineUsers.length} people are here — say hello below or copy the link.`;
   }
   if (emptyCopyLink) {
     emptyCopyLink.textContent = roomPrivate && !roomHasPassword && myRole === "owner"
       ? "Create invite link"
-      : "Copy room link";
+      : "Copy invite link";
     emptyCopyLink.hidden = roomPrivate && !roomHasPassword && myRole !== "owner";
   }
   if (emptyCliCmd) {
@@ -2357,7 +2360,8 @@ async function boot() {
   } catch (error) {
     room = { open: false };
   }
-  if (savedName && room.open) {
+  const invitePresent = Boolean(new URLSearchParams(location.search).get("invite"));
+  if (savedName && room.open && (!room.private || invitePresent)) {
     pendingLifetime = room.lifetime || "last";
     stayInRoom = true;
     joinScreen.hidden = true;
