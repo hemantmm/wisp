@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -372,6 +373,41 @@ class WebChatServerIntegrationTest {
         }
     }
 
+    @Test
+    void secondTabReplacesFirstTabWithReplacedEventAndCloseNotice() throws Exception {
+        try (TestClient tab1 = connectClient();
+             TestClient tab2 = connectClient()) {
+
+            tab1.send(Map.of(
+                    "type", "join",
+                    "room", "general",
+                    "username", "alice",
+                    "token", "token-alice-1234",
+                    "lifetime", "1h"
+            ));
+            tab1.awaitType("welcome");
+
+            tab2.send(Map.of(
+                    "type", "join",
+                    "room", "general",
+                    "username", "alice",
+                    "token", "token-alice-1234",
+                    "lifetime", "1h"
+            ));
+            Map<String, Object> replaced = tab1.awaitType("replaced");
+            assertEquals("general", replaced.get("room"));
+            assertTrue(String.valueOf(replaced.get("text")).contains("another tab"));
+            assertEquals("Moved to another tab", tab1.awaitCloseReason());
+
+            Map<String, Object> welcome2 = tab2.awaitType("welcome");
+            assertEquals(true, welcome2.get("reconnected"));
+
+            tab2.send(Map.of("type", "chat", "text", "Active from tab 2"));
+            Map<String, Object> chat = tab2.awaitType("chat");
+            assertEquals("Active from tab 2", chat.get("text"));
+        }
+    }
+
     private TestClient connectClient() {
         TestClient client = new TestClient();
         WebSocket ws = http.newWebSocketBuilder()
@@ -384,6 +420,7 @@ class WebChatServerIntegrationTest {
 
     private static final class TestClient implements WebSocket.Listener, AutoCloseable {
         private final BlockingQueue<Map<String, Object>> inbox = new LinkedBlockingQueue<>();
+        private final CompletableFuture<String> closedReason = new CompletableFuture<>();
         private final StringBuilder buffer = new StringBuilder();
         private volatile WebSocket ws;
 
@@ -404,6 +441,16 @@ class WebChatServerIntegrationTest {
             }
             webSocket.request(1);
             return null;
+        }
+
+        @Override
+        public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
+            closedReason.complete(reason == null ? "" : reason);
+            return null;
+        }
+
+        String awaitCloseReason() throws Exception {
+            return closedReason.get(4, TimeUnit.SECONDS);
         }
 
         void send(Map<String, Object> payload) throws Exception {

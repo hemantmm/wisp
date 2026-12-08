@@ -33,6 +33,7 @@ public final class WebChatServer {
     private final ObjectMapper mapper = new ObjectMapper();
     private final ConcurrentHashMap<WsContext, Session> sessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<WsContext, Object> writeLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<WsContext, String> replacedContexts = new ConcurrentHashMap<>();
     private volatile Javalin app;
 
     public WebChatServer() {
@@ -147,12 +148,18 @@ public final class WebChatServer {
                     send(ctx, error("You're sending too fast. Wait a moment."));
                     return;
                 }
+                replacedContexts.remove(ctx);
                 join(ctx, stringify(incoming.get("room")), stringify(incoming.get("username")),
                         stringify(incoming.get("token")), stringify(incoming.get("lifetime")),
                         Boolean.TRUE.equals(incoming.get("privateRoom")), stringify(incoming.get("password")),
                         stringify(incoming.get("invite")), stringify(incoming.get("access")));
             } else {
-                send(ctx, error("Join with a username first."));
+                String replacedRoom = replacedContexts.get(ctx);
+                if (replacedRoom != null) {
+                    sendAndClose(ctx, replacedPayload(replacedRoom), 1000, "Moved to another tab");
+                } else {
+                    send(ctx, error("Join with a username first."));
+                }
             }
             return;
         }
@@ -307,10 +314,8 @@ public final class WebChatServer {
                     && Username.same(entry.getValue().username(), displayName)
                     && entry.getKey() != ctx;
             if (sameUser) {
-                send(entry.getKey(), Map.of(
-                        "type", "replaced",
-                        "room", targetRoom.name(),
-                        "text", "You connected to #" + targetRoom.name() + " from another tab or window."));
+                replacedContexts.put(entry.getKey(), targetRoom.name());
+                sendAndClose(entry.getKey(), replacedPayload(targetRoom.name()), 1000, "Moved to another tab");
             }
             return sameUser;
         });
@@ -710,12 +715,14 @@ public final class WebChatServer {
         if (session != null) {
             departures.schedule(() -> session.room().departIfStill(session.username(), session.connection()), 8, TimeUnit.SECONDS);
         }
+        replacedContexts.remove(ctx);
         writeLocks.remove(ctx);
         guard.forget(ctx);
     }
 
     private void departNow(WsContext ctx) {
         Session session = sessions.remove(ctx);
+        replacedContexts.remove(ctx);
         writeLocks.remove(ctx);
         guard.forget(ctx);
         if (session != null) {
@@ -726,6 +733,10 @@ public final class WebChatServer {
     private record Session(Room room, String username, ChatConnection connection) {}
 
     private void send(WsContext ctx, Map<String, Object> payload) {
+        sendAndClose(ctx, payload, -1, null);
+    }
+
+    private void sendAndClose(WsContext ctx, Map<String, Object> payload, int closeCode, String closeReason) {
         String json;
         try {
             json = mapper.writeValueAsString(payload);
@@ -737,11 +748,21 @@ public final class WebChatServer {
             try {
                 if (ctx.session.isOpen()) {
                     ctx.send(json);
+                    if (closeCode > 0) {
+                        ctx.closeSession(closeCode, closeReason);
+                    }
                 }
             } catch (Exception ignored) {
                 // client already gone
             }
         }
+    }
+
+    private static Map<String, Object> replacedPayload(String roomName) {
+        return Map.of(
+                "type", "replaced",
+                "room", roomName,
+                "text", "You connected to #" + roomName + " from another tab or window.");
     }
 
     static Map<String, Object> error(String text) {

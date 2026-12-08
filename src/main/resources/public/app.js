@@ -347,19 +347,7 @@ function handle(data) {
       if (data.room && data.room !== currentRoom) {
         break;
       }
-      joined = false;
-      stayInRoom = false;
-      pendingSwitchRoom = null;
-      unreadTabCount = 0;
-      unreadBelowCount = 0;
-      if (newMessagesBtn) newMessagesBtn.hidden = true;
-      if (emptyRoomCard) emptyRoomCard.hidden = true;
-      closeSlashMenu();
-      stopClock();
-      clearComposeContext();
-      textInput.value = "";
-      resizeComposer();
-      messages.replaceChildren();
+      resetToJoinScreen(true);
       showJoinScreen();
       updateDocumentTitle();
       roomStatus.hidden = false;
@@ -394,36 +382,17 @@ function handle(data) {
       break;
     case "kicked":
       if (data.room && data.room !== currentRoom) break;
-      joined = false;
-      stayInRoom = false;
-      pendingSwitchRoom = null;
-      unreadTabCount = 0;
-      unreadBelowCount = 0;
-      if (newMessagesBtn) newMessagesBtn.hidden = true;
-      if (emptyRoomCard) emptyRoomCard.hidden = true;
-      closeSlashMenu();
-      whisperTo = null;
-      messages.replaceChildren();
+      resetToJoinScreen(true);
       showJoinScreen();
       updateDocumentTitle();
       showJoinError(data.text || "You were removed from this room.");
       break;
     case "replaced":
       if (data.room && data.room !== currentRoom) break;
-      joined = false;
-      stayInRoom = false;
-      pendingSwitchRoom = null;
-      unreadTabCount = 0;
-      unreadBelowCount = 0;
-      if (newMessagesBtn) newMessagesBtn.hidden = true;
-      if (emptyRoomCard) emptyRoomCard.hidden = true;
-      closeSlashMenu();
-      stopClock();
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-      stopHeartbeat();
-      whisperTo = null;
-      messages.replaceChildren();
+      resetToJoinScreen(true);
+      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+        socket.close();
+      }
       showJoinScreen();
       updateDocumentTitle();
       showJoinError(data.text || "You connected from another tab or window.");
@@ -1620,7 +1589,7 @@ function formatRemaining(ms) {
   return pad(minutes) + ":" + pad(seconds);
 }
 
-async function exitRoom() {
+function resetToJoinScreen(clearText = false) {
   joined = false;
   stayInRoom = false;
   pendingSwitchRoom = null;
@@ -1628,18 +1597,32 @@ async function exitRoom() {
   unreadBelowCount = 0;
   if (newMessagesBtn) newMessagesBtn.hidden = true;
   if (emptyRoomCard) emptyRoomCard.hidden = true;
+  if (activeModalCleanup) activeModalCleanup(null);
   closeSlashMenu();
+  closePeople();
   stopClock();
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
+  clearTimeout(seenTimer);
+  pendingSeen.clear();
+  typingUntil.clear();
+  renderTyping();
+  clearComposeContext();
+  if (clearText) {
+    textInput.value = "";
+    resizeComposer();
+  }
   stopHeartbeat();
+  whisperTo = null;
+  messages.replaceChildren();
+}
+
+async function exitRoom() {
+  resetToJoinScreen(true);
   if (socket && socket.readyState === WebSocket.OPEN) {
     send({ type: "leave" });
     socket.close();
   }
-  whisperTo = null;
-  messages.replaceChildren();
-  closePeople();
   showJoinScreen();
   updateDocumentTitle();
 }
@@ -2140,7 +2123,7 @@ joinForm.addEventListener("submit", (event) => {
   joinOnOpen = true;
   me = pendingUsername;
   joinError.hidden = true;
-  if (!socket || socket.readyState === WebSocket.CLOSED) {
+  if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
     connect();
   } else if (socket.readyState === WebSocket.OPEN) {
     send(joinPayload(currentRoom, pendingUsername));
