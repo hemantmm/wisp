@@ -109,7 +109,7 @@ public final class ChatClient implements WebSocket.Listener {
         client.closed.await();
     }
 
-    private static URI parseUri(String[] args) {
+    static URI parseUri(String[] args) {
         if (args.length == 0) {
             return URI.create("ws://localhost:" + WebChatServer.DEFAULT_PORT + "/ws");
         }
@@ -126,7 +126,7 @@ public final class ChatClient implements WebSocket.Listener {
         return URI.create(scheme + "://" + host + ":" + port + "/ws");
     }
 
-    private static String parseRoom(String[] args) {
+    static String parseRoom(String[] args) {
         if (args.length == 0) {
             return Room.DEFAULT_ROOM;
         }
@@ -204,7 +204,7 @@ public final class ChatClient implements WebSocket.Listener {
         closed.countDown();
     }
 
-    private void handle(String raw) {
+    void handle(String raw) {
         try {
             Map<String, Object> data = mapper.readValue(raw, MAP_TYPE);
             String type = String.valueOf(data.getOrDefault("type", ""));
@@ -598,7 +598,7 @@ public final class ChatClient implements WebSocket.Listener {
     }
 
     /** @return true if the client should disconnect */
-    private boolean handleCommand(String line) throws Exception {
+    boolean handleCommand(String line) throws Exception {
         if (!line.startsWith("/")) {
             if (line.length() > MessageGuard.MAX_TEXT) {
                 System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
@@ -729,6 +729,22 @@ public final class ChatClient implements WebSocket.Listener {
             default -> System.out.println("Unknown command. Type /help.");
         }
         return false;
+    }
+
+    void setWebSocketForTest(WebSocket webSocket) {
+        this.webSocket = webSocket;
+    }
+
+    boolean isJoined() {
+        return joined;
+    }
+
+    String currentRoom() {
+        return currentRoom;
+    }
+
+    String role() {
+        return role;
     }
 
     private void send(Map<String, Object> payload) throws Exception {
