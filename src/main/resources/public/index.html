@@ -156,6 +156,23 @@
             <button type="button" id="modal-toggle-pw" class="modal-eye" hidden>Show</button>
           </div>
         </div>
+        <div id="modal-room-options" hidden>
+          <p id="modal-room-status" class="lede modal-room-status" hidden></p>
+          <fieldset id="modal-room-create" class="lifetime modal-room-create">
+            <legend>How long should this room last?</legend>
+            <label><input type="radio" name="modal-lifetime" value="1h" checked> 1 hour</label>
+            <label><input type="radio" name="modal-lifetime" value="24h"> 24 hours</label>
+            <label><input type="radio" name="modal-lifetime" value="last"> When the last person leaves</label>
+            <label><input id="modal-make-private" type="checkbox"> Private room (invite or password required)</label>
+          </fieldset>
+          <div id="modal-room-password-wrap" hidden>
+            <label for="modal-room-password">Room password (optional)</label>
+            <div class="modal-input-wrap has-toggle">
+              <input id="modal-room-password" type="password" maxlength="128" placeholder="8–128 characters, or leave blank for invite-only" autocomplete="new-password">
+              <button type="button" id="modal-toggle-room-pw" class="modal-eye" aria-label="Show password">Show</button>
+            </div>
+          </div>
+        </div>
         <p id="modal-error" class="error" hidden></p>
         <div class="modal-actions">
           <button type="button" id="modal-cancel" class="modal-btn secondary">Cancel</button>

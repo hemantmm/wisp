@@ -68,6 +68,13 @@ const modalInputWrap = document.querySelector(".modal-input-wrap");
 const modalPrefix = document.getElementById("modal-prefix");
 const modalInput = document.getElementById("modal-input");
 const modalTogglePw = document.getElementById("modal-toggle-pw");
+const modalRoomOptions = document.getElementById("modal-room-options");
+const modalRoomStatus = document.getElementById("modal-room-status");
+const modalRoomCreate = document.getElementById("modal-room-create");
+const modalMakePrivate = document.getElementById("modal-make-private");
+const modalRoomPasswordWrap = document.getElementById("modal-room-password-wrap");
+const modalRoomPassword = document.getElementById("modal-room-password");
+const modalToggleRoomPw = document.getElementById("modal-toggle-room-pw");
 const modalError = document.getElementById("modal-error");
 const modalCancel = document.getElementById("modal-cancel");
 const modalConfirm = document.getElementById("modal-confirm");
@@ -218,6 +225,10 @@ function connect() {
   });
   socket.addEventListener("close", () => {
     stopHeartbeat();
+    pendingSwitchRoom = null;
+    if (joined && location.hash !== `#${currentRoom}`) {
+      location.hash = currentRoom;
+    }
     if (stayInRoom) {
       scheduleReconnect();
     }
@@ -303,6 +314,16 @@ function handle(data) {
       unreadBelowCount = 0;
       if (newMessagesBtn) newMessagesBtn.hidden = true;
       updateDocumentTitle();
+      if (editingId) {
+        textInput.value = "";
+        resizeComposer();
+      }
+      clearComposeContext();
+      closeSlashMenu();
+      typingUntil.clear();
+      renderTyping();
+      clearTimeout(seenTimer);
+      pendingSeen.clear();
       setTarget(null);
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       messages.replaceChildren();
@@ -616,7 +637,23 @@ function setTarget(name) {
   textInput.focus();
 }
 
-async function switchRoom(rawTarget, accessCredential = "") {
+function extractInviteToken(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed, location.origin);
+    const invite = parsed.searchParams.get("invite");
+    if (invite) return invite.trim();
+  } catch {
+    // treat as raw token
+  }
+  return trimmed;
+}
+
+async function switchRoom(rawTarget, switchOptions = "") {
+  const opts = typeof switchOptions === "string"
+    ? { access: switchOptions }
+    : (switchOptions || {});
   const target = normalizeRoom(rawTarget);
   if (!target) {
     if (joined) {
@@ -644,32 +681,71 @@ async function switchRoom(rawTarget, accessCredential = "") {
     return;
   }
 
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    showToast("Connection lost. Reconnecting…", "error");
+    if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+    return;
+  }
+
   let roomInfo = null;
   try {
     const resp = await fetch(`/room?name=${encodeURIComponent(target)}`);
-    if (resp.ok) roomInfo = await resp.json();
-  } catch {
-    roomInfo = null;
-  }
-
-  let password = "";
-  let access = accessCredential || "";
-  if (!access && roomInfo && roomInfo.open && roomInfo.private && roomInfo.hasPassword) {
-    const entered = await promptModal({
-      title: `Join #${target}`,
-      message: "This room is private. Enter the room password or cancel to stay here.",
-      label: "Room password",
-      type: "password",
-      placeholder: "8–128 characters",
-      maxLength: 128,
-      confirmLabel: "Join room",
-      validate: (value) => (value ? "" : "Enter the room password.")
-    });
-    if (entered === null) {
+    if (!resp.ok) {
+      showToast("Could not check room status. Try again.", "error");
       if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
       return;
     }
-    password = entered;
+    roomInfo = await resp.json();
+  } catch {
+    showToast("Could not check room status. Try again.", "error");
+    if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+    return;
+  }
+
+  let password = "";
+  let invite = "";
+  let access = opts.access ? String(opts.access).trim() : "";
+  const isExistingOpen = Boolean(roomInfo && roomInfo.open);
+
+  if (isExistingOpen && !access && roomInfo.private) {
+    if (roomInfo.hasPassword) {
+      const entered = await promptModal({
+        title: `Join #${target}`,
+        message: "This room is private. Enter the room password or cancel to stay here.",
+        label: "Room password",
+        type: "password",
+        placeholder: "8–128 characters",
+        maxLength: 128,
+        confirmLabel: "Join room",
+        validate: (value) => (value ? "" : "Enter the room password.")
+      });
+      if (entered === null) {
+        if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+        return;
+      }
+      password = entered;
+    } else {
+      const entered = await promptModal({
+        title: `Join #${target}`,
+        message: "This room is invite-only. Paste an invite link or token, or cancel to stay here.",
+        label: "Invite link or token",
+        type: "text",
+        placeholder: "Paste invite URL or token",
+        confirmLabel: "Join room",
+        validate: (value) => (extractInviteToken(value) ? "" : "Enter an invite link or token.")
+      });
+      if (entered === null) {
+        if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+        return;
+      }
+      invite = extractInviteToken(entered);
+    }
+  } else if (access) {
+    const extracted = extractInviteToken(access);
+    if (extracted !== access) {
+      invite = extracted;
+      access = "";
+    }
   }
 
   pendingSwitchRoom = target;
@@ -678,10 +754,19 @@ async function switchRoom(rawTarget, accessCredential = "") {
     room: target,
     username: me,
     token: deviceToken(),
-    lifetime: pendingLifetime
+    lifetime: opts.lifetime || pendingLifetime
   };
-  if (password) payload.password = password;
-  if (access) payload.access = access;
+  if (isExistingOpen) {
+    if (password) payload.password = password;
+    if (invite) payload.invite = invite;
+    if (access) payload.access = access;
+  } else {
+    if (opts.privateRoom) {
+      payload.privateRoom = true;
+      if (opts.password) payload.password = opts.password;
+    }
+    if (access) payload.access = access;
+  }
   send(payload);
 }
 
@@ -1587,12 +1672,27 @@ function validateRoomPassword(password) {
   return "";
 }
 
+function selectedModalLifetime() {
+  const picked = document.querySelector("input[name=modal-lifetime]:checked");
+  return picked ? picked.value : "1h";
+}
+
+function resetModalRoomPasswordField() {
+  if (!modalRoomPassword || !modalToggleRoomPw) return;
+  modalRoomPassword.value = "";
+  modalRoomPassword.type = "password";
+  modalToggleRoomPw.textContent = "Show";
+  modalToggleRoomPw.setAttribute("aria-label", "Show password");
+}
+
 function openDialog(options) {
   if (activeModalCleanup) {
     activeModalCleanup(null);
   }
   const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const inputCfg = options.input || null;
+  const hasRoomOptions = Boolean(options.roomOptions && modalRoomOptions);
+  const defaultConfirmLabel = options.confirmLabel || "Confirm";
 
   modalTitle.textContent = options.title || "";
   modalMessage.hidden = !options.message;
@@ -1600,7 +1700,7 @@ function openDialog(options) {
   modalError.hidden = true;
   modalError.textContent = "";
 
-  modalConfirm.textContent = options.confirmLabel || "Confirm";
+  modalConfirm.textContent = defaultConfirmLabel;
   modalConfirm.classList.toggle("danger", Boolean(options.danger));
   const hasCancel = options.cancelLabel !== "";
   modalCancel.hidden = !hasCancel;
@@ -1635,23 +1735,100 @@ function openDialog(options) {
     }
   }
 
+  if (modalRoomOptions) {
+    modalRoomOptions.hidden = !hasRoomOptions;
+    if (hasRoomOptions) {
+      modalRoomStatus.hidden = true;
+      modalRoomStatus.textContent = "";
+      modalRoomCreate.hidden = false;
+      const defaultRadio = modalRoomCreate.querySelector("input[name=modal-lifetime][value='1h']");
+      if (defaultRadio) defaultRadio.checked = true;
+      modalMakePrivate.checked = false;
+      modalRoomPasswordWrap.hidden = true;
+      resetModalRoomPasswordField();
+    }
+  }
+
   modalBackdrop.hidden = false;
 
   return new Promise((resolve) => {
+    let roomLookupTimer = null;
+    let roomLookupSeq = 0;
+
     const finish = (result) => {
       if (!activeModalCleanup) return;
       activeModalCleanup = null;
+      clearTimeout(roomLookupTimer);
+      roomLookupSeq += 1;
       modalBackdrop.hidden = true;
+      if (modalRoomOptions) {
+        modalRoomOptions.hidden = true;
+        resetModalRoomPasswordField();
+      }
       modalForm.removeEventListener("submit", onSubmit);
       modalCancel.removeEventListener("click", onCancel);
       modalBackdrop.removeEventListener("click", onBackdrop);
       modalTogglePw.removeEventListener("click", onTogglePw);
       modalInput.removeEventListener("input", onInput);
+      if (hasRoomOptions) {
+        modalMakePrivate.removeEventListener("change", onMakePrivateChange);
+        modalToggleRoomPw.removeEventListener("click", onToggleRoomPw);
+        modalRoomPassword.removeEventListener("input", onRoomPasswordInput);
+      }
       document.removeEventListener("keydown", onKeyDown, true);
       if (returnFocus && returnFocus.isConnected) {
         returnFocus.focus();
       }
       resolve(result);
+    };
+
+    const setCreateMode = (slug) => {
+      modalRoomCreate.hidden = false;
+      modalRoomPasswordWrap.hidden = !modalMakePrivate.checked;
+      modalRoomStatus.hidden = true;
+      modalRoomStatus.textContent = "";
+      modalConfirm.textContent = slug ? `Create #${slug}` : defaultConfirmLabel;
+    };
+
+    const refreshModalRoomOffer = () => {
+      if (!hasRoomOptions) return;
+      clearTimeout(roomLookupTimer);
+      roomLookupSeq += 1;
+      const seq = roomLookupSeq;
+      const slug = modalInput.value.replace(/^#/, "").trim().toLowerCase();
+      if (!ROOM_PATTERN.test(slug)) {
+        setCreateMode("");
+        return;
+      }
+      roomLookupTimer = setTimeout(async () => {
+        try {
+          const resp = await fetch(`/room?name=${encodeURIComponent(slug)}`);
+          if (!resp.ok || !activeModalCleanup || seq !== roomLookupSeq) return;
+          const room = await resp.json();
+          if (!activeModalCleanup || seq !== roomLookupSeq) return;
+          if (room.open) {
+            modalRoomCreate.hidden = true;
+            modalRoomPasswordWrap.hidden = true;
+            modalRoomStatus.hidden = false;
+            if (slug === currentRoom) {
+              modalRoomStatus.textContent = `You are already in #${slug}.`;
+            } else if (room.private && room.hasPassword) {
+              modalRoomStatus.textContent = `#${slug} is already open and private. You'll be asked for its password.`;
+            } else if (room.private) {
+              modalRoomStatus.textContent = `#${slug} is already open and invite-only. You'll be asked for an invite link or token.`;
+            } else {
+              modalRoomStatus.textContent = `#${slug} is already open. Joining will switch you into it.`;
+            }
+            modalConfirm.textContent = `Join #${slug}`;
+          } else {
+            setCreateMode(slug);
+          }
+        } catch {
+          if (activeModalCleanup && seq === roomLookupSeq) {
+            setCreateMode(slug);
+          }
+        }
+      }, 150);
     };
 
     const onCancel = () => finish(null);
@@ -1668,6 +1845,21 @@ function openDialog(options) {
     const onInput = () => {
       modalError.hidden = true;
       modalError.textContent = "";
+      refreshModalRoomOffer();
+    };
+    const onRoomPasswordInput = () => {
+      modalError.hidden = true;
+      modalError.textContent = "";
+    };
+    const onMakePrivateChange = () => {
+      modalError.hidden = true;
+      modalError.textContent = "";
+      modalRoomPasswordWrap.hidden = !modalMakePrivate.checked;
+      if (modalMakePrivate.checked) {
+        modalRoomPassword.focus();
+      } else {
+        resetModalRoomPasswordField();
+      }
     };
     const onTogglePw = () => {
       const reveal = modalInput.type === "password";
@@ -1675,6 +1867,13 @@ function openDialog(options) {
       modalTogglePw.textContent = reveal ? "Hide" : "Show";
       modalTogglePw.setAttribute("aria-label", reveal ? "Hide password" : "Show password");
       modalInput.focus();
+    };
+    const onToggleRoomPw = () => {
+      const reveal = modalRoomPassword.type === "password";
+      modalRoomPassword.type = reveal ? "text" : "password";
+      modalToggleRoomPw.textContent = reveal ? "Hide" : "Show";
+      modalToggleRoomPw.setAttribute("aria-label", reveal ? "Hide password" : "Show password");
+      modalRoomPassword.focus();
     };
     const onSubmit = (event) => {
       event.preventDefault();
@@ -1691,6 +1890,27 @@ function openDialog(options) {
           return;
         }
       }
+      if (hasRoomOptions) {
+        const creating = !modalRoomCreate.hidden;
+        const privateRoom = creating && modalMakePrivate.checked;
+        const password = privateRoom ? modalRoomPassword.value : "";
+        if (privateRoom) {
+          const pwError = validateRoomPassword(password);
+          if (pwError) {
+            modalError.hidden = false;
+            modalError.textContent = pwError;
+            modalRoomPassword.focus();
+            return;
+          }
+        }
+        finish({
+          room: modalInput.value.replace(/^#/, "").trim().toLowerCase(),
+          lifetime: selectedModalLifetime(),
+          privateRoom,
+          password
+        });
+        return;
+      }
       finish(modalInput.value);
     };
 
@@ -1700,6 +1920,11 @@ function openDialog(options) {
     modalBackdrop.addEventListener("click", onBackdrop);
     modalTogglePw.addEventListener("click", onTogglePw);
     modalInput.addEventListener("input", onInput);
+    if (hasRoomOptions) {
+      modalMakePrivate.addEventListener("change", onMakePrivateChange);
+      modalToggleRoomPw.addEventListener("click", onToggleRoomPw);
+      modalRoomPassword.addEventListener("input", onRoomPasswordInput);
+    }
     document.addEventListener("keydown", onKeyDown, true);
 
     requestAnimationFrame(() => {
@@ -1830,21 +2055,29 @@ if (copyLinkBtn) {
 
 if (newRoomBtn) {
   newRoomBtn.addEventListener("click", async () => {
-    const entered = await promptModal({
+    const result = await openDialog({
       title: "Join or create channel",
       message: "Switch to an active channel or start a new one.",
-      label: "Channel name",
-      prefix: "#",
-      placeholder: "engineering",
-      maxLength: 30,
       confirmLabel: "Open channel",
-      validate: (raw) => {
-        const slug = raw.replace(/^#/, "").trim().toLowerCase();
-        return ROOM_PATTERN.test(slug) ? "" : "Use 1–30 letters, digits, dashes, or underscores.";
+      roomOptions: true,
+      input: {
+        label: "Channel name",
+        type: "text",
+        placeholder: "engineering",
+        prefix: "#",
+        maxLength: 30,
+        validate: (raw) => {
+          const slug = raw.replace(/^#/, "").trim().toLowerCase();
+          return ROOM_PATTERN.test(slug) ? "" : "Use 1–30 letters, digits, dashes, or underscores.";
+        }
       }
     });
-    if (entered === null) return;
-    switchRoom(entered.replace(/^#/, "").trim().toLowerCase());
+    if (!result) return;
+    switchRoom(result.room, {
+      lifetime: result.lifetime,
+      privateRoom: result.privateRoom,
+      password: result.password
+    });
   });
 }
 
@@ -2362,7 +2595,6 @@ async function boot() {
   }
   const invitePresent = Boolean(new URLSearchParams(location.search).get("invite"));
   if (savedName && room.open && (!room.private || invitePresent)) {
-    pendingLifetime = room.lifetime || "last";
     stayInRoom = true;
     joinScreen.hidden = true;
     chatScreen.hidden = false;
