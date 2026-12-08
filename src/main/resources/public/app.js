@@ -669,6 +669,7 @@ async function switchRoom(rawTarget, switchOptions = "") {
   if (!joined) {
     currentRoom = target;
     location.hash = currentRoom;
+    joinError.hidden = true;
     if (roomInput) roomInput.value = currentRoom;
     if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;
     updateDocumentTitle();
@@ -2581,7 +2582,8 @@ if (savedName) {
 }
 
 async function boot() {
-  currentRoom = normalizeRoom(getRoomFromUrl()) || "general";
+  const parsedRoom = normalizeRoom(getRoomFromUrl());
+  currentRoom = parsedRoom || "general";
   location.hash = currentRoom;
   if (roomInput) roomInput.value = currentRoom;
   if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;
@@ -2594,7 +2596,7 @@ async function boot() {
     room = { open: false };
   }
   const invitePresent = Boolean(new URLSearchParams(location.search).get("invite"));
-  if (savedName && room.open && (!room.private || invitePresent)) {
+  if (savedName && parsedRoom && room.open && (!room.private || invitePresent)) {
     stayInRoom = true;
     joinScreen.hidden = true;
     chatScreen.hidden = false;
@@ -2603,6 +2605,9 @@ async function boot() {
     return;
   }
   showJoinScreen();
+  if (!parsedRoom) {
+    showJoinError("Room names must be 1–30 letters, digits, dashes, or underscores.");
+  }
   connect();
   refreshActiveRooms();
   setInterval(refreshActiveRooms, 8000);
