@@ -281,13 +281,6 @@ public final class WebChatServer {
             return;
         }
 
-        Session existingSession = sessions.get(ctx);
-        if (existingSession != null) {
-            if (existingSession.room() != targetRoom || !Username.same(existingSession.username(), username)) {
-                existingSession.room().leaveNow(existingSession.username(), existingSession.connection());
-            }
-        }
-
         ChatConnection connection = payload -> send(ctx, payload);
         ClientRegistry.Claim claim = targetRoom.registry().claim(username, token, connection);
         if (claim == ClientRegistry.Claim.INVALID) {
@@ -308,6 +301,13 @@ public final class WebChatServer {
             return;
         }
         targetRoom.authorize(displayName);
+
+        Session existingSession = sessions.get(ctx);
+        if (existingSession != null) {
+            if (existingSession.room() != targetRoom || !Username.same(existingSession.username(), displayName)) {
+                existingSession.room().leaveNow(existingSession.username(), existingSession.connection());
+            }
+        }
 
         sessions.entrySet().removeIf(entry -> {
             boolean sameUser = entry.getValue().room() == targetRoom

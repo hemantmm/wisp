@@ -161,6 +161,22 @@ class WebChatServerIntegrationTest {
             assertEquals("lobby", lobbyChat.get("room"));
             assertEquals("Still in lobby", lobbyChat.get("text"));
 
+            // Attempt switch to #vault using a username taken by another device -> rejected, stays in #lobby
+            alice.send(Map.of(
+                    "type", "join",
+                    "room", "vault",
+                    "username", "owner",
+                    "token", "token-alice-1234",
+                    "password", "supersecret99"
+            ));
+            Map<String, Object> takenErr = alice.awaitType("error");
+            assertTrue(String.valueOf(takenErr.get("text")).contains("another device"));
+
+            alice.send(Map.of("type", "chat", "text", "Still here after taken error"));
+            Map<String, Object> lobbyChatAfterTaken = alice.awaitType("chat");
+            assertEquals("lobby", lobbyChatAfterTaken.get("room"));
+            assertEquals("Still here after taken error", lobbyChatAfterTaken.get("text"));
+
             // Valid switch to #vault frees alice's username in #lobby immediately
             alice.send(Map.of(
                     "type", "join",
