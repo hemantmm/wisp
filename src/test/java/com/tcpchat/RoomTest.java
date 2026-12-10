@@ -479,4 +479,46 @@ class RoomTest {
         assertEquals("uuid-second", client.resolveMessageId("#2"));
         assertEquals("uuid-unknown", client.resolveMessageId("uuid-unknown"));
     }
+
+    @Test
+    void explicitTransferAndMemberFallbackKeepTimedRoomManageable() {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Room room = new Room("timed-room", scheduler, null);
+            ChatConnection aliceConn = payload -> {};
+            ChatConnection bobConn = payload -> {};
+            ChatConnection carolConn = payload -> {};
+
+            room.registry().claim("alice", "token-alice-1234", aliceConn);
+            room.open("alice", "24h");
+            room.registry().claim("bob", "token-bob-123456", bobConn);
+            room.registry().claim("carol", "token-carol-1234", carolConn);
+
+            // Non-owner and self-transfer are rejected
+            assertFalse(room.transferOwner("bob", "carol"));
+            assertFalse(room.transferOwner("alice", "alice"));
+            assertFalse(room.transferOwner("alice", "missing"));
+
+            // Explicit transfer promotes target (clearing mod badge if any) and demotes old owner to member
+            room.promote("alice", "carol");
+            assertTrue(room.transferOwner("alice", "carol"));
+            assertEquals("owner", room.roleOf("carol"));
+            assertEquals("member", room.roleOf("alice"));
+            assertTrue(room.isOwner("carol"));
+
+            // When owner leaves with no moderators remaining, longest-standing online member becomes owner
+            room.leaveNow("alice", aliceConn);
+            room.leaveNow("carol", carolConn);
+            assertEquals("owner", room.roleOf("bob"));
+
+            // When last member leaves a 24h room, the next joiner claims vacant ownership
+            room.leaveNow("bob", bobConn);
+            assertTrue(room.isOpen());
+            room.registry().claim("dave", "token-dave-12345", aliceConn);
+            room.claimOwnerIfVacant("dave");
+            assertEquals("owner", room.roleOf("dave"));
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
 }

@@ -118,6 +118,9 @@ class ChatClientTest {
         assertEquals("design", ws.sent.get(6).get("room"));
         assertEquals("secretpass99", ws.sent.get(6).get("access"));
 
+        assertFalse(client.handleCommand("/transfer bob"));
+        assertEquals(Map.of("type", "transfer", "to", "bob"), ws.sent.get(7));
+
         assertTrue(client.handleCommand("/quit"));
     }
 

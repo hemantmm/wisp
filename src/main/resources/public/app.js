@@ -583,6 +583,12 @@ function addModerationControls(item, name, userRole, isMuted) {
   addControl(isMuted ? "Unmute" : "Mute", isMuted ? "unmute" : "mute");
   if (myRole === "owner") {
     addControl(userRole === "moderator" ? "Demote" : "Promote", userRole === "moderator" ? "demote" : "promote");
+    addControl("Make owner", "transfer", {
+      title: `Transfer ownership to ${name}?`,
+      message: `${name} will become the owner of #${currentRoom} and you will become a member.`,
+      confirmLabel: "Transfer ownership",
+      danger: true
+    });
   }
   item.append(controls);
 }
@@ -2138,6 +2144,7 @@ const SLASH_COMMANDS = [
   { name: "/unmute", usage: "/unmute <user>", desc: "Unmute user in room", roles: ["owner", "moderator"] },
   { name: "/promote", usage: "/promote <user>", desc: "Make user a moderator", roles: ["owner"] },
   { name: "/demote", usage: "/demote <user>", desc: "Remove moderator role", roles: ["owner"] },
+  { name: "/transfer", usage: "/transfer <user>", desc: "Transfer room ownership", roles: ["owner"] },
   { name: "/private", usage: "/private [password]", desc: "Make room private", roles: ["owner"] },
   { name: "/public", usage: "/public", desc: "Make room public", roles: ["owner"] },
   { name: "/invite", usage: "/invite", desc: "Create private invite link", roles: ["owner"] },
@@ -2260,7 +2267,8 @@ async function runSlashCommand(raw) {
     case "/mute":
     case "/unmute":
     case "/promote":
-    case "/demote": {
+    case "/demote":
+    case "/transfer": {
       if (!parts[1]) {
         showToast(`Usage: ${cmd} <user>`, "error");
         return false;

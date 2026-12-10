@@ -192,6 +192,7 @@ public final class WebChatServer {
             case "unmute" -> setUserMuted(ctx, room, username, stringify(incoming.get("to")), false);
             case "promote" -> changeModerator(ctx, room, username, stringify(incoming.get("to")), true);
             case "demote" -> changeModerator(ctx, room, username, stringify(incoming.get("to")), false);
+            case "transfer" -> transferOwnership(ctx, room, username, stringify(incoming.get("to")));
             case "privacy" -> configurePrivacy(ctx, room, username, incoming);
             case "create-invite" -> createInvite(ctx, room, username);
             case "list-invites" -> listInvites(ctx, room, username);
@@ -301,6 +302,7 @@ public final class WebChatServer {
             return;
         }
         targetRoom.authorize(displayName);
+        targetRoom.claimOwnerIfVacant(displayName);
 
         Session existingSession = sessions.get(ctx);
         if (existingSession != null) {
@@ -600,6 +602,29 @@ public final class WebChatServer {
         room.registry().broadcast(system(target + (promote
                 ? " was promoted to moderator by "
                 : " was removed as moderator by ") + actor + "."));
+        room.registry().broadcast(room.usersPayload());
+    }
+
+    private void transferOwnership(WsContext ctx, Room room, String actor, String rawTarget) {
+        if (!room.isOwner(actor)) {
+            send(ctx, error("Only the room owner can transfer ownership."));
+            return;
+        }
+        String target = rawTarget == null ? "" : rawTarget.trim();
+        if (!Username.isValid(target) || Username.same(actor, target)) {
+            send(ctx, error("Choose a valid user other than yourself."));
+            return;
+        }
+        if (!room.registry().isOnline(target)) {
+            send(ctx, error("That user is not online in this room."));
+            return;
+        }
+        String canonicalTarget = room.registry().displayName(target);
+        if (!room.transferOwner(actor, canonicalTarget)) {
+            send(ctx, error("Could not transfer room ownership."));
+            return;
+        }
+        room.registry().broadcast(system(canonicalTarget + " is now the room owner."));
         room.registry().broadcast(room.usersPayload());
     }
 

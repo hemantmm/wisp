@@ -424,6 +424,70 @@ class WebChatServerIntegrationTest {
         }
     }
 
+    @Test
+    void ownerTransferAndDepartureKeepTimedRoomManageable() throws Exception {
+        try (TestClient alice = connectClient();
+             TestClient bob = connectClient();
+             TestClient carol = connectClient()) {
+
+            alice.send(Map.of(
+                    "type", "join",
+                    "room", "ops-24h",
+                    "username", "alice",
+                    "token", "token-alice-1234",
+                    "lifetime", "24h"
+            ));
+            alice.awaitType("welcome");
+
+            bob.send(Map.of(
+                    "type", "join",
+                    "room", "ops-24h",
+                    "username", "bob",
+                    "token", "token-bob-123456"
+            ));
+            bob.awaitType("welcome");
+
+            carol.send(Map.of(
+                    "type", "join",
+                    "room", "ops-24h",
+                    "username", "carol",
+                    "token", "token-carol-1234"
+            ));
+            carol.awaitType("welcome");
+
+            // Non-owner cannot transfer ownership
+            bob.send(Map.of("type", "transfer", "to", "carol"));
+            Map<String, Object> err = bob.awaitType("error");
+            assertEquals("Only the room owner can transfer ownership.", err.get("text"));
+
+            // Owner transfers to carol; roles update live
+            alice.send(Map.of("type", "transfer", "to", "carol"));
+            Map<String, Object> transferred = carol.await(m ->
+                    "users".equals(m.get("type"))
+                    && m.get("roles") instanceof Map<?, ?> roles
+                    && "owner".equals(roles.get("carol")));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> rolesAfterTransfer = (Map<String, Object>) transferred.get("roles");
+            assertEquals("member", rolesAfterTransfer.get("alice"));
+
+            // Alice leaves; carol leaves with no moderators -> bob inherits ownership
+            alice.send(Map.of("type", "leave"));
+            bob.await(m -> "system".equals(m.get("type")) && String.valueOf(m.get("text")).contains("alice left"));
+            carol.send(Map.of("type", "leave"));
+
+            Map<String, Object> inherited = bob.await(m ->
+                    "users".equals(m.get("type"))
+                    && m.get("roles") instanceof Map<?, ?> roles
+                    && "owner".equals(roles.get("bob")));
+            assertNotNull(inherited);
+
+            // New owner can immediately manage the room (e.g. end-room)
+            bob.send(Map.of("type", "end-room"));
+            Map<String, Object> ended = bob.awaitType("ended");
+            assertTrue(String.valueOf(ended.get("text")).contains("bob"));
+        }
+    }
+
     private TestClient connectClient() {
         TestClient client = new TestClient();
         WebSocket ws = http.newWebSocketBuilder()

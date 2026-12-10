@@ -44,6 +44,7 @@ public final class ChatClient implements WebSocket.Listener {
               /unmute <user>       remove a user's mute
               /promote <user>      make a user a moderator (owner only)
               /demote <user>       remove a moderator role (owner only)
+              /transfer <user>     transfer room ownership (owner only)
               /private [password]  make this room invite-only (owner only)
               /public              allow anyone to join (owner only)
               /invite               create a private-room invite link (owner only)
@@ -718,7 +719,7 @@ public final class ChatClient implements WebSocket.Listener {
                     send(Map.of("type", "react", "id", resolveMessageId(parts[1]), "emoji", parts[2]));
                 }
             }
-            case "/kick", "/mute", "/unmute", "/promote", "/demote" -> {
+            case "/kick", "/mute", "/unmute", "/promote", "/demote", "/transfer" -> {
                 if (parts.length < 2 || parts[1].isBlank()) {
                     System.out.println("Usage: " + parts[0] + " <user>");
                 } else {

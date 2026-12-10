@@ -87,4 +87,23 @@ class ClientRegistryTest {
         assertEquals("users", users.get("type"));
         assertEquals(List.of("alice", "bob"), users.get("users"));
     }
+
+    @Test
+    void longestStandingOnlineRespectsJoinOrderAndConnectionState() {
+        ClientRegistry registry = new ClientRegistry();
+        ChatConnection connA = payload -> {};
+        ChatConnection connB = payload -> {};
+        ChatConnection connC = payload -> {};
+
+        registry.claim("zara", "token-zara-1234", connA);
+        registry.claim("bob", "token-bob-12345", connB);
+        registry.claim("amy", "token-amy-12345", connC);
+        assertEquals("zara", registry.longestStandingOnline());
+
+        registry.disconnect("zara", connA);
+        assertEquals("bob", registry.longestStandingOnline());
+
+        registry.release("bob", connB);
+        assertEquals("amy", registry.longestStandingOnline());
+    }
 }

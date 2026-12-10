@@ -27,6 +27,7 @@ final class ClientRegistry {
     }
 
     private final ConcurrentHashMap<String, Identity> identities = new ConcurrentHashMap<>();
+    private final List<String> joinOrder = new ArrayList<>();
 
     synchronized Claim claim(String username, String token, ChatConnection connection) {
         if (!Username.isValid(username) || !Username.isValidToken(token)) {
@@ -36,6 +37,7 @@ final class ClientRegistry {
         Identity created = new Identity(token, username, connection);
         Identity existing = identities.putIfAbsent(key, created);
         if (existing == null) {
+            joinOrder.add(key);
             return Claim.NEW;
         }
         if (!existing.token.equals(token)) {
@@ -107,7 +109,18 @@ final class ClientRegistry {
             return false;
         }
         identities.remove(key, identity);
+        joinOrder.remove(key);
         return true;
+    }
+
+    synchronized String longestStandingOnline() {
+        for (String key : joinOrder) {
+            Identity identity = identities.get(key);
+            if (identity != null && identity.connection != null) {
+                return identity.displayName;
+            }
+        }
+        return null;
     }
 
     void broadcast(Map<String, Object> payload) {
@@ -150,7 +163,8 @@ final class ClientRegistry {
         return payload;
     }
 
-    void clear() {
+    synchronized void clear() {
         identities.clear();
+        joinOrder.clear();
     }
 }

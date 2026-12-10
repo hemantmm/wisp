@@ -120,6 +120,29 @@ public final class Room {
         }
     }
 
+    public boolean transferOwner(String actor, String target) {
+        synchronized (lock) {
+            if (lifetime == null || !Username.same(creator, actor)
+                    || Username.same(actor, target) || !registry.isOnline(target)) {
+                return false;
+            }
+            String nextOwner = registry.displayName(target);
+            creator = nextOwner;
+            moderators.remove(Username.key(nextOwner));
+            return true;
+        }
+    }
+
+    public void claimOwnerIfVacant(String username) {
+        synchronized (lock) {
+            if (lifetime != null && creator == null
+                    && Username.isValid(username) && registry.isOnline(username)) {
+                creator = registry.displayName(username);
+                moderators.remove(Username.key(creator));
+            }
+        }
+    }
+
     public boolean isMuted(String username) {
         synchronized (lock) {
             return mutedUsers.contains(Username.key(username));
@@ -397,6 +420,9 @@ public final class Room {
                             moderators.remove(modKey);
                             break;
                         }
+                    }
+                    if (newOwner == null) {
+                        newOwner = registry.longestStandingOnline();
                     }
                     creator = newOwner;
                 }
