@@ -6,11 +6,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -485,6 +488,57 @@ class WebChatServerIntegrationTest {
             bob.send(Map.of("type", "end-room"));
             Map<String, Object> ended = bob.awaitType("ended");
             assertTrue(String.valueOf(ended.get("text")).contains("bob"));
+        }
+    }
+
+    @Test
+    void cliClientListsPublicRoomsWithRoomsCommandAndCreatesPrivateRoomWithFlags() throws Exception {
+        try (TestClient publicUser = connectClient()) {
+            publicUser.send(Map.of(
+                    "type", "join",
+                    "room", "lobby",
+                    "username", "bob",
+                    "token", "token-bob-123456",
+                    "lifetime", "1h"
+            ));
+            publicUser.awaitType("welcome");
+
+            ChatClient.CliOptions opts = ChatClient.parseArgs(new String[]{
+                    "--user", "alice",
+                    "--lifetime", "24h",
+                    "--private",
+                    "--password", "secretpass99",
+                    "--no-color",
+                    wsUri.toString() + "#secret-cli"
+            });
+            ChatClient cli = new ChatClient(opts, http, null);
+            WebSocket ws = http.newWebSocketBuilder()
+                    .connectTimeout(Duration.ofSeconds(3))
+                    .buildAsync(wsUri, cli)
+                    .join();
+            try {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+                while (!cli.isJoined() && System.nanoTime() < deadline) {
+                    Thread.sleep(20);
+                }
+                assertTrue(cli.isJoined());
+                assertEquals("secret-cli", cli.currentRoom());
+                assertEquals("owner", cli.role());
+
+                PrintStream origOut = System.out;
+                ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+                try {
+                    System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+                    assertFalse(cli.handleCommand("/rooms"));
+                } finally {
+                    System.setOut(origOut);
+                }
+                String out = outBuf.toString(StandardCharsets.UTF_8);
+                assertTrue(out.contains("#lobby"));
+                assertFalse(out.contains("#secret-cli"));
+            } finally {
+                ws.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
+            }
         }
     }
 

@@ -4,16 +4,22 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.net.URI;
 import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ChatClientTest {
@@ -134,6 +140,143 @@ class ChatClientTest {
         assertEquals("#1", client.resolveMessageId("#1"));
         assertEquals("id-" + (MessageGuard.HISTORY_LIMIT + 5),
                 client.resolveMessageId("#" + (MessageGuard.HISTORY_LIMIT + 5)));
+    }
+
+    @Test
+    void parseArgsSupportsCliFlagsAndPositionalArgs() {
+        ChatClient.CliOptions opts = ChatClient.parseArgs(new String[]{
+                "--user", "alice",
+                "--lifetime=24h",
+                "--private",
+                "--password", "secretpass99",
+                "--no-color",
+                "engineering"
+        });
+        assertEquals("alice", opts.username());
+        assertEquals("24h", opts.lifetime());
+        assertTrue(opts.privateRoom());
+        assertEquals("secretpass99", opts.password());
+        assertTrue(opts.noColor());
+        assertEquals("engineering", opts.room());
+        assertEquals(URI.create("ws://localhost:8080/ws"), opts.serverUri());
+
+        ChatClient.CliOptions hostPortRoom = ChatClient.parseArgs(new String[]{
+                "--user=bob", "chat.example.com", "8443", "#ops"
+        });
+        assertEquals("bob", hostPortRoom.username());
+        assertEquals("ops", hostPortRoom.room());
+        assertEquals(URI.create("ws://chat.example.com:8443/ws"), hostPortRoom.serverUri());
+
+        assertThrows(IllegalArgumentException.class, () -> ChatClient.parseArgs(new String[]{"--lifetime", "7d"}));
+        assertThrows(IllegalArgumentException.class, () -> ChatClient.parseArgs(new String[]{"--user", "bad name"}));
+        assertThrows(IllegalArgumentException.class, () -> ChatClient.parseArgs(new String[]{"--unknown"}));
+    }
+
+    @Test
+    void cliFlagsPopulateInitialJoinAndClearAfterWelcome() throws Exception {
+        ChatClient.CliOptions opts = ChatClient.parseArgs(new String[]{
+                "--user", "alice", "--lifetime", "1h", "--private", "--password", "secretpass99", "vault"
+        });
+        RecordingWebSocket ws = new RecordingWebSocket();
+        ChatClient client = new ChatClient(opts, null, null);
+        client.onOpen(ws);
+
+        assertEquals(1, ws.sent.size());
+        Map<String, Object> join = ws.sent.get(0);
+        assertEquals("join", join.get("type"));
+        assertEquals("vault", join.get("room"));
+        assertEquals("alice", join.get("username"));
+        assertEquals("1h", join.get("lifetime"));
+        assertEquals(true, join.get("privateRoom"));
+        assertEquals("secretpass99", join.get("password"));
+
+        client.handle(MAPPER.writeValueAsString(Map.of(
+                "type", "welcome",
+                "room", "vault",
+                "username", "alice",
+                "role", "owner",
+                "private", true,
+                "users", List.of("alice")
+        )));
+        Map<String, Object> nextJoin = client.joinPayload("lobby", "alice", "");
+        assertFalse(nextJoin.containsKey("privateRoom"));
+        assertFalse(nextJoin.containsKey("password"));
+    }
+
+    @Test
+    void ansiColorsEmitForColoredClientAndAreOmittedWithNoColor() throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream coloredBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(coloredBuf, true, StandardCharsets.UTF_8));
+            ChatClient colored = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"general"}), null, null);
+            colored.setWebSocketForTest(new RecordingWebSocket());
+            colored.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome", "room", "general", "username", "alice", "role", "owner", "users", List.of("alice"))));
+            colored.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "chat", "id", "c1", "from", "bob", "text", "hello")));
+            colored.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "pm", "id", "p1", "from", "bob", "to", "alice", "text", "psst")));
+            colored.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "system", "text", "bob joined")));
+            String coloredOut = coloredBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(coloredOut.contains("\u001B["), "Expected ANSI escapes when color is enabled");
+
+            ByteArrayOutputStream plainBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(plainBuf, true, StandardCharsets.UTF_8));
+            ChatClient plain = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null);
+            plain.setWebSocketForTest(new RecordingWebSocket());
+            plain.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome", "room", "general", "username", "alice", "role", "owner", "users", List.of("alice"))));
+            plain.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "chat", "id", "c1", "from", "bob", "text", "hello")));
+            plain.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "pm", "id", "p1", "from", "bob", "to", "alice", "text", "psst")));
+            plain.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "system", "text", "bob joined")));
+            String plainOut = plainBuf.toString(StandardCharsets.UTF_8);
+            assertFalse(plainOut.contains("\u001B["), "Expected no ANSI escapes with --no-color");
+            assertTrue(plainOut.contains("[PM from bob] psst"));
+            assertTrue(plainOut.contains("* bob joined"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
+    @Test
+    void autoReconnectRetriesAfterDisconnectButStopsWhenReplaced() throws Exception {
+        CountDownLatch reconnected = new CountDownLatch(1);
+        RecordingWebSocket ws1 = new RecordingWebSocket();
+        RecordingWebSocket ws2 = new RecordingWebSocket();
+        ChatClient[] holder = new ChatClient[1];
+        holder[0] = new ChatClient(
+                ChatClient.parseArgs(new String[]{"--user", "alice", "--no-color", "general"}),
+                null,
+                uri -> {
+                    holder[0].onOpen(ws2);
+                    reconnected.countDown();
+                    return CompletableFuture.completedFuture(ws2);
+                });
+
+        ChatClient client = holder[0];
+        client.onOpen(ws1);
+        client.handle(MAPPER.writeValueAsString(Map.of(
+                "type", "welcome", "room", "general", "username", "alice", "role", "owner", "users", List.of("alice"))));
+
+        // Unexpected close triggers reconnect within backoff window (~500ms)
+        client.onClose(ws1, 1006, "abnormal");
+        assertTrue(client.isReconnecting());
+        assertTrue(reconnected.await(3, TimeUnit.SECONDS));
+        assertFalse(client.isReconnecting());
+        assertEquals("join", ws2.sent.get(0).get("type"));
+
+        // Replaced session disables auto-reconnect
+        client.handle(MAPPER.writeValueAsString(Map.of(
+                "type", "replaced", "room", "general", "text", "Moved to another tab.")));
+        client.onClose(ws2, 1000, "Moved to another tab");
+        assertFalse(client.isReconnecting());
     }
 
     private static final class RecordingWebSocket implements WebSocket {

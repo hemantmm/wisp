@@ -12,6 +12,8 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -22,15 +24,42 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 public final class ChatClient implements WebSocket.Listener {
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
+    private static final TypeReference<List<Map<String, Object>>> LIST_OF_MAPS = new TypeReference<>() {};
+    private static final String ANSI_RESET = "\u001B[0m";
+    private static final String ANSI_DIM = "\u001B[2m";
+    private static final String ANSI_SYSTEM = "\u001B[36m";
+    private static final String ANSI_WHISPER = "\u001B[35m";
+    private static final String ANSI_ERROR = "\u001B[31m";
+    private static final String[] USER_COLORS = {
+            "\u001B[32m", "\u001B[33m", "\u001B[34m", "\u001B[35m",
+            "\u001B[36m", "\u001B[92m", "\u001B[93m", "\u001B[94m", "\u001B[96m"
+    };
+    private static final int MAX_RECONNECT_ATTEMPTS = 5;
+    private static final long[] RECONNECT_DELAYS_MS = { 500L, 1000L, 2000L, 4000L, 8000L };
+    private static final String USAGE_TEXT = """
+            Usage: ChatClient [options] [room | host [port [room]] | ws://...]
+            Options:
+              --user <name>           join automatically as <name>
+              --lifetime <1h|24h|last> room lifetime when creating a room (default: last)
+              --private               mark a newly created room as private
+              --password <password>   room password (8–128 chars) for creating or joining
+              --no-color              disable ANSI terminal colors
+              -h, --help              show this usage help""";
     private static final String HELP_TEXT = """
             Commands:
               <message>            broadcast to everyone in room
@@ -52,6 +81,7 @@ public final class ChatClient implements WebSocket.Listener {
               /revokeinvite <token> revoke a private-room invite link (owner only)
               /endroom             end and wipe this room now (owner only)
               /join <room>         switch or create room
+              /rooms               list active public rooms
               /access <credential> join a private room with an invite token or password
               /room                show current room
               /users               list online users in room
@@ -67,6 +97,15 @@ public final class ChatClient implements WebSocket.Listener {
     private int nextShortId = 1;
     private final Set<String> seenMessageIds = new LinkedHashSet<>();
     private final URI serverUri;
+    private final HttpClient httpClient;
+    private final ScheduledExecutorService reconnectScheduler = Executors.newSingleThreadScheduledExecutor(task -> {
+        Thread thread = new Thread(task, "wisp-reconnect");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final Object reconnectLock = new Object();
+    private final Function<URI, CompletableFuture<WebSocket>> connector;
+    private final boolean colorEnabled;
     private volatile WebSocket webSocket;
     private volatile boolean joined;
     private volatile String me = "";
@@ -74,40 +113,143 @@ public final class ChatClient implements WebSocket.Listener {
     private volatile String currentRoom;
     private volatile String pendingUsername = "";
     private volatile String privateAccess = "";
+    private volatile String requestedLifetime = "";
+    private volatile boolean createPrivate;
+    private volatile String createPassword = "";
     private volatile boolean privateRoom;
+    private volatile boolean userInitiatedClose;
+    private volatile boolean allowReconnect = true;
+    private volatile boolean reconnecting;
+    private int reconnectAttempts;
+
+    record CliOptions(
+            URI serverUri,
+            String room,
+            String username,
+            String lifetime,
+            boolean privateRoom,
+            String password,
+            boolean noColor,
+            boolean showHelp) {}
 
     public ChatClient(String initialRoom) {
         this(initialRoom, URI.create("ws://localhost:" + WebChatServer.DEFAULT_PORT + "/ws"));
     }
 
     public ChatClient(String initialRoom, URI serverUri) {
-        this.currentRoom = initialRoom != null ? initialRoom : Room.DEFAULT_ROOM;
-        this.serverUri = serverUri;
+        this(new CliOptions(serverUri, initialRoom != null ? initialRoom : Room.DEFAULT_ROOM,
+                        "", "", false, "", false, false),
+                defaultHttpClient(), null);
+    }
+
+    ChatClient(CliOptions options, HttpClient httpClient, Function<URI, CompletableFuture<WebSocket>> connector) {
+        this.currentRoom = options.room() != null ? options.room() : Room.DEFAULT_ROOM;
+        this.serverUri = options.serverUri() != null
+                ? options.serverUri()
+                : URI.create("ws://localhost:" + WebChatServer.DEFAULT_PORT + "/ws");
+        this.httpClient = httpClient != null ? httpClient : defaultHttpClient();
+        this.connector = connector != null ? connector : this::defaultConnect;
+        String noColorEnv = System.getenv("NO_COLOR");
+        this.colorEnabled = !options.noColor() && (noColorEnv == null || noColorEnv.isEmpty());
+        this.pendingUsername = options.username() != null ? options.username() : "";
+        this.requestedLifetime = options.lifetime() != null ? options.lifetime() : "";
+        this.createPrivate = options.privateRoom();
+        this.createPassword = options.password() != null ? options.password() : "";
+    }
+
+    private static HttpClient defaultHttpClient() {
+        return HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+    }
+
+    private CompletableFuture<WebSocket> defaultConnect(URI uri) {
+        String origin = ("wss".equalsIgnoreCase(uri.getScheme()) ? "https" : "http")
+                + "://" + uri.getHost()
+                + (uri.getPort() == -1 ? "" : ":" + uri.getPort());
+        return httpClient.newWebSocketBuilder()
+                .header("Origin", origin)
+                .connectTimeout(Duration.ofSeconds(10))
+                .buildAsync(uri, this);
     }
 
     public static void main(String[] args) throws Exception {
         System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8));
-        URI uri = parseUri(args);
-        String initialRoom = parseRoom(args);
-        System.out.println("Connecting to " + uri + " (room: #" + initialRoom + ")");
+        CliOptions options;
+        try {
+            options = parseArgs(args);
+        } catch (IllegalArgumentException e) {
+            System.err.println(e.getMessage());
+            System.err.println(USAGE_TEXT);
+            System.exit(1);
+            return;
+        }
+        if (options.showHelp()) {
+            System.out.println(USAGE_TEXT);
+            System.out.println();
+            System.out.println(HELP_TEXT);
+            return;
+        }
+
+        ChatClient client = new ChatClient(options, defaultHttpClient(), null);
+        client.printSystem("Connecting to " + options.serverUri() + " (room: #" + options.room() + ")");
         System.out.println(HELP_TEXT);
         System.out.println();
 
-        ChatClient client = new ChatClient(initialRoom, uri);
-        String origin = ("wss".equals(uri.getScheme()) ? "https" : "http")
-                + "://" + uri.getHost()
-                + (uri.getPort() == -1 ? "" : ":" + uri.getPort());
-        HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build()
-                .newWebSocketBuilder()
-                .header("Origin", origin)
-                .connectTimeout(Duration.ofSeconds(10))
-                .buildAsync(uri, client)
-                .join();
-
+        client.connector.apply(options.serverUri()).join();
         client.inputLoop();
         client.closed.await();
+    }
+
+    static CliOptions parseArgs(String[] args) {
+        List<String> positional = new ArrayList<>();
+        String username = "";
+        String lifetime = "";
+        boolean privateRoom = false;
+        String password = "";
+        boolean noColor = false;
+        boolean showHelp = false;
+
+        for (int i = 0; i < args.length; i++) {
+            String arg = args[i];
+            if ("-h".equals(arg) || "--help".equals(arg)) {
+                showHelp = true;
+            } else if ("--private".equals(arg)) {
+                privateRoom = true;
+            } else if ("--no-color".equals(arg)) {
+                noColor = true;
+            } else if (arg.startsWith("--user=") || "--user".equals(arg)) {
+                String value = arg.startsWith("--user=") ? arg.substring("--user=".length()) : nextArgValue(args, ++i, "--user");
+                if (!Username.isValid(value.trim())) {
+                    throw new IllegalArgumentException("Invalid --user value. Use 1–20 letters, digits, or underscores.");
+                }
+                username = value.trim();
+            } else if (arg.startsWith("--lifetime=") || "--lifetime".equals(arg)) {
+                String value = arg.startsWith("--lifetime=") ? arg.substring("--lifetime=".length()) : nextArgValue(args, ++i, "--lifetime");
+                if (!"1h".equals(value) && !"24h".equals(value) && !"last".equals(value)) {
+                    throw new IllegalArgumentException("Invalid --lifetime value. Pick 1h, 24h, or last.");
+                }
+                lifetime = value;
+            } else if (arg.startsWith("--password=") || "--password".equals(arg)) {
+                String value = arg.startsWith("--password=") ? arg.substring("--password=".length()) : nextArgValue(args, ++i, "--password");
+                if (value.length() < 8 || value.length() > 128) {
+                    throw new IllegalArgumentException("Invalid --password value. Room passwords must be 8–128 characters.");
+                }
+                password = value;
+            } else if (arg.startsWith("-")) {
+                throw new IllegalArgumentException("Unknown option: " + arg);
+            } else {
+                positional.add(arg);
+            }
+        }
+        String[] posArray = positional.toArray(String[]::new);
+        return new CliOptions(parseUri(posArray), parseRoom(posArray), username, lifetime,
+                privateRoom, password, noColor, showHelp);
+    }
+
+    private static String nextArgValue(String[] args, int index, String flag) {
+        if (index >= args.length || args[index].startsWith("--")) {
+            throw new IllegalArgumentException("Missing value for " + flag + ".");
+        }
+        return args[index];
     }
 
     static URI parseUri(String[] args) {
@@ -176,7 +318,20 @@ public final class ChatClient implements WebSocket.Listener {
     @Override
     public void onOpen(WebSocket webSocket) {
         this.webSocket = webSocket;
+        synchronized (reconnectLock) {
+            reconnecting = false;
+            reconnectAttempts = 0;
+        }
+        allowReconnect = true;
         webSocket.request(1);
+        if (!pendingUsername.isBlank()) {
+            try {
+                send(joinPayload(currentRoom, pendingUsername, privateAccess));
+            } catch (Exception e) {
+                printError("Could not join room: " + e.getMessage());
+            }
+            return;
+        }
         System.out.println("Enter username:");
         System.out.flush();
     }
@@ -194,14 +349,60 @@ public final class ChatClient implements WebSocket.Listener {
 
     @Override
     public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-        System.out.println("Disconnected.");
-        closed.countDown();
+        handleDisconnect("Disconnected.");
         return null;
     }
 
     @Override
     public void onError(WebSocket webSocket, Throwable error) {
-        System.err.println("Connection error: " + error.getMessage());
+        handleDisconnect("Connection error: " + error.getMessage());
+    }
+
+    void handleDisconnect(String message) {
+        if (userInitiatedClose || !allowReconnect || pendingUsername.isBlank() || (!joined && !reconnecting)) {
+            printSystem(message);
+            shutdownClient();
+            return;
+        }
+        scheduleReconnect();
+    }
+
+    private void scheduleReconnect() {
+        long delayMs;
+        int attempt;
+        synchronized (reconnectLock) {
+            if (userInitiatedClose || !allowReconnect || reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+                printError("Could not reconnect to server. Exiting.");
+                shutdownClient();
+                return;
+            }
+            attempt = ++reconnectAttempts;
+            reconnecting = true;
+            delayMs = RECONNECT_DELAYS_MS[Math.min(attempt - 1, RECONNECT_DELAYS_MS.length - 1)];
+        }
+        printSystem("Connection lost. Reconnecting in " + (delayMs / 1000.0) + "s (attempt "
+                + attempt + "/" + MAX_RECONNECT_ATTEMPTS + ")…");
+        reconnectScheduler.schedule(this::attemptReconnect, delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    void attemptReconnect() {
+        if (userInitiatedClose || !allowReconnect) {
+            return;
+        }
+        try {
+            connector.apply(serverUri).whenComplete((ws, err) -> {
+                if (err != null) {
+                    scheduleReconnect();
+                }
+            });
+        } catch (Exception e) {
+            scheduleReconnect();
+        }
+    }
+
+    private void shutdownClient() {
+        reconnecting = false;
+        reconnectScheduler.shutdownNow();
         closed.countDown();
     }
 
@@ -212,29 +413,32 @@ public final class ChatClient implements WebSocket.Listener {
             switch (type) {
                 case "welcome" -> {
                     joined = true;
+                    allowReconnect = true;
                     me = String.valueOf(data.get("username"));
                     currentRoom = String.valueOf(data.getOrDefault("room", currentRoom));
                     role = String.valueOf(data.getOrDefault("role", "member"));
                     privateRoom = Boolean.TRUE.equals(data.get("private"));
                     pendingUsername = me;
                     privateAccess = "";
-                    System.out.println("Welcome, " + me + " to #" + currentRoom + " (" + role + "). Type /help for commands.");
+                    createPrivate = false;
+                    createPassword = "";
+                    printSystem("Welcome, " + me + " to #" + currentRoom + " (" + role + "). Type /help for commands.");
                     recentMessages.clear();
                     idToShort.clear();
                     shortToId.clear();
                     nextShortId = 1;
                     seenMessageIds.clear();
                     if (data.get("expiresAt") != null) {
-                        System.out.println("This room ends at " + data.get("expiresAt") + ".");
+                        printSystem("This room ends at " + data.get("expiresAt") + ".");
                     } else if ("last".equals(String.valueOf(data.get("lifetime")))) {
-                        System.out.println("This room ends when the last person leaves.");
+                        printSystem("This room ends when the last person leaves.");
                     }
                     if (privateRoom) {
-                        System.out.println("This is a private room; new members need an invite or password.");
+                        printSystem("This is a private room; new members need an invite or password.");
                     }
                     printUsers(data.get("users"), data.get("roles"), data.get("mutedUsers"));
                     if (data.get("history") instanceof List<?> history && !history.isEmpty()) {
-                        System.out.println("Recent messages in #" + currentRoom + ":");
+                        printSystem("Recent messages in #" + currentRoom + ":");
                         List<String> unseenIds = new ArrayList<>();
                         for (Object item : history) {
                             if (item instanceof Map<?, ?> message) {
@@ -250,7 +454,7 @@ public final class ChatClient implements WebSocket.Listener {
                     }
                 }
                 case "users" -> printUsers(data.get("users"), data.get("roles"), data.get("mutedUsers"));
-                case "system" -> System.out.println("* " + data.get("text"));
+                case "system" -> printSystem(String.valueOf(data.get("text")));
                 case "chat" -> {
                     printMessage(data, "");
                     noteSeen(data);
@@ -261,7 +465,7 @@ public final class ChatClient implements WebSocket.Listener {
                 }
                 case "update" -> {
                     if (shouldPrintUpdate(data)) {
-                        printMessage(data, "* Updated ");
+                        printMessage(data, colorize(ANSI_DIM, "* Updated "));
                     } else {
                         remember(data);
                     }
@@ -270,30 +474,32 @@ public final class ChatClient implements WebSocket.Listener {
                 case "seen" -> applySeen(data);
                 case "ended" -> {
                     joined = false;
-                    System.out.println(data.get("text"));
+                    allowReconnect = false;
+                    printSystem(String.valueOf(data.get("text")));
                 }
                 case "replaced" -> {
                     joined = false;
-                    System.out.println(data.get("text"));
+                    allowReconnect = false;
+                    printError(String.valueOf(data.get("text")));
                 }
                 case "kicked" -> {
                     joined = false;
-                    System.out.println(data.get("text"));
+                    printError(String.valueOf(data.get("text")));
                     System.out.println("Enter username to rejoin:");
                 }
                 case "privacy" -> {
                     privateRoom = Boolean.TRUE.equals(data.get("private"));
-                    System.out.println(privateRoom
+                    printSystem(privateRoom
                             ? "This room is now private; invite or password required for new members."
                             : "This room is now public.");
                 }
-                case "invite-created" -> System.out.println("Invite link (share it carefully): " + inviteUrl(data.get("invite")));
+                case "invite-created" -> printSystem("Invite link (share it carefully): " + inviteUrl(data.get("invite")));
                 case "invites" -> printInvites(data.get("invites"));
-                case "invite-revoked" -> System.out.println("Invite link revoked.");
+                case "invite-revoked" -> printSystem("Invite link revoked.");
                 case "typing", "pong" -> {
                 }
                 case "error" -> {
-                    System.out.println(data.get("text"));
+                    printError(String.valueOf(data.get("text")));
                     if (!joined) {
                         System.out.println(pendingUsername.isBlank()
                                 ? "Enter username:"
@@ -327,28 +533,33 @@ public final class ChatClient implements WebSocket.Listener {
         String from = String.valueOf(data.getOrDefault("from", "unknown"));
         String kind = String.valueOf(data.getOrDefault("messageType", data.getOrDefault("type", "")));
         String id = String.valueOf(data.getOrDefault("id", ""));
-        String label = "pm".equals(kind)
-                ? Username.same(from, me)
-                    ? "[PM to " + data.get("to") + "] "
-                    : "[PM from " + from + "] "
-                : "[" + from + "] ";
+        String label;
+        if ("pm".equals(kind)) {
+            String peer = Username.same(from, me) ? String.valueOf(data.get("to")) : from;
+            String rawLabel = Username.same(from, me) ? "[PM to " + peer + "] " : "[PM from " + peer + "] ";
+            label = colorize(ANSI_WHISPER, rawLabel);
+        } else {
+            label = "[" + colorUsername(from) + "] ";
+        }
         String text = Boolean.TRUE.equals(data.get("deleted"))
-                ? "This message was deleted"
+                ? colorize(ANSI_DIM, "This message was deleted")
                 : String.valueOf(data.getOrDefault("text", ""));
         int shortNum = shortIdFor(id);
-        String messageId = shortNum > 0 ? "[#" + shortNum + "] " : "";
+        String messageId = shortNum > 0 ? colorize(ANSI_DIM, "[#" + shortNum + "] ") : "";
         String edited = Boolean.TRUE.equals(data.get("edited")) && !Boolean.TRUE.equals(data.get("deleted"))
-                ? " (edited)"
+                ? colorize(ANSI_DIM, " (edited)")
                 : "";
-        System.out.println(prefix + messageId + label + text + edited + formatTime(data.get("time")));
+        System.out.println(prefix + messageId + label + text + edited + colorize(ANSI_DIM, formatTime(data.get("time"))));
 
         if (data.get("reply") instanceof Map<?, ?> reply) {
-            System.out.println("  Reply to " + reply.get("from") + ": " + reply.get("text"));
+            System.out.println(colorize(ANSI_DIM, "  Reply to ")
+                    + colorUsername(String.valueOf(reply.get("from")))
+                    + colorize(ANSI_DIM, ": " + reply.get("text")));
         }
         if (!Boolean.TRUE.equals(data.get("deleted"))) {
             boolean hasReactions = printReactions(data.get("reactions"));
             if (!prefix.isEmpty() && !hasReactions) {
-                System.out.println("  Reactions: none");
+                System.out.println(colorize(ANSI_DIM, "  Reactions: none"));
             }
         }
         printSeen(data.get("seen"), from);
@@ -382,7 +593,7 @@ public final class ChatClient implements WebSocket.Listener {
             List<String> readers = seen.stream().map(String::valueOf)
                     .filter(name -> !Username.same(name, author)).toList();
             if (!readers.isEmpty()) {
-                System.out.println("  Seen by " + String.join(", ", readers));
+                System.out.println(colorize(ANSI_DIM, "  Seen by " + String.join(", ", readers)));
             }
         }
     }
@@ -549,9 +760,9 @@ public final class ChatClient implements WebSocket.Listener {
                 if (muted.stream().anyMatch(user -> Username.same(user, name))) {
                     status += " (muted)";
                 }
-                return name + status;
+                return colorUsername(name) + colorize(ANSI_DIM, status);
             }).toList());
-            System.out.println("Online in #" + currentRoom + ": " + (names.isEmpty() ? "(none)" : names));
+            System.out.println(colorize(ANSI_SYSTEM, "Online in #" + currentRoom + ": ") + (names.isEmpty() ? "(none)" : names));
         }
     }
 
@@ -559,11 +770,26 @@ public final class ChatClient implements WebSocket.Listener {
         BufferedReader stdin = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         String line;
         while ((line = stdin.readLine()) != null) {
+            if (reconnecting) {
+                if ("/quit".equalsIgnoreCase(line.trim())) {
+                    userInitiatedClose = true;
+                    break;
+                }
+                printSystem("Reconnecting… please wait.");
+                continue;
+            }
             WebSocket ws = webSocket;
             if (ws == null || ws.isOutputClosed()) {
+                if (reconnecting) {
+                    continue;
+                }
                 break;
             }
             if (!joined) {
+                if ("/rooms".equalsIgnoreCase(line.trim())) {
+                    listActiveRooms();
+                    continue;
+                }
                 if (line.startsWith("/access ")) {
                     String credential = line.substring("/access ".length()).trim();
                     if (credential.isEmpty() || pendingUsername.isBlank()) {
@@ -590,12 +816,14 @@ public final class ChatClient implements WebSocket.Listener {
                 continue;
             }
             if (handleCommand(line)) {
+                userInitiatedClose = true;
                 send(Map.of("type", "leave"));
                 ws.sendClose(WebSocket.NORMAL_CLOSURE, "quit");
                 break;
             }
         }
-        closed.countDown();
+        userInitiatedClose = true;
+        shutdownClient();
     }
 
     /** @return true if the client should disconnect */
@@ -614,7 +842,8 @@ public final class ChatClient implements WebSocket.Listener {
                 return true;
             }
             case "/help" -> System.out.println(HELP_TEXT);
-            case "/room" -> System.out.println("Current room: #" + currentRoom);
+            case "/room" -> printSystem("Current room: #" + currentRoom);
+            case "/rooms" -> listActiveRooms();
             case "/users" -> send(Map.of("type", "users"));
             case "/join", "/switch" -> {
                 if (parts.length < 2 || parts[1].isBlank()) {
@@ -752,16 +981,110 @@ public final class ChatClient implements WebSocket.Listener {
         webSocket.sendText(mapper.writeValueAsString(payload), true);
     }
 
-    private Map<String, Object> joinPayload(String room, String username, String credential) {
+    Map<String, Object> joinPayload(String room, String username, String credential) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("type", "join");
         payload.put("room", room);
         payload.put("username", username);
         payload.put("token", deviceToken());
+        if (requestedLifetime != null && !requestedLifetime.isBlank()) {
+            payload.put("lifetime", requestedLifetime);
+        }
+        if (createPrivate) {
+            payload.put("privateRoom", true);
+        }
+        if (createPassword != null && !createPassword.isEmpty()) {
+            payload.put("password", createPassword);
+        }
         if (credential != null && !credential.isBlank()) {
             payload.put("access", credential);
         }
         return payload;
+    }
+
+    void listActiveRooms() {
+        try {
+            URI roomsUri = httpBaseUri().resolve("/rooms");
+            HttpRequest request = HttpRequest.newBuilder(roomsUri)
+                    .timeout(Duration.ofSeconds(5))
+                    .GET()
+                    .build();
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                printError("Could not fetch rooms (HTTP " + response.statusCode() + ").");
+                return;
+            }
+            List<Map<String, Object>> rooms = mapper.readValue(response.body(), LIST_OF_MAPS);
+            if (rooms.isEmpty()) {
+                printSystem("No active public rooms.");
+                return;
+            }
+            printSystem("Active public rooms:");
+            for (Map<String, Object> entry : rooms) {
+                String name = String.valueOf(entry.get("room"));
+                Object users = entry.getOrDefault("users", 0);
+                String lifetime = formatRoomLifetime(entry);
+                System.out.println("  " + colorize(ANSI_SYSTEM, "#" + name) + " — " + users + " online" + lifetime);
+            }
+        } catch (Exception e) {
+            printError("Could not fetch rooms: " + e.getMessage());
+        }
+    }
+
+    URI httpBaseUri() {
+        String scheme = "wss".equalsIgnoreCase(serverUri.getScheme()) ? "https" : "http";
+        String authority = serverUri.getHost() + (serverUri.getPort() < 0 ? "" : ":" + serverUri.getPort());
+        return URI.create(scheme + "://" + authority);
+    }
+
+    private static String formatRoomLifetime(Map<String, Object> entry) {
+        Object expiresAt = entry.get("expiresAt");
+        if (expiresAt != null) {
+            try {
+                long seconds = Math.max(0L, Duration.between(Instant.now(), Instant.parse(String.valueOf(expiresAt))).getSeconds());
+                long hours = seconds / 3600;
+                long minutes = (seconds % 3600) / 60;
+                return hours > 0 ? " (ends in " + hours + "h " + minutes + "m)" : " (ends in " + minutes + "m)";
+            } catch (Exception ignored) {
+            }
+        }
+        if ("last".equals(entry.get("lifetime"))) {
+            return " (ends when last person leaves)";
+        }
+        return "";
+    }
+
+    private String colorize(String code, String text) {
+        if (!colorEnabled || text == null || text.isEmpty()) {
+            return text == null ? "" : text;
+        }
+        return code + text + ANSI_RESET;
+    }
+
+    private String colorUsername(String name) {
+        if (!colorEnabled || name == null || name.isEmpty()) {
+            return name == null ? "" : name;
+        }
+        String key = name.toLowerCase(Locale.ROOT);
+        int hash = 0x811c9dc5;
+        for (int i = 0; i < key.length(); i++) {
+            hash ^= key.charAt(i);
+            hash *= 0x01000193;
+        }
+        String code = USER_COLORS[Integer.remainderUnsigned(hash, USER_COLORS.length)];
+        return code + name + ANSI_RESET;
+    }
+
+    private void printSystem(String text) {
+        System.out.println(colorize(ANSI_SYSTEM, "* " + text));
+    }
+
+    private void printError(String text) {
+        System.out.println(colorize(ANSI_ERROR, text));
+    }
+
+    boolean isReconnecting() {
+        return reconnecting;
     }
 
     private String inviteUrl(Object rawInvite) {
