@@ -521,4 +521,23 @@ class RoomTest {
             scheduler.shutdownNow();
         }
     }
+
+    @Test
+    void historyPublicSequenceCountsOnlyPublicMessagesAndResetsOnClear() {
+        RoomHistory history = new RoomHistory();
+        assertEquals(0L, history.publicSequence());
+
+        history.add(Map.of("id", "c1", "type", "chat", "from", "alice", "text", "public 1"));
+        assertEquals(1L, history.publicSequence());
+
+        // PMs must not advance public channel unread sequence
+        history.add(Map.of("id", "p1", "type", "pm", "from", "alice", "to", "bob", "text", "whisper"));
+        assertEquals(1L, history.publicSequence());
+
+        history.add(Map.of("id", "c2", "type", "chat", "from", "bob", "text", "public 2"));
+        assertEquals(2L, history.publicSequence());
+
+        history.clear();
+        assertEquals(0L, history.publicSequence());
+    }
 }

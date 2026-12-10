@@ -367,6 +367,7 @@ public final class Room {
             body.put("creator", creator);
             body.put("private", privateRoom);
             body.put("hasPassword", passwordHash != null);
+            body.put("messageSeq", history.publicSequence());
             if (expiresAt != null) {
                 body.put("expiresAt", expiresAt.toString());
             }
@@ -381,6 +382,7 @@ public final class Room {
             map.put("open", lifetime != null);
             map.put("users", registry.usernames().size());
             map.put("private", privateRoom);
+            map.put("messageSeq", history.publicSequence());
             if (lifetime != null) {
                 map.put("lifetime", lifetime);
                 if (expiresAt != null) {

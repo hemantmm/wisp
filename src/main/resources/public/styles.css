@@ -401,6 +401,59 @@ aside {
   font-weight: 600;
 }
 
+.active-rooms li.has-unread {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.room-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.room-unread-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.08rem 0.42rem;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+}
+
+.room-unread-badge::before {
+  content: "";
+  width: 0.35rem;
+  height: 0.35rem;
+  border-radius: 50%;
+  background: #fff;
+}
+
+.notify-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0 0.55rem;
+}
+
+.text-btn[aria-pressed="true"] {
+  color: var(--accent-2);
+  border-color: color-mix(in srgb, var(--accent-2) 60%, var(--line));
+  background: rgba(239, 196, 138, 0.08);
+}
+
+.pill.notify-pill {
+  padding: 0 0.6rem;
+  font-size: 0.82rem;
+}
+
+.pill.notify-pill[aria-pressed="true"] {
+  color: var(--muted);
+}
+
 .room-user-badge {
   font-size: 0.72rem;
   padding: 0.1rem 0.45rem;
@@ -923,6 +976,9 @@ main {
   border-top-left-radius: 0.35rem;
 }
 #messages .pm { background: var(--pm); }
+#messages li.msg.mentioned {
+  box-shadow: inset 3px 0 0 var(--accent-2);
+}
 #messages .system {
   align-self: center;
   background: transparent;

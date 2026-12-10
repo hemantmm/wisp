@@ -79,10 +79,15 @@ const modalError = document.getElementById("modal-error");
 const modalCancel = document.getElementById("modal-cancel");
 const modalConfirm = document.getElementById("modal-confirm");
 const toastRegion = document.getElementById("toast-region");
+const soundToggle = document.getElementById("sound-toggle");
+const notifyToggle = document.getElementById("notify-toggle");
+const headerMuteBtn = document.getElementById("header-mute-btn");
 
 const HEARTBEAT_MS = 2000;
 const NAME_KEY = "wisp.username";
 const TOKEN_KEY = "wisp.token";
+const SOUND_MUTED_KEY = "wisp.soundMuted";
+const NOTIFY_KEY = "wisp.notifications";
 const USERNAME_PATTERN = /^[A-Za-z0-9_]{1,20}$/;
 const ROOM_PATTERN = /^[A-Za-z0-9_-]{1,30}$/;
 const MAX_TEXT = 2000;
@@ -126,6 +131,12 @@ let unreadBelowCount = 0;
 let replayingHistory = false;
 let slashMatches = [];
 let slashIndex = 0;
+let soundMuted = localStorage.getItem(SOUND_MUTED_KEY) === "true";
+let notifyEnabled = localStorage.getItem(NOTIFY_KEY) === "true"
+  && typeof Notification !== "undefined"
+  && Notification.permission === "granted";
+let audioCtx = null;
+const roomSeenSeq = new Map();
 
 function updateDocumentTitle() {
   if (!joined) {
@@ -310,6 +321,7 @@ function handle(data) {
       chatScreen.hidden = false;
       meLabel.textContent = me;
       if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;
+      roomSeenSeq.set(currentRoom, Number(data.messageSeq || 0));
       unreadTabCount = 0;
       unreadBelowCount = 0;
       if (newMessagesBtn) newMessagesBtn.hidden = true;
@@ -831,10 +843,12 @@ function renderMessage(data) {
   item._msgData = data;
 
   const isMine = sameName(data.from, me);
+  const isMention = !isMine && kind === "chat" && !data.deleted && mentionsMe(data.text || "");
   item.classList.add("msg");
   item.classList.toggle("mine", isMine);
   item.classList.toggle("theirs", !isMine);
   item.classList.toggle("pm", kind === "pm");
+  item.classList.toggle("mentioned", isMention);
   item.classList.toggle("edited", Boolean(data.edited && !data.deleted));
   item.dataset.from = data.from || "";
   item.dataset.kind = kind;
@@ -974,6 +988,9 @@ function renderMessage(data) {
   if (created) messages.append(item);
   refreshGroupingAround(item);
   if (created) {
+    if (!replayingHistory && kind === "chat") {
+      roomSeenSeq.set(currentRoom, (roomSeenSeq.get(currentRoom) || 0) + 1);
+    }
     updateEmptyRoomCard();
     if (shouldScroll) {
       scrollToBottom();
@@ -981,9 +998,14 @@ function renderMessage(data) {
       unreadBelowCount += 1;
       showNewMessagesPill();
     }
-    if (!replayingHistory && !isMine && (document.hidden || !document.hasFocus())) {
-      unreadTabCount += 1;
-      updateDocumentTitle();
+    if (!replayingHistory && !isMine && !data.deleted) {
+      if (document.hidden || !document.hasFocus()) {
+        unreadTabCount += 1;
+        updateDocumentTitle();
+      }
+      if (kind === "pm" || isMention) {
+        notifyIncomingAlert(data, kind === "pm");
+      }
     }
   }
 }
@@ -1520,21 +1542,48 @@ function renderActiveRooms(list) {
   renderJoinActiveRooms(list);
   if (!activeRoomsList) return;
   activeRoomsList.replaceChildren();
+  const openSet = new Set((list || []).filter((r) => r.open).map((r) => r.room));
+  for (const knownRoom of roomSeenSeq.keys()) {
+    if (knownRoom !== currentRoom && !openSet.has(knownRoom)) {
+      roomSeenSeq.delete(knownRoom);
+    }
+  }
   const rooms = (list || []).filter((r) => r.open || r.room === currentRoom);
   if (!rooms.some((r) => r.room === currentRoom)) {
-    rooms.unshift({ room: currentRoom, users: onlineUsers.length, open: true });
+    rooms.unshift({ room: currentRoom, users: onlineUsers.length, open: true, messageSeq: roomSeenSeq.get(currentRoom) || 0 });
   }
   for (const r of rooms) {
+    const seq = Number(r.messageSeq || 0);
+    if (r.room === currentRoom) {
+      roomSeenSeq.set(r.room, Math.max(roomSeenSeq.get(r.room) || 0, seq));
+    } else if (!roomSeenSeq.has(r.room)) {
+      roomSeenSeq.set(r.room, seq);
+    }
+    const unread = r.room === currentRoom ? 0 : Math.max(0, seq - (roomSeenSeq.get(r.room) || 0));
+
     const li = document.createElement("li");
     if (r.room === currentRoom) {
       li.className = "active";
+    } else if (unread > 0) {
+      li.className = "has-unread";
     }
     const nameSpan = document.createElement("span");
     nameSpan.textContent = `#${r.room}`;
+    const badges = document.createElement("span");
+    badges.className = "room-badges";
+    if (unread > 0) {
+      const unreadBadge = document.createElement("span");
+      unreadBadge.className = "room-unread-badge";
+      unreadBadge.textContent = unread > 99 ? "99+" : String(unread);
+      unreadBadge.title = unread === 1 ? "1 unread message" : `${unread} unread messages`;
+      unreadBadge.setAttribute("aria-label", unreadBadge.title);
+      badges.append(unreadBadge);
+    }
     const badge = document.createElement("span");
     badge.className = "room-user-badge";
     badge.textContent = `${r.users || 0}`;
-    li.append(nameSpan, badge);
+    badges.append(badge);
+    li.append(nameSpan, badges);
     li.addEventListener("click", () => {
       if (r.room !== currentRoom) {
         switchRoom(r.room);
@@ -2565,6 +2614,138 @@ window.addEventListener("storage", (event) => {
   meLabel.textContent = event.newValue;
 });
 
+function mentionsMe(text) {
+  if (!me || !text) return false;
+  const escaped = me.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`(?:^|[^A-Za-z0-9_])@${escaped}(?=$|[^A-Za-z0-9_])`, "i");
+  return pattern.test(text);
+}
+
+function playChime(isWhisper) {
+  if (soundMuted) return;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+  try {
+    if (!audioCtx) {
+      audioCtx = new AudioCtx();
+    }
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+    const now = audioCtx.currentTime;
+    const notes = isWhisper ? [587.33, 880] : [659.25, 880];
+    notes.forEach((freq, idx) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + idx * 0.08);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.08);
+      gain.gain.exponentialRampToValueAtTime(0.06, now + idx * 0.08 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.08 + 0.22);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now + idx * 0.08);
+      osc.stop(now + idx * 0.08 + 0.24);
+    });
+  } catch {
+    // ignore audio failures
+  }
+}
+
+function notifyIncomingAlert(data, isWhisper) {
+  playChime(isWhisper);
+  if (!notifyEnabled || (!document.hidden && document.hasFocus())) return;
+  if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+  try {
+    const title = isWhisper
+      ? `Whisper from ${data.from} in #${currentRoom}`
+      : `${data.from} mentioned you in #${currentRoom}`;
+    const body = String(data.text || "").slice(0, 140);
+    const note = new Notification(title, {
+      body,
+      tag: data.id || `wisp-${currentRoom}`
+    });
+    note.onclick = () => {
+      window.focus();
+      note.close();
+    };
+  } catch {
+    // ignore notification errors
+  }
+}
+
+function updateAlertControls() {
+  if (soundToggle) {
+    soundToggle.setAttribute("aria-pressed", String(!soundMuted));
+    soundToggle.textContent = soundMuted ? "Chime: Off" : "Chime: On";
+  }
+  if (headerMuteBtn) {
+    headerMuteBtn.setAttribute("aria-pressed", String(soundMuted));
+    headerMuteBtn.textContent = soundMuted ? "🔕" : "🔔";
+    headerMuteBtn.setAttribute("aria-label", soundMuted ? "Unmute notification chime" : "Mute notification chime");
+    headerMuteBtn.title = soundMuted ? "Chime muted (click to unmute)" : "Mute chime";
+  }
+  if (notifyToggle) {
+    const active = notifyEnabled && typeof Notification !== "undefined" && Notification.permission === "granted";
+    notifyToggle.setAttribute("aria-pressed", String(active));
+    notifyToggle.textContent = active ? "Desktop alerts: On" : "Desktop alerts: Off";
+  }
+}
+
+function toggleSoundMute() {
+  soundMuted = !soundMuted;
+  localStorage.setItem(SOUND_MUTED_KEY, String(soundMuted));
+  updateAlertControls();
+  if (!soundMuted) {
+    playChime(false);
+    showToast("Notification chime enabled.", "info");
+  } else {
+    showToast("Notification chime muted.", "info");
+  }
+}
+
+if (soundToggle) {
+  soundToggle.addEventListener("click", toggleSoundMute);
+}
+if (headerMuteBtn) {
+  headerMuteBtn.addEventListener("click", toggleSoundMute);
+}
+if (notifyToggle) {
+  notifyToggle.addEventListener("click", async () => {
+    if (notifyEnabled) {
+      notifyEnabled = false;
+      localStorage.setItem(NOTIFY_KEY, "false");
+      updateAlertControls();
+      showToast("Desktop alerts turned off.", "info");
+      return;
+    }
+    if (typeof Notification === "undefined") {
+      showToast("Browser notifications are not supported in this browser.", "error");
+      return;
+    }
+    if (Notification.permission === "denied") {
+      showToast("Browser notifications are blocked in site settings.", "error");
+      updateAlertControls();
+      return;
+    }
+    const permission = Notification.permission === "granted"
+      ? "granted"
+      : await Notification.requestPermission();
+    if (permission === "granted") {
+      notifyEnabled = true;
+      localStorage.setItem(NOTIFY_KEY, "true");
+      showToast("Desktop alerts enabled for whispers and @mentions.", "success");
+    } else {
+      notifyEnabled = false;
+      localStorage.setItem(NOTIFY_KEY, "false");
+      showToast("Notification permission was not granted.", "info");
+    }
+    updateAlertControls();
+  });
+}
+
+updateAlertControls();
+
 const savedName = lockedName();
 if (savedName) {
   me = savedName;
@@ -2592,7 +2773,7 @@ async function boot() {
     joinScreen.hidden = true;
     chatScreen.hidden = false;
     connect();
-    setInterval(refreshActiveRooms, 8000);
+    setInterval(refreshActiveRooms, 4000);
     return;
   }
   showJoinScreen();
@@ -2601,7 +2782,7 @@ async function boot() {
   }
   connect();
   refreshActiveRooms();
-  setInterval(refreshActiveRooms, 8000);
+  setInterval(refreshActiveRooms, 4000);
 }
 
 boot();

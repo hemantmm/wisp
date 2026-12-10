@@ -338,11 +338,15 @@ class WebChatServerIntegrationTest {
             ));
             priv.awaitType("welcome");
 
+            pub.send(Map.of("type", "chat", "text", "Hello public hub"));
+            pub.awaitType("chat");
+
             HttpResponse<String> roomsResp = http.send(
                     HttpRequest.newBuilder(baseUri.resolve("/rooms")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(200, roomsResp.statusCode());
             assertTrue(roomsResp.body().contains("public-hub"));
+            assertTrue(roomsResp.body().contains("\"messageSeq\":1"));
             assertFalse(roomsResp.body().contains("hidden-hub"));
 
             HttpResponse<String> invalidRoomResp = http.send(

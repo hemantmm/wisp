@@ -8,9 +8,15 @@ import java.util.Map;
 
 final class RoomHistory {
     private final LinkedHashMap<String, Map<String, Object>> messages = new LinkedHashMap<>();
+    private long publicSeq;
 
     synchronized void clear() {
         messages.clear();
+        publicSeq = 0;
+    }
+
+    synchronized long publicSequence() {
+        return publicSeq;
     }
 
     synchronized void add(Map<String, Object> message) {
@@ -21,6 +27,9 @@ final class RoomHistory {
         Object id = message.get("id");
         if (!(id instanceof String messageId) || messageId.isBlank()) {
             return;
+        }
+        if (!"pm".equals(message.get("type"))) {
+            publicSeq += 1;
         }
         messages.put(messageId, copy(message));
         while (messages.size() > MessageGuard.HISTORY_LIMIT) {

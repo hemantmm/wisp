@@ -96,6 +96,14 @@
       </div>
 
       <div class="sidebar-section">
+        <span class="aside-label">Alerts</span>
+        <div class="notify-controls">
+          <button type="button" id="sound-toggle" class="text-btn" aria-pressed="true">Chime: On</button>
+          <button type="button" id="notify-toggle" class="text-btn" aria-pressed="false">Desktop alerts: Off</button>
+        </div>
+      </div>
+
+      <div class="sidebar-section">
         <span class="aside-label">People in room</span>
         <ul id="user-list"></ul>
       </div>
@@ -108,6 +116,7 @@
           <p id="room-clock">Ends when the last person leaves</p>
           <p id="room-hint">Messages go to everyone in #general.</p>
         </div>
+        <button type="button" id="header-mute-btn" class="pill notify-pill" aria-pressed="false" aria-label="Mute notification chime" title="Mute chime">🔔</button>
         <button type="button" id="leave" class="pill leave">Leave</button>
         <button type="button" id="online-pill" class="pill" aria-label="Open people list">
           <span class="dot"></span>
