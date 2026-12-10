@@ -770,6 +770,26 @@ main {
 
 #messages .body { display: block; white-space: pre-wrap; }
 #messages .body a { color: var(--accent-2); }
+#messages .body .mention {
+  display: inline;
+  padding: 0.04rem 0.34rem;
+  margin: 0;
+  border: 0;
+  border-radius: 0.35rem;
+  background: color-mix(in srgb, var(--accent-2) 18%, transparent);
+  color: var(--accent-2);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+#messages .body .mention:hover {
+  background: color-mix(in srgb, var(--accent-2) 28%, transparent);
+}
+#messages .body .mention.self {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+  color: #ffd9cc;
+  cursor: default;
+}
 #messages .body code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.86em;

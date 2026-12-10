@@ -1046,12 +1046,32 @@ function appendInlineMarkdown(parent, text) {
   }
 }
 
+function appendMention(parent, token) {
+  const username = token.slice(1);
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "mention" + (sameName(username, me) ? " self" : "");
+  btn.dataset.user = username;
+  btn.textContent = token;
+  btn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (sameName(username, me)) return;
+    const online = onlineUsers.find((name) => sameName(name, username));
+    if (online) {
+      setTarget(online);
+    } else {
+      showToast(`${username} is not online in #${currentRoom}.`, "info");
+    }
+  });
+  parent.append(btn);
+}
+
 function appendStyledText(parent, text, depth) {
   if (depth > 2) {
     appendTextWithLinks(parent, text);
     return;
   }
-  const tokenPattern = /(https?:\/\/[^\s<]+)|(\*\*[^*\n]+?\*\*)|(\*[^\s*\n](?:[^*\n]*?[^\s*\n])?\*)/gi;
+  const tokenPattern = /(https?:\/\/[^\s<]+)|(\*\*[^*\n]+?\*\*)|(\*[^\s*\n](?:[^*\n]*?[^\s*\n])?\*)|((?:^|(?<=[^A-Za-z0-9_]))@[A-Za-z0-9_]{1,20}(?=$|[^A-Za-z0-9_]))/gi;
   let last = 0;
   for (const match of text.matchAll(tokenPattern)) {
     if (match.index > last) {
@@ -1067,6 +1087,8 @@ function appendStyledText(parent, text, depth) {
       const em = document.createElement("em");
       appendStyledText(em, match[3].slice(1, -1), depth + 1);
       parent.append(em);
+    } else if (match[4]) {
+      appendMention(parent, match[4]);
     }
     last = match.index + match[0].length;
   }
@@ -1094,13 +1116,17 @@ function appendSingleUrl(parent, rawUrl) {
 }
 
 function appendTextWithLinks(parent, text) {
-  URL_PATTERN.lastIndex = 0;
+  const pattern = /(https?:\/\/[^\s<]+)|((?:^|(?<=[^A-Za-z0-9_]))@[A-Za-z0-9_]{1,20}(?=$|[^A-Za-z0-9_]))/gi;
   let last = 0;
-  for (const match of text.matchAll(URL_PATTERN)) {
+  for (const match of text.matchAll(pattern)) {
     if (match.index > last) {
       parent.append(document.createTextNode(text.slice(last, match.index)));
     }
-    appendSingleUrl(parent, match[0]);
+    if (match[1]) {
+      appendSingleUrl(parent, match[1]);
+    } else if (match[2]) {
+      appendMention(parent, match[2]);
+    }
     last = match.index + match[0].length;
   }
   if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
