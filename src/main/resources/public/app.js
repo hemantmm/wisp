@@ -2431,9 +2431,9 @@ composer.addEventListener("submit", async (event) => {
     return;
   }
   if (!text) return;
-  if (!editingId && raw.startsWith("/")) {
+  if (!editingId && text.startsWith("/")) {
     closeSlashMenu();
-    const ok = await runSlashCommand(raw);
+    const ok = await runSlashCommand(text);
     if (ok) {
       textInput.value = "";
       resizeComposer();
@@ -2497,7 +2497,7 @@ textInput.addEventListener("input", () => {
   resizeComposer();
   updateSlashMenu();
   if (editingId || !socket || socket.readyState !== WebSocket.OPEN) return;
-  if (textInput.value.startsWith("/")) return;
+  if (textInput.value.trimStart().startsWith("/")) return;
   const now = Date.now();
   if (now - lastTypingSent < 1500) return;
   lastTypingSent = now;
