@@ -31,6 +31,9 @@ const typingLine = document.getElementById("typing");
 const composeContext = document.getElementById("compose-context");
 const composeLabel = document.getElementById("compose-label");
 const composeCancel = document.getElementById("compose-cancel");
+const whisperBanner = document.getElementById("whisper-banner");
+const whisperChipLabel = document.getElementById("whisper-chip-label");
+const whisperClear = document.getElementById("whisper-clear");
 const sendButton = document.querySelector("#composer button[type=submit]");
 const sidebarRoomName = document.getElementById("sidebar-room-name");
 const copyLinkBtn = document.getElementById("copy-link");
@@ -487,6 +490,11 @@ function renderUsers(users, roles = {}, muted = []) {
   userRoles = roles && typeof roles === "object" ? roles : {};
   mutedUsers = new Set((muted || []).map((name) => String(name).toLowerCase()));
   myRole = roleFor(me);
+  if (whisperTo && !safeUsers.some((name) => sameName(name, whisperTo))) {
+    const leftUser = whisperTo;
+    setTarget(null);
+    showToast(`${leftUser} is no longer in #${currentRoom}. Switched to room chat.`, "info");
+  }
   onlineCount.textContent = String(safeUsers.length);
   userList.replaceChildren();
 
@@ -607,14 +615,24 @@ function addModerationControls(item, name, userRole, isMuted) {
 
 function setTarget(name) {
   whisperTo = name;
+  if (composer) {
+    composer.classList.toggle("whispering", Boolean(name));
+  }
+  if (whisperBanner && whisperChipLabel) {
+    whisperBanner.hidden = !name;
+    whisperChipLabel.textContent = name ? `Whispering to @${name}` : "";
+  }
   if (name) {
     roomTitle.textContent = name;
     roomHint.textContent = `Private · only ${name} will see this.`;
-    textInput.placeholder = `Message ${name}`;
+    textInput.placeholder = `Whisper to @${name}`;
   } else {
     roomTitle.textContent = `#${currentRoom}`;
     roomHint.textContent = `Messages go to everyone in #${currentRoom}.`;
     textInput.placeholder = `Message #${currentRoom}`;
+  }
+  if (sendButton && !editingId) {
+    sendButton.textContent = name ? "Whisper" : "Send";
   }
   for (const item of userList.children) {
     const target = item.dataset.target || "";
@@ -1307,7 +1325,7 @@ function clearComposeContext() {
   editingId = null;
   composeContext.hidden = true;
   composeLabel.textContent = "";
-  sendButton.textContent = "Send";
+  sendButton.textContent = whisperTo ? "Whisper" : "Send";
 }
 
 function applySeenEvent(user, ids) {
@@ -2494,6 +2512,12 @@ composeCancel.addEventListener("click", () => {
   clearComposeContext();
   closeSlashMenu();
 });
+
+if (whisperClear) {
+  whisperClear.addEventListener("click", () => {
+    setTarget(null);
+  });
+}
 
 if (newMessagesBtn) {
   newMessagesBtn.addEventListener("click", () => scrollToBottom(true));
