@@ -928,6 +928,44 @@ main {
 #messages li.msg.picker-open .react-picker {
   display: flex;
 }
+#messages li.msg.picker-expanded .react-picker {
+  flex-direction: column;
+  align-items: stretch;
+  border-radius: 0.9rem;
+  padding: 0.35rem;
+}
+#messages .react-quick-row {
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+}
+#messages .react-more {
+  display: none;
+  margin-top: 0.3rem;
+  padding-top: 0.3rem;
+  border-top: 1px solid var(--line);
+}
+#messages li.msg.picker-expanded .react-more {
+  display: block;
+}
+#messages .react-more-grid {
+  display: grid;
+  grid-template-columns: repeat(6, 1.85rem);
+  gap: 0.15rem;
+}
+#messages .react-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin-top: 0.35rem;
+}
+#messages .react-custom-input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.25rem 0.45rem;
+  border-radius: 0.45rem;
+  font-size: 0.78rem;
+}
 #messages .react-picker button {
   width: 1.85rem;
   height: 1.85rem;
@@ -940,6 +978,21 @@ main {
   display: grid;
   place-items: center;
   cursor: pointer;
+}
+#messages .react-picker button.react-more-toggle {
+  color: var(--muted);
+  font-weight: 700;
+}
+#messages .react-picker button.react-custom-add {
+  width: auto;
+  height: auto;
+  padding: 0.24rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 0.74rem;
+  font-weight: 600;
 }
 #messages .react-picker button:hover {
   background: rgba(255, 255, 255, 0.1);

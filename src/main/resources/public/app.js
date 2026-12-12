@@ -95,6 +95,11 @@ const USERNAME_PATTERN = /^[A-Za-z0-9_]{1,20}$/;
 const ROOM_PATTERN = /^[A-Za-z0-9_-]{1,30}$/;
 const MAX_TEXT = 2000;
 const REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
+const EXTRA_REACTIONS = [
+  "🔥", "👏", "🙌", "💯", "🚀", "✨",
+  "👀", "🤔", "🤯", "🥳", "😎", "🙏",
+  "💪", "✅", "❌", "⚡", "💡", "🫡"
+];
 const GROUP_WINDOW_MS = 2 * 60 * 1000;
 const URL_PATTERN = /https?:\/\/[^\s<]+/gi;
 
@@ -800,9 +805,14 @@ function messageKind(data) {
 }
 
 function closeMessageToolbars(except = null) {
-  for (const open of messages.querySelectorAll("li.msg.toolbar-open, li.msg.picker-open")) {
+  for (const open of messages.querySelectorAll("li.msg.toolbar-open, li.msg.picker-open, li.msg.picker-expanded")) {
     if (open !== except) {
-      open.classList.remove("toolbar-open", "picker-open");
+      open.classList.remove("toolbar-open", "picker-open", "picker-expanded");
+      const toggle = open.querySelector(".react-more-toggle");
+      if (toggle) {
+        toggle.textContent = "+";
+        toggle.setAttribute("aria-label", "More emojis");
+      }
     }
   }
 }
@@ -880,7 +890,7 @@ function renderMessage(data) {
   if (data.deleted) {
     if (toolbar) toolbar.remove();
     toolbar = null;
-    item.classList.remove("toolbar-open", "picker-open");
+    item.classList.remove("toolbar-open", "picker-open", "picker-expanded");
   } else if (!toolbar) {
     toolbar = messageToolbar(data, item);
     item.prepend(toolbar);
@@ -1215,13 +1225,14 @@ function messageToolbar(data, item) {
     closeMessageToolbars(item);
     item.classList.toggle("picker-open", opening);
     item.classList.toggle("toolbar-open", opening);
+    if (!opening) item.classList.remove("picker-expanded");
   });
   bar.append(reactBtn);
 
   const picker = document.createElement("div");
   picker.className = "react-picker";
   const reactions = data.reactions || {};
-  for (const emoji of REACTIONS) {
+  const appendEmojiButton = (container, emoji) => {
     const people = reactions[emoji] || [];
     const btn = document.createElement("button");
     btn.type = "button";
@@ -1234,8 +1245,75 @@ function messageToolbar(data, item) {
       closeMessageToolbars();
       send({ type: "react", id: data.id, emoji });
     });
-    picker.append(btn);
+    container.append(btn);
+  };
+
+  const quickRow = document.createElement("div");
+  quickRow.className = "react-quick-row";
+  for (const emoji of REACTIONS) {
+    appendEmojiButton(quickRow, emoji);
   }
+  const moreToggle = document.createElement("button");
+  moreToggle.type = "button";
+  moreToggle.className = "react-more-toggle";
+  moreToggle.textContent = "+";
+  moreToggle.setAttribute("aria-label", "More emojis");
+  moreToggle.title = "More emojis";
+  moreToggle.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const expanded = item.classList.toggle("picker-expanded");
+    moreToggle.textContent = expanded ? "−" : "+";
+    moreToggle.setAttribute("aria-label", expanded ? "Fewer emojis" : "More emojis");
+  });
+  quickRow.append(moreToggle);
+  picker.append(quickRow);
+
+  const moreTray = document.createElement("div");
+  moreTray.className = "react-more";
+  const moreGrid = document.createElement("div");
+  moreGrid.className = "react-more-grid";
+  for (const emoji of EXTRA_REACTIONS) {
+    appendEmojiButton(moreGrid, emoji);
+  }
+  moreTray.append(moreGrid);
+
+  const customRow = document.createElement("div");
+  customRow.className = "react-custom-row";
+  const customInput = document.createElement("input");
+  customInput.type = "text";
+  customInput.className = "react-custom-input";
+  customInput.maxLength = 16;
+  customInput.placeholder = "Any emoji…";
+  customInput.setAttribute("aria-label", "Custom emoji reaction");
+  const submitCustomEmoji = () => {
+    const emoji = customInput.value.trim();
+    if (!emoji || !/[^\x00-\x7F]/.test(emoji) || emoji.length > 16) {
+      showToast("Enter or paste an emoji to react.", "error");
+      return;
+    }
+    customInput.value = "";
+    closeMessageToolbars();
+    send({ type: "react", id: data.id, emoji });
+  };
+  customInput.addEventListener("click", (event) => event.stopPropagation());
+  customInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+      submitCustomEmoji();
+    }
+  });
+  const customAdd = document.createElement("button");
+  customAdd.type = "button";
+  customAdd.className = "react-custom-add";
+  customAdd.textContent = "Add";
+  customAdd.addEventListener("click", (event) => {
+    event.stopPropagation();
+    submitCustomEmoji();
+  });
+  customRow.append(customInput, customAdd);
+  moreTray.append(customRow);
+  picker.append(moreTray);
   bar.append(picker);
 
   const reply = document.createElement("button");
@@ -1248,6 +1326,31 @@ function messageToolbar(data, item) {
     startReply(item._msgData || data);
   });
   bar.append(reply);
+
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "toolbar-btn";
+  copy.textContent = "Copy";
+  copy.addEventListener("click", async (event) => {
+    event.stopPropagation();
+    closeMessageToolbars();
+    const text = (item._msgData || data).text || "";
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("Message copied.", "success");
+    } catch {
+      await promptModal({
+        title: "Copy message",
+        message: "Copy this message text:",
+        label: "Message",
+        value: text,
+        readOnly: true,
+        confirmLabel: "Done",
+        cancelLabel: ""
+      });
+    }
+  });
+  bar.append(copy);
 
   if (sameName(data.from, me)) {
     const edit = document.createElement("button");
@@ -2628,7 +2731,7 @@ messages.addEventListener("click", (event) => {
   const willOpen = !item.classList.contains("toolbar-open");
   closeMessageToolbars(item);
   item.classList.toggle("toolbar-open", willOpen);
-  if (!willOpen) item.classList.remove("picker-open");
+  if (!willOpen) item.classList.remove("picker-open", "picker-expanded");
 });
 
 document.addEventListener("click", (event) => {
