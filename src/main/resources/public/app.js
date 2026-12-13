@@ -125,6 +125,22 @@ const typingUntil = new Map();
 let typingTimer;
 let seenTimer;
 const pendingSeen = new Set();
+const sentSeenIds = new Set();
+const visibleMessageEls = new Set();
+const seenObserver = typeof IntersectionObserver !== "undefined"
+  ? new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          visibleMessageEls.add(entry.target);
+          if (joined && !document.hidden) {
+            markMessageElementSeen(entry.target);
+          }
+        } else {
+          visibleMessageEls.delete(entry.target);
+        }
+      }
+    }, { root: messages, threshold: 0.05 })
+  : null;
 let pendingLifetime = "1h";
 let joinOnOpen = false;
 let roomExpiresAt = null;
@@ -169,6 +185,9 @@ function scrollToBottom(smooth = false) {
     top: messages.scrollHeight,
     behavior: smooth ? "smooth" : "auto"
   });
+  if (!seenObserver) {
+    scanVisibleSeen();
+  }
 }
 
 function showNewMessagesPill() {
@@ -242,7 +261,15 @@ function connect() {
     }
   });
   socket.addEventListener("message", (event) => {
-    handle(JSON.parse(event.data));
+    let payload;
+    try {
+      payload = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (payload && typeof payload === "object") {
+      handle(payload);
+    }
   });
   socket.addEventListener("close", () => {
     stopHeartbeat();
@@ -344,8 +371,7 @@ function handle(data) {
       closeSlashMenu();
       typingUntil.clear();
       renderTyping();
-      clearTimeout(seenTimer);
-      pendingSeen.clear();
+      resetSeenTracking();
       setTarget(null);
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       messages.replaceChildren();
@@ -356,8 +382,8 @@ function handle(data) {
       }
       replayingHistory = true;
       for (const item of data.history || []) {
-        renderMessage(item);
-        noteSeen(item);
+        const el = renderMessage(item);
+        noteSeen(item, el);
       }
       replayingHistory = false;
       scrollToBottom();
@@ -421,10 +447,11 @@ function handle(data) {
       break;
     case "chat":
     case "pm":
-    case "update":
-      renderMessage(data);
-      noteSeen(data);
+    case "update": {
+      const el = renderMessage(data);
+      noteSeen(data, el);
       break;
+    }
     case "seen":
       if (data.room && data.room !== currentRoom) break;
       applySeenEvent(data.user, data.ids);
@@ -1042,6 +1069,7 @@ function renderMessage(data) {
       }
     }
   }
+  return item;
 }
 
 function renderFormattedBody(parent, text) {
@@ -1464,19 +1492,115 @@ function applySeenEvent(user, ids) {
       }
       if (receipt.textContent !== seenText) receipt.textContent = seenText;
     }
+    if (sameName(user, me)) {
+      sentSeenIds.add(id);
+      delete item.dataset.unseen;
+      visibleMessageEls.delete(item);
+      if (seenObserver) {
+        seenObserver.unobserve(item);
+      }
+    }
   }
 }
 
-function noteSeen(data) {
-  if (!data.id || data.deleted || sameName(data.from, me)) return;
-  if ((data.seen || []).some((name) => sameName(name, me))) return;
-  pendingSeen.add(data.id);
+function resetSeenTracking() {
   clearTimeout(seenTimer);
-  seenTimer = setTimeout(() => {
-    const ids = [...pendingSeen].slice(0, 30);
-    pendingSeen.clear();
-    if (ids.length) send({ type: "seen", ids });
-  }, 400);
+  seenTimer = undefined;
+  pendingSeen.clear();
+  sentSeenIds.clear();
+  visibleMessageEls.clear();
+  if (seenObserver) {
+    seenObserver.disconnect();
+  }
+}
+
+function flushPendingSeen() {
+  clearTimeout(seenTimer);
+  seenTimer = undefined;
+  if (!joined || document.hidden || !pendingSeen.size) return;
+  const ids = [];
+  for (const id of pendingSeen) {
+    ids.push(id);
+    if (ids.length >= 30) break;
+  }
+  for (const id of ids) {
+    pendingSeen.delete(id);
+    sentSeenIds.add(id);
+  }
+  if (ids.length) {
+    send({ type: "seen", ids });
+  }
+  if (pendingSeen.size) {
+    seenTimer = setTimeout(flushPendingSeen, 400);
+  }
+}
+
+function markMessageElementSeen(el) {
+  if (!el || !el.isConnected || !joined || document.hidden) return;
+  const id = el.dataset.id;
+  if (!id || el.dataset.unseen !== "true" || sentSeenIds.has(id)) return;
+  delete el.dataset.unseen;
+  visibleMessageEls.delete(el);
+  if (seenObserver) {
+    seenObserver.unobserve(el);
+  }
+  pendingSeen.add(id);
+  clearTimeout(seenTimer);
+  seenTimer = setTimeout(flushPendingSeen, 400);
+}
+
+function isElementVisibleInMessages(el) {
+  if (!el || !el.isConnected) return false;
+  const rootRect = messages.getBoundingClientRect();
+  const rect = el.getBoundingClientRect();
+  return rect.bottom > rootRect.top && rect.top < rootRect.bottom;
+}
+
+function scanVisibleSeen() {
+  if (!joined || document.hidden) return;
+  if (seenObserver) {
+    for (const el of [...visibleMessageEls]) {
+      markMessageElementSeen(el);
+    }
+  } else {
+    for (const el of messages.querySelectorAll("li.msg[data-unseen='true']")) {
+      if (isElementVisibleInMessages(el)) {
+        markMessageElementSeen(el);
+      }
+    }
+  }
+  if (pendingSeen.size && !seenTimer) {
+    seenTimer = setTimeout(flushPendingSeen, 400);
+  }
+}
+
+function noteSeen(data, item) {
+  if (!item) return;
+  const id = data && data.id;
+  const unseen = Boolean(
+    id
+    && !data.deleted
+    && !sameName(data.from, me)
+    && !sentSeenIds.has(id)
+    && !(data.seen || []).some((name) => sameName(name, me))
+  );
+  if (!unseen) {
+    delete item.dataset.unseen;
+    visibleMessageEls.delete(item);
+    if (seenObserver) {
+      seenObserver.unobserve(item);
+    }
+    if (id && data.deleted) {
+      pendingSeen.delete(id);
+    }
+    return;
+  }
+  item.dataset.unseen = "true";
+  if (seenObserver) {
+    seenObserver.observe(item);
+  } else if (joined && !document.hidden && isElementVisibleInMessages(item)) {
+    markMessageElementSeen(item);
+  }
 }
 
 function showTyping(from, to) {
@@ -1829,8 +1953,7 @@ function resetToJoinScreen(clearText = false) {
   stopClock();
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
-  clearTimeout(seenTimer);
-  pendingSeen.clear();
+  resetSeenTracking();
   typingUntil.clear();
   renderTyping();
   clearComposeContext();
@@ -2655,6 +2778,9 @@ messages.addEventListener("scroll", () => {
     unreadBelowCount = 0;
     if (newMessagesBtn) newMessagesBtn.hidden = true;
   }
+  if (!seenObserver) {
+    scanVisibleSeen();
+  }
 });
 
 if (emptyCopyLink) {
@@ -2699,7 +2825,9 @@ document.addEventListener("visibilitychange", () => {
     if (stayInRoom && (!socket || socket.readyState === WebSocket.CLOSED)) {
       connect();
     }
-    if (!joined) {
+    if (joined) {
+      scanVisibleSeen();
+    } else {
       refreshRoomOffer();
       if (!socket || socket.readyState !== WebSocket.OPEN) {
         refreshActiveRooms();
