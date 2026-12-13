@@ -6,6 +6,7 @@ import io.javalin.Javalin;
 import io.javalin.http.staticfiles.Location;
 import io.javalin.websocket.WsContext;
 
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.time.Instant;
@@ -31,6 +32,7 @@ public final class WebChatServer {
     private final RoomManager roomManager = new RoomManager(departures, this::scheduleRoomsBroadcast);
     private final MessageGuard guard;
     private final LinkPreviews linkPreviews;
+    private final TrustedProxy trustedProxy;
     private final ObjectMapper mapper = new ObjectMapper();
     private final ConcurrentHashMap<WsContext, Session> sessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<WsContext, Object> writeLocks = new ConcurrentHashMap<>();
@@ -39,12 +41,17 @@ public final class WebChatServer {
     private volatile Javalin app;
 
     public WebChatServer() {
-        this(new MessageGuard(), new LinkPreviews());
+        this(new MessageGuard(), new LinkPreviews(), TrustedProxy.fromEnv());
     }
 
     WebChatServer(MessageGuard guard, LinkPreviews linkPreviews) {
+        this(guard, linkPreviews, TrustedProxy.disabled());
+    }
+
+    WebChatServer(MessageGuard guard, LinkPreviews linkPreviews, TrustedProxy trustedProxy) {
         this.guard = guard;
         this.linkPreviews = linkPreviews;
+        this.trustedProxy = trustedProxy != null ? trustedProxy : TrustedProxy.disabled();
     }
 
     public static void main(String[] args) {
@@ -864,11 +871,12 @@ public final class WebChatServer {
         return payload;
     }
 
-    private static String clientAddress(WsContext ctx) {
+    private String clientAddress(WsContext ctx) {
         try {
             SocketAddress remote = ctx.session != null ? ctx.session.getRemoteAddress() : null;
-            if (remote instanceof InetSocketAddress inet && inet.getAddress() != null) {
-                return inet.getAddress().getHostAddress();
+            InetAddress direct = remote instanceof InetSocketAddress inet ? inet.getAddress() : null;
+            if (direct != null) {
+                return trustedProxy.resolve(direct, ctx::header);
             }
             return remote != null ? remote.toString() : "unknown";
         } catch (Exception e) {

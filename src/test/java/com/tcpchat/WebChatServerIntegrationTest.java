@@ -546,12 +546,74 @@ class WebChatServerIntegrationTest {
         }
     }
 
+    @Test
+    void trustedProxyIsolatesAuthBackoffPerForwardedClientIp() throws Exception {
+        WebChatServer proxiedServer = new WebChatServer(
+                new MessageGuard(),
+                new LinkPreviews(),
+                TrustedProxy.of("loopback", 1, null));
+        proxiedServer.start(0);
+        URI proxiedWsUri = URI.create("ws://localhost:" + proxiedServer.port() + "/ws");
+        try (TestClient owner = connectClient(proxiedWsUri, Map.of("X-Forwarded-For", "198.51.100.1"));
+             TestClient attacker = connectClient(proxiedWsUri, Map.of("X-Forwarded-For", "198.51.100.2"));
+             TestClient legitimate = connectClient(proxiedWsUri, Map.of("X-Forwarded-For", "198.51.100.3"))) {
+
+            owner.send(Map.of(
+                    "type", "join",
+                    "room", "proxied-vault",
+                    "username", "owner",
+                    "token", "token-owner-1234",
+                    "lifetime", "1h",
+                    "privateRoom", true,
+                    "password", "correcthorse123"
+            ));
+            owner.awaitType("welcome");
+
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                attacker.send(Map.of(
+                        "type", "join",
+                        "room", "proxied-vault",
+                        "username", "attacker",
+                        "token", "token-attacker-1",
+                        "password", "wrongpass-" + attempt
+                ));
+                attacker.awaitType("error");
+            }
+            attacker.send(Map.of(
+                    "type", "join",
+                    "room", "proxied-vault",
+                    "username", "attacker",
+                    "token", "token-attacker-1",
+                    "password", "correcthorse123"
+            ));
+            Map<String, Object> lockedErr = attacker.awaitType("error");
+            assertTrue(String.valueOf(lockedErr.get("text")).contains("Too many failed attempts"));
+
+            // Different client behind the same loopback proxy is unaffected and can join
+            legitimate.send(Map.of(
+                    "type", "join",
+                    "room", "proxied-vault",
+                    "username", "legit",
+                    "token", "token-legit-1234",
+                    "password", "correcthorse123"
+            ));
+            Map<String, Object> legitWelcome = legitimate.awaitType("welcome");
+            assertEquals("proxied-vault", legitWelcome.get("room"));
+        } finally {
+            proxiedServer.stop();
+        }
+    }
+
     private TestClient connectClient() {
+        return connectClient(wsUri, Map.of());
+    }
+
+    private TestClient connectClient(URI uri, Map<String, String> headers) {
         TestClient client = new TestClient();
-        WebSocket ws = http.newWebSocketBuilder()
-                .connectTimeout(Duration.ofSeconds(3))
-                .buildAsync(wsUri, client)
-                .join();
+        WebSocket.Builder builder = http.newWebSocketBuilder()
+                .connectTimeout(Duration.ofSeconds(3));
+        headers.forEach(builder::header);
+        WebSocket ws = builder.buildAsync(uri, client).join();
         client.ws = ws;
         return client;
     }
