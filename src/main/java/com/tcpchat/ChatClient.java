@@ -496,7 +496,7 @@ public final class ChatClient implements WebSocket.Listener {
                 case "invite-created" -> printSystem("Invite link (share it carefully): " + inviteUrl(data.get("invite")));
                 case "invites" -> printInvites(data.get("invites"));
                 case "invite-revoked" -> printSystem("Invite link revoked.");
-                case "typing", "pong" -> {
+                case "typing", "pong", "rooms" -> {
                 }
                 case "error" -> {
                     printError(String.valueOf(data.get("text")));

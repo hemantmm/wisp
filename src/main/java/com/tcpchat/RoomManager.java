@@ -9,9 +9,15 @@ import java.util.concurrent.ScheduledExecutorService;
 public final class RoomManager {
     private final ConcurrentHashMap<String, Room> rooms = new ConcurrentHashMap<>();
     private final ScheduledExecutorService departures;
+    private final Runnable onRoomsChanged;
 
     public RoomManager(ScheduledExecutorService departures) {
+        this(departures, null);
+    }
+
+    RoomManager(ScheduledExecutorService departures, Runnable onRoomsChanged) {
         this.departures = departures;
+        this.onRoomsChanged = onRoomsChanged;
     }
 
     public Room getOrCreate(String rawName) {
@@ -31,7 +37,9 @@ public final class RoomManager {
     }
 
     private void onRoomClosed(Room room) {
-        rooms.remove(room.name(), room);
+        if (rooms.remove(room.name(), room) && onRoomsChanged != null) {
+            onRoomsChanged.run();
+        }
     }
 
     public List<Map<String, Object>> listActiveRooms() {

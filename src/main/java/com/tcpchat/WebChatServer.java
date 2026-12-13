@@ -17,6 +17,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class WebChatServer {
     public static final int DEFAULT_PORT = 8080;
@@ -27,13 +28,14 @@ public final class WebChatServer {
         thread.setDaemon(true);
         return thread;
     });
-    private final RoomManager roomManager = new RoomManager(departures);
+    private final RoomManager roomManager = new RoomManager(departures, this::scheduleRoomsBroadcast);
     private final MessageGuard guard;
     private final LinkPreviews linkPreviews;
     private final ObjectMapper mapper = new ObjectMapper();
     private final ConcurrentHashMap<WsContext, Session> sessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<WsContext, Object> writeLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<WsContext, String> replacedContexts = new ConcurrentHashMap<>();
+    private final AtomicBoolean roomsBroadcastPending = new AtomicBoolean(false);
     private volatile Javalin app;
 
     public WebChatServer() {
@@ -95,6 +97,7 @@ public final class WebChatServer {
             ws.onConnect(ctx -> {
                 writeLocks.putIfAbsent(ctx, new Object());
                 ctx.enableAutomaticPings(8, TimeUnit.SECONDS);
+                send(ctx, roomsPayload());
             });
             ws.onMessage(ctx -> handleMessage(ctx, ctx.message()));
             ws.onClose(ctx -> leave(ctx));
@@ -305,8 +308,10 @@ public final class WebChatServer {
         targetRoom.claimOwnerIfVacant(displayName);
 
         Session existingSession = sessions.get(ctx);
+        boolean leftPublicRoom = false;
         if (existingSession != null) {
             if (existingSession.room() != targetRoom || !Username.same(existingSession.username(), displayName)) {
+                leftPublicRoom = !existingSession.room().isPrivate();
                 existingSession.room().leaveNow(existingSession.username(), existingSession.connection());
             }
         }
@@ -340,6 +345,9 @@ public final class WebChatServer {
             targetRoom.registry().broadcast(system(displayName + " joined #" + targetRoom.name()));
         }
         targetRoom.registry().broadcast(targetRoom.usersPayload());
+        if (!targetRoom.isPrivate() || leftPublicRoom) {
+            scheduleRoomsBroadcast();
+        }
     }
 
     private static boolean hasText(String value) {
@@ -361,6 +369,9 @@ public final class WebChatServer {
             return;
         }
         room.registry().broadcast(payload);
+        if (!room.isPrivate()) {
+            scheduleRoomsBroadcast();
+        }
         if (!payload.containsKey("preview")) {
             schedulePreview(room, stringify(payload.get("id")), message);
         }
@@ -564,6 +575,9 @@ public final class WebChatServer {
         guard.forget(targetSession.getKey());
         room.registry().broadcast(system(target + " was removed from the room by " + actor + "."));
         room.registry().broadcast(room.usersPayload());
+        if (!room.isPrivate()) {
+            scheduleRoomsBroadcast();
+        }
     }
 
     private void setUserMuted(WsContext ctx, Room room, String actor, String targetName, boolean muted) {
@@ -666,6 +680,7 @@ public final class WebChatServer {
         room.registry().broadcast(system(room.isPrivate()
                 ? "This room is now private. New members need an invite or password."
                 : "This room is now public."));
+        scheduleRoomsBroadcast();
     }
 
     private void createInvite(WsContext ctx, Room room, String username) {
@@ -692,6 +707,7 @@ public final class WebChatServer {
         }
         sessions.entrySet().removeIf(entry -> entry.getValue().room() == room);
         room.endRoom(true, "This room was ended by " + username + ". Every message is gone.");
+        scheduleRoomsBroadcast();
     }
 
     private void revokeInvite(WsContext ctx, Room room, String username, String invite) {
@@ -738,7 +754,13 @@ public final class WebChatServer {
     private void leave(WsContext ctx) {
         Session session = sessions.remove(ctx);
         if (session != null) {
-            departures.schedule(() -> session.room().departIfStill(session.username(), session.connection()), 8, TimeUnit.SECONDS);
+            departures.schedule(() -> {
+                boolean wasPrivate = session.room().isPrivate();
+                session.room().departIfStill(session.username(), session.connection());
+                if (!wasPrivate) {
+                    scheduleRoomsBroadcast();
+                }
+            }, 8, TimeUnit.SECONDS);
         }
         replacedContexts.remove(ctx);
         writeLocks.remove(ctx);
@@ -751,7 +773,45 @@ public final class WebChatServer {
         writeLocks.remove(ctx);
         guard.forget(ctx);
         if (session != null) {
+            boolean wasPrivate = session.room().isPrivate();
             session.room().leaveNow(session.username(), session.connection());
+            if (!wasPrivate) {
+                scheduleRoomsBroadcast();
+            }
+        }
+    }
+
+    private Map<String, Object> roomsPayload() {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("type", "rooms");
+        payload.put("rooms", roomManager.listActiveRooms());
+        return payload;
+    }
+
+    private void scheduleRoomsBroadcast() {
+        if (app == null || departures.isShutdown()) {
+            return;
+        }
+        if (roomsBroadcastPending.compareAndSet(false, true)) {
+            try {
+                departures.schedule(() -> {
+                    roomsBroadcastPending.set(false);
+                    if (app != null) {
+                        broadcastRooms();
+                    }
+                }, 150, TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+                roomsBroadcastPending.set(false);
+            }
+        }
+    }
+
+    private void broadcastRooms() {
+        Map<String, Object> payload = roomsPayload();
+        for (WsContext ctx : writeLocks.keySet()) {
+            if (ctx.session.isOpen()) {
+                send(ctx, payload);
+            }
         }
     }
 

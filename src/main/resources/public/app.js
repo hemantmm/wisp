@@ -146,6 +146,7 @@ let notifyEnabled = localStorage.getItem(NOTIFY_KEY) === "true"
   && Notification.permission === "granted";
 let audioCtx = null;
 const roomSeenSeq = new Map();
+let latestRooms = [];
 
 function updateDocumentTitle() {
   if (!joined) {
@@ -362,7 +363,7 @@ function handle(data) {
       scrollToBottom();
       updateEmptyRoomCard();
       textInput.focus();
-      refreshActiveRooms();
+      renderActiveRooms(latestRooms);
       break;
     case "ended":
       if (data.room && data.room !== currentRoom) {
@@ -373,13 +374,14 @@ function handle(data) {
       updateDocumentTitle();
       roomStatus.hidden = false;
       roomStatus.textContent = data.text;
-      refreshActiveRooms();
       break;
     case "users":
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       updateRoomAccessControls();
       updateEmptyRoomCard();
-      refreshActiveRooms();
+      break;
+    case "rooms":
+      renderActiveRooms(data.rooms || []);
       break;
     case "system":
       addSystem(data.text);
@@ -390,7 +392,6 @@ function handle(data) {
       roomHasPassword = Boolean(data.hasPassword);
       updateRoomAccessControls();
       updateEmptyRoomCard();
-      refreshActiveRooms();
       break;
     case "invite-created":
       if (data.room === currentRoom && data.invite) copyInviteLink(data.invite);
@@ -689,7 +690,11 @@ async function switchRoom(rawTarget, switchOptions = "") {
     pendingRoomPassword = "";
     joinPasswordInput.value = "";
     refreshRoomOffer();
-    refreshActiveRooms();
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      renderActiveRooms(latestRooms);
+    } else {
+      refreshActiveRooms();
+    }
     return;
   }
 
@@ -1543,17 +1548,32 @@ function showJoinScreen() {
     resumeCopy.hidden = true;
   }
   refreshRoomOffer();
-  refreshActiveRooms();
-  stopRoomOffer();
-  roomOfferTimer = setInterval(() => {
-    refreshRoomOffer();
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
     refreshActiveRooms();
-  }, 5000);
+  }
+  startRoomOffer();
 }
 
 function selectedLifetime() {
   const picked = document.querySelector("input[name=lifetime]:checked");
   return picked ? picked.value : "1h";
+}
+
+function startRoomOffer() {
+  stopRoomOffer();
+  if (joined || document.hidden) {
+    return;
+  }
+  roomOfferTimer = setInterval(() => {
+    if (joined || document.hidden) {
+      stopRoomOffer();
+      return;
+    }
+    refreshRoomOffer();
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      refreshActiveRooms();
+    }
+  }, 5000);
 }
 
 function stopRoomOffer() {
@@ -1689,17 +1709,18 @@ function updateEmptyRoomCard() {
 }
 
 function renderActiveRooms(list) {
-  renderJoinActiveRooms(list);
+  latestRooms = Array.isArray(list) ? list : [];
+  renderJoinActiveRooms(latestRooms);
   if (!activeRoomsList) return;
   activeRoomsList.replaceChildren();
-  const openSet = new Set((list || []).filter((r) => r.open).map((r) => r.room));
+  const openSet = new Set(latestRooms.filter((r) => r.open).map((r) => r.room));
   for (const knownRoom of roomSeenSeq.keys()) {
     if (knownRoom !== currentRoom && !openSet.has(knownRoom)) {
       roomSeenSeq.delete(knownRoom);
     }
   }
-  const rooms = (list || []).filter((r) => r.open || r.room === currentRoom);
-  if (!rooms.some((r) => r.room === currentRoom)) {
+  const rooms = latestRooms.filter((r) => r.open || r.room === currentRoom);
+  if (joined && !rooms.some((r) => r.room === currentRoom)) {
     rooms.unshift({ room: currentRoom, users: onlineUsers.length, open: true, messageSeq: roomSeenSeq.get(currentRoom) || 0 });
   }
   for (const r of rooms) {
@@ -2668,11 +2689,22 @@ if (emptyCopyCli && emptyCliCmd) {
 }
 
 document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopRoomOffer();
+    return;
+  }
   if (document.visibilityState === "visible") {
     unreadTabCount = 0;
     updateDocumentTitle();
     if (stayInRoom && (!socket || socket.readyState === WebSocket.CLOSED)) {
       connect();
+    }
+    if (!joined) {
+      refreshRoomOffer();
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        refreshActiveRooms();
+      }
+      startRoomOffer();
     }
   }
 });
@@ -2929,7 +2961,6 @@ async function boot() {
     joinScreen.hidden = true;
     chatScreen.hidden = false;
     connect();
-    setInterval(refreshActiveRooms, 4000);
     return;
   }
   showJoinScreen();
@@ -2937,8 +2968,6 @@ async function boot() {
     showJoinError("Room names must be 1–30 letters, digits, dashes, or underscores.");
   }
   connect();
-  refreshActiveRooms();
-  setInterval(refreshActiveRooms, 4000);
 }
 
 boot();
