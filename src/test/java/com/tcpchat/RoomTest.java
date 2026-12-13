@@ -540,4 +540,30 @@ class RoomTest {
         history.clear();
         assertEquals(0L, history.publicSequence());
     }
+
+    @Test
+    void historyEvictsPublicAndPrivateMessagesIndependently() {
+        RoomHistory history = new RoomHistory();
+        history.add(Map.of("id", "pm-early", "type", "pm", "from", "alice", "to", "bob", "text", "secret"));
+
+        for (int i = 1; i <= MessageGuard.HISTORY_LIMIT + 10; i++) {
+            history.add(Map.of("id", "chat-" + i, "type", "chat", "from", "carol", "text", "public " + i));
+        }
+
+        List<Map<String, Object>> aliceHistory = history.forUser("alice");
+        assertEquals(MessageGuard.HISTORY_LIMIT + 1, aliceHistory.size());
+        assertEquals("pm-early", aliceHistory.get(0).get("id"));
+        assertEquals("chat-11", aliceHistory.get(1).get("id"));
+        assertEquals(MessageGuard.HISTORY_LIMIT, history.forUser("carol").size());
+
+        for (int i = 1; i <= MessageGuard.HISTORY_LIMIT + 5; i++) {
+            history.add(Map.of("id", "pm-" + i, "type", "pm", "from", "alice", "to", "bob", "text", "whisper " + i));
+        }
+
+        List<Map<String, Object>> bobHistory = history.forUser("bob");
+        assertEquals(MessageGuard.HISTORY_LIMIT * 2, bobHistory.size());
+        assertEquals("chat-11", bobHistory.get(0).get("id"));
+        assertNull(history.messageForUser("pm-early", "alice"));
+        assertNotNull(history.messageForUser("pm-6", "alice"));
+    }
 }

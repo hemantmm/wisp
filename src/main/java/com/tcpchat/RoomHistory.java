@@ -1,17 +1,22 @@
 package com.tcpchat;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Iterator;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 final class RoomHistory {
     private final LinkedHashMap<String, Map<String, Object>> messages = new LinkedHashMap<>();
+    private final Deque<String> publicOrder = new ArrayDeque<>();
+    private final Deque<String> privateOrder = new ArrayDeque<>();
     private long publicSeq;
 
     synchronized void clear() {
         messages.clear();
+        publicOrder.clear();
+        privateOrder.clear();
         publicSeq = 0;
     }
 
@@ -28,17 +33,20 @@ final class RoomHistory {
         if (!(id instanceof String messageId) || messageId.isBlank()) {
             return;
         }
-        if (!"pm".equals(message.get("type"))) {
+        boolean isPrivate = "pm".equals(message.get("type"));
+        if (!isPrivate) {
             publicSeq += 1;
         }
+        if (messages.containsKey(messageId)) {
+            publicOrder.remove(messageId);
+            privateOrder.remove(messageId);
+            messages.remove(messageId);
+        }
         messages.put(messageId, copy(message));
-        while (messages.size() > MessageGuard.HISTORY_LIMIT) {
-            Iterator<String> keys = messages.keySet().iterator();
-            if (!keys.hasNext()) {
-                break;
-            }
-            keys.next();
-            keys.remove();
+        Deque<String> queue = isPrivate ? privateOrder : publicOrder;
+        queue.addLast(messageId);
+        while (queue.size() > MessageGuard.HISTORY_LIMIT) {
+            messages.remove(queue.removeFirst());
         }
     }
 
