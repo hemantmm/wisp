@@ -407,8 +407,14 @@ public final class ChatClient implements WebSocket.Listener {
     }
 
     void handle(String raw) {
+        Map<String, Object> data;
         try {
-            Map<String, Object> data = mapper.readValue(raw, MAP_TYPE);
+            data = mapper.readValue(raw, MAP_TYPE);
+        } catch (Exception e) {
+            printError("Received invalid server message: " + errorDetail(e));
+            return;
+        }
+        try {
             String type = String.valueOf(data.getOrDefault("type", ""));
             switch (type) {
                 case "welcome" -> {
@@ -507,10 +513,10 @@ public final class ChatClient implements WebSocket.Listener {
                         System.out.flush();
                     }
                 }
-                default -> System.out.println(raw);
+                default -> printError("Unknown server message type: " + type);
             }
         } catch (Exception e) {
-            System.out.println(raw);
+            printError("Failed to process server message: " + errorDetail(e));
         }
     }
 
@@ -531,15 +537,23 @@ public final class ChatClient implements WebSocket.Listener {
     private void printMessage(Map<String, Object> data, String prefix) {
         remember(data);
         String from = String.valueOf(data.getOrDefault("from", "unknown"));
+        String fromRole = String.valueOf(data.getOrDefault("fromRole", "member"));
+        String roleTag = ("owner".equals(fromRole) || "moderator".equals(fromRole))
+                ? " (" + fromRole + ")"
+                : "";
         String kind = String.valueOf(data.getOrDefault("messageType", data.getOrDefault("type", "")));
         String id = String.valueOf(data.getOrDefault("id", ""));
         String label;
         if ("pm".equals(kind)) {
-            String peer = Username.same(from, me) ? String.valueOf(data.get("to")) : from;
-            String rawLabel = Username.same(from, me) ? "[PM to " + peer + "] " : "[PM from " + peer + "] ";
+            boolean fromMe = Username.same(from, me);
+            String peer = fromMe ? String.valueOf(data.get("to")) : from;
+            String rawLabel = fromMe
+                    ? "[PM to " + peer + "] "
+                    : "[PM from " + peer + roleTag + "] ";
             label = colorize(ANSI_WHISPER, rawLabel);
         } else {
-            label = "[" + colorUsername(from) + "] ";
+            String styledRole = roleTag.isEmpty() ? "" : colorize(ANSI_DIM, roleTag);
+            label = "[" + colorUsername(from) + styledRole + "] ";
         }
         String text = Boolean.TRUE.equals(data.get("deleted"))
                 ? colorize(ANSI_DIM, "This message was deleted")
@@ -557,12 +571,45 @@ public final class ChatClient implements WebSocket.Listener {
                     + colorize(ANSI_DIM, ": " + reply.get("text")));
         }
         if (!Boolean.TRUE.equals(data.get("deleted"))) {
+            printPreview(data.get("preview"));
             boolean hasReactions = printReactions(data.get("reactions"));
             if (!prefix.isEmpty() && !hasReactions) {
                 System.out.println(colorize(ANSI_DIM, "  Reactions: none"));
             }
         }
         printSeen(data.get("seen"), from);
+    }
+
+    private void printPreview(Object rawPreview) {
+        if (!(rawPreview instanceof Map<?, ?> preview)) {
+            return;
+        }
+        String url = nonBlank(preview.get("url"));
+        String site = nonBlank(preview.get("site"));
+        String title = nonBlank(preview.get("title"));
+        String description = nonBlank(preview.get("description"));
+        if (title.isEmpty() && description.isEmpty() && site.isEmpty() && url.isEmpty()) {
+            return;
+        }
+        String headline = !title.isEmpty() ? title : (!site.isEmpty() ? site : url);
+        String suffix = (!title.isEmpty() && !site.isEmpty()) ? " (" + site + ")" : "";
+        System.out.println(colorize(ANSI_DIM, "  Preview: " + headline + suffix));
+        if (!description.isEmpty()) {
+            System.out.println(colorize(ANSI_DIM, "    " + description));
+        }
+    }
+
+    private static String nonBlank(Object value) {
+        if (value == null) {
+            return "";
+        }
+        String text = String.valueOf(value).trim();
+        return text.isEmpty() ? "" : text;
+    }
+
+    private static String errorDetail(Exception e) {
+        String message = e.getMessage();
+        return (message != null && !message.isBlank()) ? message : e.getClass().getSimpleName();
     }
 
     private boolean printReactions(Object rawReactions) {
@@ -694,7 +741,8 @@ public final class ChatClient implements WebSocket.Listener {
         return !Objects.equals(previous.get("text"), data.get("text"))
                 || !Objects.equals(Boolean.TRUE.equals(previous.get("deleted")), Boolean.TRUE.equals(data.get("deleted")))
                 || !Objects.equals(Boolean.TRUE.equals(previous.get("edited")), Boolean.TRUE.equals(data.get("edited")))
-                || !Objects.equals(previous.get("reactions"), data.get("reactions"));
+                || !Objects.equals(previous.get("reactions"), data.get("reactions"))
+                || !Objects.equals(previous.get("preview"), data.get("preview"));
     }
 
     private void applySeen(Map<String, Object> data) {

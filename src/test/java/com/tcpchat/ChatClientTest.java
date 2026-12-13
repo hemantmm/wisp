@@ -279,6 +279,52 @@ class ChatClientTest {
         assertFalse(client.isReconnecting());
     }
 
+    @Test
+    void displaysSenderRoleLinkPreviewsAndReportsInvalidServerMessages() throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null);
+            client.setWebSocketForTest(new RecordingWebSocket());
+
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome", "room", "general", "username", "alice", "role", "member", "users", List.of("alice", "bob"))));
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "chat",
+                    "id", "c1",
+                    "from", "bob",
+                    "fromRole", "owner",
+                    "text", "Check https://example.com")));
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "update",
+                    "messageType", "chat",
+                    "id", "c1",
+                    "from", "bob",
+                    "fromRole", "owner",
+                    "text", "Check https://example.com",
+                    "preview", Map.of(
+                            "url", "https://example.com",
+                            "site", "example.com",
+                            "title", "Example Domain",
+                            "description", "Illustrative examples"))));
+            client.handle("{not-valid-json");
+            client.handle(MAPPER.writeValueAsString(Map.of("type", "mystery")));
+
+            String out = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(out.contains("[bob (owner)] Check https://example.com"));
+            assertTrue(out.contains("Preview: Example Domain (example.com)"));
+            assertTrue(out.contains("Illustrative examples"));
+            assertTrue(out.contains("Received invalid server message:"));
+            assertTrue(out.contains("Unknown server message type: mystery"));
+            assertFalse(out.contains("{not-valid-json"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
     private static final class RecordingWebSocket implements WebSocket {
         private final List<Map<String, Object>> sent = new ArrayList<>();
 
