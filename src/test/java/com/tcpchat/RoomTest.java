@@ -566,4 +566,16 @@ class RoomTest {
         assertNull(history.messageForUser("pm-early", "alice"));
         assertNotNull(history.messageForUser("pm-6", "alice"));
     }
+
+    @Test
+    void linkPreviewsExtractUrlPreservesBalancedParentheses() {
+        assertEquals("https://en.wikipedia.org/wiki/Java_(programming_language)",
+                LinkPreviews.extractUrl("Read https://en.wikipedia.org/wiki/Java_(programming_language)"));
+        assertEquals("https://en.wikipedia.org/wiki/Java_(programming_language)",
+                LinkPreviews.extractUrl("(see https://en.wikipedia.org/wiki/Java_(programming_language))."));
+        assertEquals("https://example.com/docs",
+                LinkPreviews.extractUrl("(check https://example.com/docs)!"));
+        assertEquals("https://example.com/a_(b_(c))",
+                LinkPreviews.extractUrl("Link: https://example.com/a_(b_(c)),"));
+    }
 }

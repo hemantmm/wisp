@@ -1159,8 +1159,31 @@ function appendStyledText(parent, text, depth) {
   }
 }
 
+function trimTrailingUrlPunctuation(rawUrl) {
+  let end = rawUrl.length;
+  let openParens = 0;
+  let closeParens = 0;
+  for (let i = 0; i < end; i++) {
+    const ch = rawUrl[i];
+    if (ch === "(") openParens += 1;
+    else if (ch === ")") closeParens += 1;
+  }
+  while (end > 0) {
+    const last = rawUrl[end - 1];
+    if (last === ")" && closeParens > openParens) {
+      closeParens -= 1;
+      end -= 1;
+    } else if (last === "." || last === "," || last === "!" || last === "?" || last === ";" || last === ":") {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return rawUrl.slice(0, end);
+}
+
 function appendSingleUrl(parent, rawUrl) {
-  const url = rawUrl.replace(/[.,!?;:)]+$/, "");
+  const url = trimTrailingUrlPunctuation(rawUrl);
   const trailing = rawUrl.slice(url.length);
   if (/^https?:\/\//i.test(url)) {
     const link = document.createElement("a");

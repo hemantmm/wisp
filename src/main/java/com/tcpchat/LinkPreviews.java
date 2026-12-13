@@ -375,7 +375,32 @@ final class LinkPreviews {
         return value.length() <= max ? value : value.substring(0, max);
     }
 
-    private static String trimTrailing(String url) {
-        return url.replaceAll("[.,!?;:)]+$", "");
+    static String trimTrailing(String url) {
+        if (url == null || url.isEmpty()) {
+            return "";
+        }
+        int end = url.length();
+        int openParens = 0;
+        int closeParens = 0;
+        for (int i = 0; i < end; i++) {
+            char c = url.charAt(i);
+            if (c == '(') {
+                openParens++;
+            } else if (c == ')') {
+                closeParens++;
+            }
+        }
+        while (end > 0) {
+            char last = url.charAt(end - 1);
+            if (last == ')' && closeParens > openParens) {
+                closeParens--;
+                end--;
+            } else if (last == '.' || last == ',' || last == '!' || last == '?' || last == ';' || last == ':') {
+                end--;
+            } else {
+                break;
+            }
+        }
+        return url.substring(0, end);
     }
 }
