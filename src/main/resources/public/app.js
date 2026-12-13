@@ -122,6 +122,7 @@ let replyTo = null;
 let editingId = null;
 let lastTypingSent = 0;
 const typingUntil = new Map();
+let typingTimer;
 let seenTimer;
 const pendingSeen = new Set();
 let pendingLifetime = "1h";
@@ -1485,6 +1486,8 @@ function showTyping(from, to) {
 }
 
 function renderTyping() {
+  clearTimeout(typingTimer);
+  typingTimer = undefined;
   const now = Date.now();
   const names = [...typingUntil.entries()].filter(([, until]) => until > now).map(([name]) => name);
   for (const [name, until] of typingUntil) {
@@ -1497,7 +1500,7 @@ function renderTyping() {
   }
   typingLine.hidden = false;
   typingLine.textContent = names.length === 1 ? `${names[0]} is typing…` : `${names.join(", ")} are typing…`;
-  setTimeout(renderTyping, 1000);
+  typingTimer = setTimeout(renderTyping, 1000);
 }
 
 function lockedName() {
