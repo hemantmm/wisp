@@ -22,17 +22,23 @@ import javax.crypto.spec.PBEKeySpec;
 
 public final class Room {
     public static final String DEFAULT_ROOM = "general";
+    static final long DEFAULT_IDLE_EMPTY_MS = TimeUnit.MINUTES.toMillis(15);
     private static final Pattern ROOM_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,30}$");
     private static final int PASSWORD_ITERATIONS = 120_000;
     private static final int PASSWORD_BYTES = 32;
     private static final int MAX_ACTIVE_INVITES = 100;
     private static final SecureRandom RANDOM = new SecureRandom();
 
+    record PasswordCredentials(byte[] salt, byte[] hash) {}
+
+    record AuthSnapshot(boolean closed, boolean open, boolean privateRoom, byte[] passwordSalt, byte[] passwordHash) {}
+
     private final String name;
     private final ClientRegistry registry = new ClientRegistry();
     private final RoomHistory history = new RoomHistory();
     private final ScheduledExecutorService scheduler;
     private final Consumer<Room> onClosed;
+    private final long idleEmptyMs;
     private final Object lock = new Object();
     private final Set<String> moderators = new LinkedHashSet<>();
     private final Set<String> mutedUsers = new LinkedHashSet<>();
@@ -47,11 +53,17 @@ public final class Room {
     private byte[] passwordSalt;
     private byte[] passwordHash;
     private ScheduledFuture<?> expiryTask;
+    private ScheduledFuture<?> idleTask;
 
     public Room(String name, ScheduledExecutorService scheduler, Consumer<Room> onClosed) {
+        this(name, scheduler, onClosed, DEFAULT_IDLE_EMPTY_MS);
+    }
+
+    Room(String name, ScheduledExecutorService scheduler, Consumer<Room> onClosed, long idleEmptyMs) {
         this.name = name;
         this.scheduler = scheduler;
         this.onClosed = onClosed;
+        this.idleEmptyMs = Math.max(0L, idleEmptyMs);
     }
 
     public static boolean isValid(String name) {
@@ -163,15 +175,16 @@ public final class Room {
     }
 
     public boolean onKicked(String username, ChatConnection connection) {
-        if (!registry.release(username, connection)) {
-            return false;
-        }
         synchronized (lock) {
+            if (!registry.release(username, connection)) {
+                return false;
+            }
             String key = Username.key(username);
             moderators.remove(key);
             authorizedUsers.remove(key);
+            scheduleIdleTaskIfEmptyLocked();
+            return true;
         }
-        return true;
     }
 
     public Map<String, Object> usersPayload() {
@@ -212,11 +225,24 @@ public final class Room {
     }
 
     public boolean open(String displayName, String requestedLifetime, boolean privateRoom, String password) {
+        PasswordCredentials precomputed = null;
+        if (privateRoom && password != null && !password.isEmpty() && validPassword(password)) {
+            AuthSnapshot snap = authSnapshot();
+            if (!snap.closed() && !snap.open()) {
+                precomputed = hashNewPassword(password);
+            }
+        }
+        return openWithCredentials(displayName, requestedLifetime, privateRoom, password, precomputed);
+    }
+
+    boolean openWithCredentials(String displayName, String requestedLifetime, boolean privateRoom, String password,
+                                PasswordCredentials precomputed) {
         synchronized (lock) {
             if (closed) {
                 return false;
             }
             if (lifetime != null) {
+                cancelIdleTaskLocked();
                 return true;
             }
             String choice = normalizeLifetime(requestedLifetime);
@@ -226,7 +252,15 @@ public final class Room {
             lifetime = choice;
             creator = displayName;
             this.privateRoom = privateRoom;
-            setPasswordLocked(privateRoom ? password : "");
+            if (!privateRoom || password == null || password.isEmpty()) {
+                passwordSalt = null;
+                passwordHash = null;
+            } else if (precomputed != null) {
+                passwordSalt = precomputed.salt();
+                passwordHash = precomputed.hash();
+            } else {
+                setPasswordLocked(password);
+            }
             moderators.clear();
             mutedUsers.clear();
             authorizedUsers.clear();
@@ -242,12 +276,19 @@ public final class Room {
                 expiryTask.cancel(false);
                 expiryTask = null;
             }
+            cancelIdleTaskLocked();
             if (!"last".equals(choice)) {
                 long millis = "1h".equals(choice) ? TimeUnit.HOURS.toMillis(1) : TimeUnit.HOURS.toMillis(24);
                 expiresAt = Instant.now().plusMillis(millis);
                 expiryTask = scheduler.schedule(() -> endRoom(true), millis, TimeUnit.MILLISECONDS);
             }
             return true;
+        }
+    }
+
+    void markOccupied() {
+        synchronized (lock) {
+            cancelIdleTaskLocked();
         }
     }
 
@@ -264,8 +305,18 @@ public final class Room {
     }
 
     public boolean configurePrivacy(String actor, boolean makePrivate, String password) {
+        PasswordCredentials precomputed = null;
+        if (makePrivate && password != null && !password.isEmpty() && validPassword(password)
+                && isOwner(actor) && isOpen()) {
+            precomputed = hashNewPassword(password);
+        }
+        return configurePrivacyWithCredentials(actor, makePrivate, password, precomputed);
+    }
+
+    boolean configurePrivacyWithCredentials(String actor, boolean makePrivate, String password,
+                                            PasswordCredentials precomputed) {
         synchronized (lock) {
-            if (!Username.same(creator, actor) || lifetime == null) {
+            if (!Username.same(creator, actor) || closed || lifetime == null) {
                 return false;
             }
             if (makePrivate && password != null && !validPassword(password)) {
@@ -289,26 +340,69 @@ public final class Room {
                 privateRoom = true;
             }
             if (password != null) {
-                setPasswordLocked(password);
+                if (password.isEmpty()) {
+                    passwordSalt = null;
+                    passwordHash = null;
+                } else if (precomputed != null) {
+                    passwordSalt = precomputed.salt();
+                    passwordHash = precomputed.hash();
+                } else {
+                    setPasswordLocked(password);
+                }
             }
             return true;
         }
     }
 
+    AuthSnapshot authSnapshot() {
+        synchronized (lock) {
+            return new AuthSnapshot(closed, !closed && lifetime != null, privateRoom, passwordSalt, passwordHash);
+        }
+    }
+
+    boolean matchesAuthSnapshot(AuthSnapshot expected) {
+        synchronized (lock) {
+            return expected != null
+                    && closed == expected.closed()
+                    && (!closed && lifetime != null) == expected.open()
+                    && privateRoom == expected.privateRoom()
+                    && passwordSalt == expected.passwordSalt()
+                    && passwordHash == expected.passwordHash();
+        }
+    }
+
+    static boolean matchesSnapshot(AuthSnapshot snapshot, String password) {
+        if (snapshot == null || !snapshot.privateRoom()
+                || password == null || password.length() < 8 || password.length() > 128
+                || snapshot.passwordSalt() == null || snapshot.passwordHash() == null) {
+            return false;
+        }
+        return MessageDigest.isEqual(snapshot.passwordHash(), hashPassword(password, snapshot.passwordSalt()));
+    }
+
+    static PasswordCredentials hashNewPassword(String password) {
+        byte[] salt = new byte[16];
+        RANDOM.nextBytes(salt);
+        return new PasswordCredentials(salt, hashPassword(password, salt));
+    }
+
     public boolean canJoin(String username, String deviceToken, String invite, String password) {
+        AuthSnapshot snapshot;
         synchronized (lock) {
             if (!privateRoom) {
                 return true;
             }
             if (password != null && !password.isEmpty()) {
-                return passwordHash != null && passwordMatches(password);
+                snapshot = new AuthSnapshot(closed, !closed && lifetime != null, privateRoom, passwordSalt, passwordHash);
+            } else {
+                String authorizedToken = authorizedUsers.get(Username.key(username));
+                if (authorizedToken != null && authorizedToken.equals(deviceToken)) {
+                    return true;
+                }
+                return invite != null && inviteTokens.contains(invite);
             }
-            String authorizedToken = authorizedUsers.get(Username.key(username));
-            if (authorizedToken != null && authorizedToken.equals(deviceToken)) {
-                return true;
-            }
-            return invite != null && inviteTokens.contains(invite);
         }
+        return matchesSnapshot(snapshot, password);
     }
 
     public boolean hasInvite(String invite) {
@@ -453,6 +547,7 @@ public final class Room {
                     }
                     creator = newOwner;
                 }
+                scheduleIdleTaskIfEmptyLocked();
             }
         }
         if (wipe) {
@@ -509,9 +604,38 @@ public final class Room {
             expiryTask.cancel(false);
             expiryTask = null;
         }
+        cancelIdleTaskLocked();
         if (onClosed != null) {
             onClosed.accept(this);
         }
+    }
+
+    private void cancelIdleTaskLocked() {
+        if (idleTask != null) {
+            idleTask.cancel(false);
+            idleTask = null;
+        }
+    }
+
+    private void scheduleIdleTaskIfEmptyLocked() {
+        if (closed || lifetime == null || "last".equals(lifetime) || idleEmptyMs <= 0) {
+            return;
+        }
+        if (registry.usernames().isEmpty() && idleTask == null) {
+            idleTask = scheduler.schedule(this::endIfIdle, idleEmptyMs, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void endIfIdle() {
+        synchronized (lock) {
+            idleTask = null;
+            if (closed || lifetime == null || !registry.usernames().isEmpty()) {
+                return;
+            }
+            closeLocked();
+        }
+        history.clear();
+        registry.clear();
     }
 
     private static String normalizeLifetime(String raw) {
@@ -556,14 +680,6 @@ public final class Room {
         passwordSalt = new byte[16];
         RANDOM.nextBytes(passwordSalt);
         passwordHash = hashPassword(password, passwordSalt);
-    }
-
-    private boolean passwordMatches(String password) {
-        if (password == null || password.length() < 8 || password.length() > 128
-                || passwordSalt == null || passwordHash == null) {
-            return false;
-        }
-        return MessageDigest.isEqual(passwordHash, hashPassword(password, passwordSalt));
     }
 
     private static byte[] hashPassword(String password, byte[] salt) {

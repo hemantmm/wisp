@@ -11,6 +11,10 @@ final class MessageGuard {
     static final int HISTORY_LIMIT = 200;
     private static final int RATE_COUNT = 8;
     private static final long RATE_WINDOW_MS = 5_000;
+    private static final int JOIN_RATE_COUNT = 15;
+    private static final long JOIN_RATE_WINDOW_MS = 10_000;
+    private static final int ROOM_CREATE_COUNT = 5;
+    private static final long ROOM_CREATE_WINDOW_MS = 60_000;
     private static final int FREE_AUTH_ATTEMPTS = 3;
     private static final long BASE_AUTH_BACKOFF_MS = 2_000;
     private static final long MAX_AUTH_BACKOFF_MS = 60_000;
@@ -25,6 +29,8 @@ final class MessageGuard {
 
     private final LongSupplier clock;
     private final ConcurrentHashMap<Object, Deque<Long>> hits = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Object, Deque<Long>> joinHits = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Object, Deque<Long>> roomCreateHits = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Object, Long> typing = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AuthState> authFailures = new ConcurrentHashMap<>();
 
@@ -45,30 +51,61 @@ final class MessageGuard {
     }
 
     boolean tooFast(Object key) {
+        return rateLimited(hits, key, RATE_COUNT, RATE_WINDOW_MS, true);
+    }
+
+    boolean joinTooFast(String clientIp) {
+        if (clientIp == null || clientIp.isBlank() || "unknown".equals(clientIp)) {
+            return false;
+        }
+        return rateLimited(joinHits, clientIp, JOIN_RATE_COUNT, JOIN_RATE_WINDOW_MS, true);
+    }
+
+    boolean isRoomCreateLimited(String clientIp) {
+        if (clientIp == null || clientIp.isBlank() || "unknown".equals(clientIp)) {
+            return false;
+        }
+        return rateLimited(roomCreateHits, clientIp, ROOM_CREATE_COUNT, ROOM_CREATE_WINDOW_MS, false);
+    }
+
+    boolean roomCreateTooFast(String clientIp) {
+        if (clientIp == null || clientIp.isBlank() || "unknown".equals(clientIp)) {
+            return false;
+        }
+        return rateLimited(roomCreateHits, clientIp, ROOM_CREATE_COUNT, ROOM_CREATE_WINDOW_MS, true);
+    }
+
+    private boolean rateLimited(ConcurrentHashMap<Object, Deque<Long>> bucket, Object key, int limit,
+                                long windowMs, boolean record) {
         if (key == null) {
             return true;
         }
         long now = clock.getAsLong();
-        if (hits.size() > MAX_TRACKED_KEYS) {
-            hits.entrySet().removeIf(entry -> {
+        if (bucket.size() > MAX_TRACKED_KEYS) {
+            bucket.entrySet().removeIf(entry -> {
                 synchronized (entry.getValue()) {
                     Deque<Long> q = entry.getValue();
-                    while (!q.isEmpty() && now - q.peekFirst() > RATE_WINDOW_MS) {
+                    while (!q.isEmpty() && now - q.peekFirst() > windowMs) {
                         q.removeFirst();
                     }
                     return q.isEmpty();
                 }
             });
         }
-        Deque<Long> times = hits.computeIfAbsent(key, ignored -> new ArrayDeque<>());
+        Deque<Long> times = record ? bucket.computeIfAbsent(key, ignored -> new ArrayDeque<>()) : bucket.get(key);
+        if (times == null) {
+            return false;
+        }
         synchronized (times) {
-            while (!times.isEmpty() && now - times.peekFirst() > RATE_WINDOW_MS) {
+            while (!times.isEmpty() && now - times.peekFirst() > windowMs) {
                 times.removeFirst();
             }
-            if (times.size() >= RATE_COUNT) {
+            if (times.size() >= limit) {
                 return true;
             }
-            times.addLast(now);
+            if (record) {
+                times.addLast(now);
+            }
             return false;
         }
     }

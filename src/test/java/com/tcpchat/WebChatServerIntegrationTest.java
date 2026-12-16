@@ -655,6 +655,41 @@ class WebChatServerIntegrationTest {
         }
     }
 
+    @Test
+    void roomCapAndIpJoinLimitBlockResourceExhaustion() throws Exception {
+        WebChatServer cappedServer = new WebChatServer(
+                new MessageGuard(),
+                new LinkPreviews(),
+                TrustedProxy.disabled(),
+                1,
+                Room.DEFAULT_IDLE_EMPTY_MS);
+        cappedServer.start(0);
+        URI cappedWs = URI.create("ws://localhost:" + cappedServer.port() + "/ws");
+        try (TestClient first = connectClient(cappedWs, Map.of());
+             TestClient second = connectClient(cappedWs, Map.of())) {
+            first.send(Map.of(
+                    "type", "join",
+                    "room", "only-room",
+                    "username", "alice",
+                    "token", "token-alice-1234",
+                    "lifetime", "24h"
+            ));
+            first.awaitType("welcome");
+
+            second.send(Map.of(
+                    "type", "join",
+                    "room", "overflow-room",
+                    "username", "bob",
+                    "token", "token-bob-123456",
+                    "lifetime", "24h"
+            ));
+            Map<String, Object> capErr = second.awaitType("error");
+            assertEquals("Too many active rooms right now. Try again later.", capErr.get("text"));
+        } finally {
+            cappedServer.stop();
+        }
+    }
+
     private TestClient connectClient() {
         return connectClient(wsUri, Map.of());
     }

@@ -674,4 +674,62 @@ class RoomTest {
             scheduler.shutdownNow();
         }
     }
+
+    @Test
+    void roomManagerEnforcesMaxRoomsCapAndReclaimsClosedSlots() {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            RoomManager manager = new RoomManager(scheduler, null, 2, Room.DEFAULT_IDLE_EMPTY_MS);
+            Room first = manager.getOrCreate("one");
+            Room second = manager.getOrCreate("two");
+            assertNotNull(first);
+            assertNotNull(second);
+            assertTrue(first.open("alice", "1h"));
+            assertTrue(second.open("bob", "1h"));
+
+            // Existing rooms stay reachable while new rooms beyond cap are rejected
+            assertEquals(first, manager.getOrCreate("one"));
+            assertNull(manager.getOrCreate("three"));
+
+            first.endRoom(false);
+            Room third = manager.getOrCreate("three");
+            assertNotNull(third);
+            assertTrue(third.open("carol", "1h"));
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void idleEmptyTimedRoomClosesAfterTtlUnlessReoccupied() throws Exception {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            CountDownLatch closed = new CountDownLatch(1);
+            Room idleRoom = new Room("idle-check", scheduler, r -> closed.countDown(), 60L);
+            ChatConnection conn = payload -> {};
+            assertEquals(ClientRegistry.Claim.NEW, idleRoom.registry().claim("alice", "token-alice-1234", conn));
+            assertTrue(idleRoom.open("alice", "24h"));
+
+            // Leaving schedules idle reaping, but room stays briefly open for quick rejoins
+            idleRoom.leaveNow("alice", conn);
+            assertTrue(idleRoom.isOpen());
+            assertTrue(closed.await(2, TimeUnit.SECONDS));
+            assertTrue(idleRoom.isClosed());
+            assertFalse(idleRoom.isOpen());
+
+            // Reoccupying before the idle deadline cancels closure
+            CountDownLatch stayedOpenClosed = new CountDownLatch(1);
+            Room activeRoom = new Room("rejoin-check", scheduler, r -> stayedOpenClosed.countDown(), 120L);
+            ChatConnection bobConn = payload -> {};
+            assertEquals(ClientRegistry.Claim.NEW, activeRoom.registry().claim("bob", "token-bob-123456", bobConn));
+            assertTrue(activeRoom.open("bob", "24h"));
+            activeRoom.leaveNow("bob", bobConn);
+            assertEquals(ClientRegistry.Claim.NEW, activeRoom.registry().claim("bob", "token-bob-123456", bobConn));
+            activeRoom.markOccupied();
+            assertFalse(stayedOpenClosed.await(220, TimeUnit.MILLISECONDS));
+            assertTrue(activeRoom.isOpen());
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
 }

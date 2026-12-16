@@ -14,10 +14,15 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -35,7 +40,19 @@ public final class WebChatServer {
         thread.setDaemon(true);
         return thread;
     });
-    private final RoomManager roomManager = new RoomManager(departures, this::scheduleRoomsBroadcast);
+    private final ExecutorService authExecutor = new ThreadPoolExecutor(
+            2,
+            Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors())),
+            30L,
+            TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(32),
+            task -> {
+                Thread thread = new Thread(task, "auth-hasher");
+                thread.setDaemon(true);
+                return thread;
+            },
+            new ThreadPoolExecutor.AbortPolicy());
+    private final RoomManager roomManager;
     private final MessageGuard guard;
     private final LinkPreviews linkPreviews;
     private final TrustedProxy trustedProxy;
@@ -44,6 +61,7 @@ public final class WebChatServer {
     private final ConcurrentHashMap<WsContext, Object> writeLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<WsContext, String> replacedContexts = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Room> pendingRoomSeq = new ConcurrentHashMap<>();
+    private final Set<WsContext> pendingAuth = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean roomsBroadcastPending = new AtomicBoolean(false);
     private final AtomicBoolean roomSeqBroadcastPending = new AtomicBoolean(false);
     private volatile Javalin app;
@@ -57,9 +75,15 @@ public final class WebChatServer {
     }
 
     WebChatServer(MessageGuard guard, LinkPreviews linkPreviews, TrustedProxy trustedProxy) {
+        this(guard, linkPreviews, trustedProxy, RoomManager.DEFAULT_MAX_ROOMS, Room.DEFAULT_IDLE_EMPTY_MS);
+    }
+
+    WebChatServer(MessageGuard guard, LinkPreviews linkPreviews, TrustedProxy trustedProxy,
+                  int maxRooms, long idleEmptyMs) {
         this.guard = guard;
         this.linkPreviews = linkPreviews;
         this.trustedProxy = trustedProxy != null ? trustedProxy : TrustedProxy.disabled();
+        this.roomManager = new RoomManager(departures, this::scheduleRoomsBroadcast, maxRooms, idleEmptyMs);
     }
 
     public static void main(String[] args) {
@@ -137,6 +161,7 @@ public final class WebChatServer {
         }
         departures.shutdownNow();
         roomUpdates.shutdownNow();
+        authExecutor.shutdownNow();
         linkPreviews.close();
     }
 
@@ -163,15 +188,7 @@ public final class WebChatServer {
 
         if (session == null) {
             if ("join".equals(type)) {
-                if (guard.tooFast(ctx)) {
-                    send(ctx, error("You're sending too fast. Wait a moment."));
-                    return;
-                }
-                replacedContexts.remove(ctx);
-                join(ctx, stringify(incoming.get("room")), stringify(incoming.get("username")),
-                        stringify(incoming.get("token")), stringify(incoming.get("lifetime")),
-                        Boolean.TRUE.equals(incoming.get("privateRoom")), stringify(incoming.get("password")),
-                        stringify(incoming.get("invite")), stringify(incoming.get("access")));
+                dispatchJoin(ctx, incoming, true);
             } else {
                 String replacedRoom = replacedContexts.get(ctx);
                 if (replacedRoom != null) {
@@ -184,14 +201,7 @@ public final class WebChatServer {
         }
 
         if ("join".equals(type)) {
-            if (guard.tooFast(ctx)) {
-                send(ctx, error("You're sending too fast. Wait a moment."));
-                return;
-            }
-            join(ctx, stringify(incoming.get("room")), stringify(incoming.get("username")),
-                    stringify(incoming.get("token")), stringify(incoming.get("lifetime")),
-                    Boolean.TRUE.equals(incoming.get("privateRoom")), stringify(incoming.get("password")),
-                    stringify(incoming.get("invite")), stringify(incoming.get("access")));
+            dispatchJoin(ctx, incoming, false);
             return;
         }
 
@@ -223,6 +233,55 @@ public final class WebChatServer {
         }
     }
 
+    private void dispatchJoin(WsContext ctx, Map<String, Object> incoming, boolean unjoined) {
+        if (guard.tooFast(ctx) || guard.joinTooFast(clientAddress(ctx))) {
+            send(ctx, error("You're sending too fast. Wait a moment."));
+            return;
+        }
+        if (unjoined) {
+            replacedContexts.remove(ctx);
+        }
+        String rawRoom = stringify(incoming.get("room"));
+        String username = stringify(incoming.get("username"));
+        String token = stringify(incoming.get("token"));
+        String lifetime = stringify(incoming.get("lifetime"));
+        boolean privateRoom = Boolean.TRUE.equals(incoming.get("privateRoom"));
+        String password = stringify(incoming.get("password"));
+        String invite = stringify(incoming.get("invite"));
+        String access = stringify(incoming.get("access"));
+        if (hasText(password) || hasText(access)) {
+            submitAuthTask(ctx, () -> join(ctx, rawRoom, username, token, lifetime,
+                    privateRoom, password, invite, access));
+            return;
+        }
+        if (pendingAuth.contains(ctx)) {
+            send(ctx, error("Authentication already in progress."));
+            return;
+        }
+        join(ctx, rawRoom, username, token, lifetime, privateRoom, password, invite, access);
+    }
+
+    private void submitAuthTask(WsContext ctx, Runnable task) {
+        if (!pendingAuth.add(ctx)) {
+            send(ctx, error("Authentication already in progress."));
+            return;
+        }
+        try {
+            authExecutor.execute(() -> {
+                try {
+                    if (ctx.session.isOpen()) {
+                        task.run();
+                    }
+                } finally {
+                    pendingAuth.remove(ctx);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            pendingAuth.remove(ctx);
+            send(ctx, error("Server is busy. Try again in a moment."));
+        }
+    }
+
     private void join(WsContext ctx, String rawRoom, String name, String token, String requestedLifetime,
                       boolean privateRoom, String password, String invite, String access) {
         String username = name == null ? "" : name.trim();
@@ -248,54 +307,109 @@ public final class WebChatServer {
         boolean hasPassword = hasText(password);
         boolean hasInvite = hasText(invite);
         boolean hasAccess = hasText(access);
+        if (!hasPassword && (hasInvite || hasAccess) && roomManager.get(normalizedRoom) == null) {
+            send(ctx, error("This invite link is no longer valid."));
+            return;
+        }
+
+        String clientIp = clientAddress(ctx);
         while (true) {
             Room targetRoom = roomManager.getOrCreate(normalizedRoom);
             if (targetRoom == null) {
-                send(ctx, error("Invalid room name."));
+                send(ctx, error("Too many active rooms right now. Try again later."));
                 return;
             }
+            Room.AuthSnapshot authState = targetRoom.authSnapshot();
+            if (authState.closed() || roomManager.get(normalizedRoom) != targetRoom) {
+                continue;
+            }
+            if (!authState.open() && !hasPassword && (hasInvite || hasAccess)) {
+                roomManager.removeIfUnopened(targetRoom);
+                send(ctx, error("This invite link is no longer valid."));
+                return;
+            }
+            String effectivePassword = null;
+            String effectiveInvite = null;
+            if (hasPassword) {
+                effectivePassword = password;
+            } else if (hasInvite) {
+                effectiveInvite = invite;
+            } else if (hasAccess) {
+                if (targetRoom.hasInvite(access)) {
+                    effectiveInvite = access;
+                } else {
+                    effectivePassword = access;
+                }
+            }
+
+            String authKey = clientIp + ":" + targetRoom.name();
+            boolean passwordVerified = false;
+            Room.PasswordCredentials precomputed = null;
+            if (authState.open() && authState.privateRoom()) {
+                long retryAfter = guard.authRetryAfterSeconds(authKey);
+                if (retryAfter > 0) {
+                    send(ctx, error("Too many failed attempts. Try again in " + retryAfter + "s."));
+                    return;
+                }
+                if (hasText(effectivePassword)) {
+                    if (!Room.matchesSnapshot(authState, effectivePassword)) {
+                        long lockedFor = guard.recordAuthFailure(authKey);
+                        send(ctx, error(lockedFor > 0
+                                ? "Too many failed attempts. Try again in " + lockedFor + "s."
+                                : "This room is private. Join with a valid invite link or room password."));
+                        return;
+                    }
+                    passwordVerified = true;
+                }
+            } else if (!authState.open() && privateRoom && hasText(effectivePassword)) {
+                if (effectivePassword.length() < 8 || effectivePassword.length() > 128) {
+                    roomManager.removeIfUnopened(targetRoom);
+                    send(ctx, error("Room passwords must be 8–128 characters."));
+                    return;
+                }
+                if (guard.isRoomCreateLimited(clientIp)) {
+                    roomManager.removeIfUnopened(targetRoom);
+                    send(ctx, error("You're creating rooms too fast. Wait a moment."));
+                    return;
+                }
+                precomputed = Room.hashNewPassword(effectivePassword);
+            }
+
             JoinOutcome outcome;
             synchronized (targetRoom.lock()) {
                 if (targetRoom.isClosed() || roomManager.get(normalizedRoom) != targetRoom) {
                     continue;
                 }
-                if (!targetRoom.isOpen() && !hasPassword && (hasInvite || hasAccess)) {
-                    send(ctx, error("This invite link is no longer valid."));
+                if (!targetRoom.matchesAuthSnapshot(authState)) {
+                    continue;
+                }
+                if (!ctx.session.isOpen()) {
+                    roomManager.removeIfUnopened(targetRoom);
                     return;
                 }
-                String effectivePassword = null;
-                String effectiveInvite = null;
-                if (hasPassword) {
-                    effectivePassword = password;
-                } else if (hasInvite) {
-                    effectiveInvite = invite;
-                } else if (hasAccess) {
-                    if (targetRoom.hasInvite(access)) {
-                        effectiveInvite = access;
-                    } else {
-                        effectivePassword = access;
-                    }
+                if (!targetRoom.isOpen() && guard.roomCreateTooFast(clientIp)) {
+                    roomManager.removeIfUnopened(targetRoom);
+                    send(ctx, error("You're creating rooms too fast. Wait a moment."));
+                    return;
                 }
                 outcome = joinRoomLocked(ctx, targetRoom, username, token, requestedLifetime, privateRoom,
-                        effectivePassword, effectiveInvite);
+                        effectivePassword, effectiveInvite, passwordVerified, precomputed, authKey);
+                if (outcome == null) {
+                    roomManager.removeIfUnopened(targetRoom);
+                    return;
+                }
             }
-            if (outcome != null) {
-                finishJoin(ctx, outcome);
-            }
+            finishJoin(ctx, outcome);
             return;
         }
     }
 
     private JoinOutcome joinRoomLocked(WsContext ctx, Room targetRoom, String username, String token,
-                                       String requestedLifetime, boolean privateRoom, String password, String invite) {
-        String authKey = clientAddress(ctx) + ":" + targetRoom.name();
+                                       String requestedLifetime, boolean privateRoom, String password,
+                                       String invite, boolean passwordVerified,
+                                       Room.PasswordCredentials precomputed, String authKey) {
         if (targetRoom.isOpen() && targetRoom.isPrivate()) {
-            long retryAfter = guard.authRetryAfterSeconds(authKey);
-            if (retryAfter > 0) {
-                send(ctx, error("Too many failed attempts. Try again in " + retryAfter + "s."));
-                return null;
-            }
-            if (!targetRoom.canJoin(username, token, invite, password)) {
+            if (!passwordVerified && !targetRoom.canJoin(username, token, invite, null)) {
                 long lockedFor = guard.recordAuthFailure(authKey);
                 send(ctx, error(lockedFor > 0
                         ? "Too many failed attempts. Try again in " + lockedFor + "s."
@@ -324,11 +438,12 @@ public final class WebChatServer {
         boolean reconnect = claim == ClientRegistry.Claim.RECLAIM;
         String displayName = targetRoom.registry().displayName(username);
 
-        if (!targetRoom.open(displayName, requestedLifetime, privateRoom, password)) {
+        if (!targetRoom.openWithCredentials(displayName, requestedLifetime, privateRoom, password, precomputed)) {
             targetRoom.registry().release(displayName, connection);
             send(ctx, error("Pick 1 hour, 24 hours, or when the last person leaves."));
             return null;
         }
+        targetRoom.markOccupied();
         targetRoom.authorize(displayName);
         targetRoom.claimOwnerIfVacant(displayName);
 
@@ -719,8 +834,24 @@ public final class WebChatServer {
         }
         boolean makePrivate = Boolean.TRUE.equals(incoming.get("private"));
         String password = incoming.containsKey("password") ? stringify(incoming.get("password")) : null;
-        if (!room.configurePrivacy(username, makePrivate, password)) {
-            send(ctx, error("Room passwords must be 8–128 characters."));
+        if (makePrivate && hasText(password)) {
+            if (password.length() < 8 || password.length() > 128) {
+                send(ctx, error("Room passwords must be 8–128 characters."));
+                return;
+            }
+            submitAuthTask(ctx, () -> applyPrivacyChange(
+                    ctx, room, username, true, password, Room.hashNewPassword(password)));
+            return;
+        }
+        applyPrivacyChange(ctx, room, username, makePrivate, password, null);
+    }
+
+    private void applyPrivacyChange(WsContext ctx, Room room, String username, boolean makePrivate,
+                                    String password, Room.PasswordCredentials precomputed) {
+        if (!room.configurePrivacyWithCredentials(username, makePrivate, password, precomputed)) {
+            send(ctx, error(room.isOwner(username)
+                    ? "Room passwords must be 8–128 characters."
+                    : "Only the room owner can change room privacy."));
             return;
         }
         Map<String, Object> changed = new LinkedHashMap<>();
@@ -816,6 +947,7 @@ public final class WebChatServer {
         }
         replacedContexts.remove(ctx);
         writeLocks.remove(ctx);
+        pendingAuth.remove(ctx);
         guard.forget(ctx);
     }
 
@@ -823,6 +955,7 @@ public final class WebChatServer {
         Session session = sessions.remove(ctx);
         replacedContexts.remove(ctx);
         writeLocks.remove(ctx);
+        pendingAuth.remove(ctx);
         guard.forget(ctx);
         if (session != null) {
             boolean wasPrivate = session.room().isPrivate();

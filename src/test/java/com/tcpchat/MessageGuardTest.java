@@ -77,4 +77,33 @@ class MessageGuardTest {
         now.addAndGet(5_001L);
         assertFalse(guard.tooFast("alice"));
     }
+
+    @Test
+    void ipJoinAndRoomCreationLimitsEnforceWindows() {
+        AtomicLong now = new AtomicLong(20_000L);
+        MessageGuard guard = new MessageGuard(now::get);
+        String ip = "198.51.100.10";
+
+        assertFalse(guard.joinTooFast(null));
+        assertFalse(guard.joinTooFast("unknown"));
+
+        for (int i = 0; i < 15; i++) {
+            assertFalse(guard.joinTooFast(ip));
+        }
+        assertTrue(guard.joinTooFast(ip));
+
+        now.addAndGet(10_001L);
+        assertFalse(guard.joinTooFast(ip));
+
+        for (int i = 0; i < 5; i++) {
+            assertFalse(guard.isRoomCreateLimited(ip));
+            assertFalse(guard.roomCreateTooFast(ip));
+        }
+        assertTrue(guard.isRoomCreateLimited(ip));
+        assertTrue(guard.roomCreateTooFast(ip));
+
+        now.addAndGet(60_001L);
+        assertFalse(guard.isRoomCreateLimited(ip));
+        assertFalse(guard.roomCreateTooFast(ip));
+    }
 }
