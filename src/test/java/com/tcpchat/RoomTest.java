@@ -12,7 +12,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -577,5 +579,85 @@ class RoomTest {
                 LinkPreviews.extractUrl("(check https://example.com/docs)!"));
         assertEquals("https://example.com/a_(b_(c))",
                 LinkPreviews.extractUrl("Link: https://example.com/a_(b_(c)),"));
+    }
+
+    @Test
+    void closedRoomCannotBeReopened() {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            RoomManager manager = new RoomManager(scheduler);
+            Room timed = manager.getOrCreate("timed");
+            assertTrue(timed.open("alice", "1h"));
+            assertFalse(timed.isClosed());
+
+            timed.endRoom(false);
+            assertTrue(timed.isClosed());
+            assertFalse(timed.isOpen());
+            assertNull(manager.get("timed"));
+            assertFalse(timed.open("bob", "1h"));
+            assertFalse(timed.isOpen());
+
+            Room ephemeral = manager.getOrCreate("ephemeral");
+            ChatConnection conn = payload -> {};
+            assertEquals(ClientRegistry.Claim.NEW, ephemeral.registry().claim("alice", "token-alice-1234", conn));
+            assertTrue(ephemeral.open("alice", "last"));
+            ephemeral.departIfStill("alice", conn);
+
+            assertTrue(ephemeral.isClosed());
+            assertFalse(ephemeral.isOpen());
+            assertNull(manager.get("ephemeral"));
+            assertFalse(ephemeral.open("bob", "last"));
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void concurrentJoinAndCloseNeverOpensOrphanedRoom() throws Exception {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        ExecutorService workers = Executors.newFixedThreadPool(4);
+        try {
+            RoomManager manager = new RoomManager(scheduler);
+            int rounds = 250;
+            List<Future<Void>> futures = new ArrayList<>();
+            for (int w = 0; w < 4; w++) {
+                final int workerId = w;
+                futures.add(workers.submit(() -> {
+                    ChatConnection conn = payload -> {};
+                    String username = "user_" + workerId;
+                    String token = "token-worker-" + workerId + "-1234";
+                    for (int i = 0; i < rounds; i++) {
+                        Room active;
+                        while (true) {
+                            Room candidate = manager.getOrCreate("contested");
+                            synchronized (candidate.lock()) {
+                                if (candidate.isClosed() || manager.get("contested") != candidate) {
+                                    continue;
+                                }
+                                assertEquals(ClientRegistry.Claim.NEW,
+                                        candidate.registry().claim(username, token, conn));
+                                assertTrue(candidate.open(username, "last"));
+                                assertFalse(candidate.isClosed());
+                                assertEquals(candidate, manager.get("contested"));
+                                active = candidate;
+                                break;
+                            }
+                        }
+                        if ((i + workerId) % 2 == 0) {
+                            active.departIfStill(username, conn);
+                        } else {
+                            active.endRoom(false);
+                        }
+                    }
+                    return null;
+                }));
+            }
+            for (Future<Void> future : futures) {
+                future.get(10, TimeUnit.SECONDS);
+            }
+        } finally {
+            workers.shutdownNow();
+            scheduler.shutdownNow();
+        }
     }
 }

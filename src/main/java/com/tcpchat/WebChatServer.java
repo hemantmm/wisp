@@ -10,6 +10,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -236,71 +237,80 @@ public final class WebChatServer {
             return;
         }
 
-        Room targetRoom = roomManager.getOrCreate(normalizedRoom);
-        if (targetRoom == null) {
-            send(ctx, error("Invalid room name."));
-            return;
-        }
-
         boolean hasPassword = hasText(password);
         boolean hasInvite = hasText(invite);
         boolean hasAccess = hasText(access);
-        synchronized (targetRoom) {
-            if (!targetRoom.isOpen() && !hasPassword && (hasInvite || hasAccess)) {
-                send(ctx, error("This invite link is no longer valid."));
+        while (true) {
+            Room targetRoom = roomManager.getOrCreate(normalizedRoom);
+            if (targetRoom == null) {
+                send(ctx, error("Invalid room name."));
                 return;
             }
-            String effectivePassword = null;
-            String effectiveInvite = null;
-            if (hasPassword) {
-                effectivePassword = password;
-            } else if (hasInvite) {
-                effectiveInvite = invite;
-            } else if (hasAccess) {
-                if (targetRoom.hasInvite(access)) {
-                    effectiveInvite = access;
-                } else {
-                    effectivePassword = access;
+            JoinOutcome outcome;
+            synchronized (targetRoom.lock()) {
+                if (targetRoom.isClosed() || roomManager.get(normalizedRoom) != targetRoom) {
+                    continue;
                 }
+                if (!targetRoom.isOpen() && !hasPassword && (hasInvite || hasAccess)) {
+                    send(ctx, error("This invite link is no longer valid."));
+                    return;
+                }
+                String effectivePassword = null;
+                String effectiveInvite = null;
+                if (hasPassword) {
+                    effectivePassword = password;
+                } else if (hasInvite) {
+                    effectiveInvite = invite;
+                } else if (hasAccess) {
+                    if (targetRoom.hasInvite(access)) {
+                        effectiveInvite = access;
+                    } else {
+                        effectivePassword = access;
+                    }
+                }
+                outcome = joinRoomLocked(ctx, targetRoom, username, token, requestedLifetime, privateRoom,
+                        effectivePassword, effectiveInvite);
             }
-            joinRoom(ctx, targetRoom, username, token, requestedLifetime, privateRoom,
-                    effectivePassword, effectiveInvite);
+            if (outcome != null) {
+                finishJoin(ctx, outcome);
+            }
+            return;
         }
     }
 
-    private void joinRoom(WsContext ctx, Room targetRoom, String username, String token, String requestedLifetime,
-                         boolean privateRoom, String password, String invite) {
+    private JoinOutcome joinRoomLocked(WsContext ctx, Room targetRoom, String username, String token,
+                                       String requestedLifetime, boolean privateRoom, String password, String invite) {
         String authKey = clientAddress(ctx) + ":" + targetRoom.name();
         if (targetRoom.isOpen() && targetRoom.isPrivate()) {
             long retryAfter = guard.authRetryAfterSeconds(authKey);
             if (retryAfter > 0) {
                 send(ctx, error("Too many failed attempts. Try again in " + retryAfter + "s."));
-                return;
+                return null;
             }
             if (!targetRoom.canJoin(username, token, invite, password)) {
                 long lockedFor = guard.recordAuthFailure(authKey);
                 send(ctx, error(lockedFor > 0
                         ? "Too many failed attempts. Try again in " + lockedFor + "s."
                         : "This room is private. Join with a valid invite link or room password."));
-                return;
+                return null;
             }
             guard.clearAuthFailures(authKey);
         }
         if (!targetRoom.isOpen() && privateRoom && password != null && !password.isEmpty()
                 && (password.length() < 8 || password.length() > 128)) {
             send(ctx, error("Room passwords must be 8–128 characters."));
-            return;
+            return null;
         }
 
         ChatConnection connection = payload -> send(ctx, payload);
         ClientRegistry.Claim claim = targetRoom.registry().claim(username, token, connection);
         if (claim == ClientRegistry.Claim.INVALID) {
             send(ctx, error("Use 1–20 letters, digits, or underscores."));
-            return;
+            return null;
         }
         if (claim == ClientRegistry.Claim.TAKEN) {
             send(ctx, error("That username belongs to another device in this room."));
-            return;
+            return null;
         }
 
         boolean reconnect = claim == ClientRegistry.Claim.RECLAIM;
@@ -309,33 +319,40 @@ public final class WebChatServer {
         if (!targetRoom.open(displayName, requestedLifetime, privateRoom, password)) {
             targetRoom.registry().release(displayName, connection);
             send(ctx, error("Pick 1 hour, 24 hours, or when the last person leaves."));
-            return;
+            return null;
         }
         targetRoom.authorize(displayName);
         targetRoom.claimOwnerIfVacant(displayName);
 
         Session existingSession = sessions.get(ctx);
+        Session departedOtherRoomSession = null;
         boolean leftPublicRoom = false;
         if (existingSession != null) {
-            if (existingSession.room() != targetRoom || !Username.same(existingSession.username(), displayName)) {
+            if (existingSession.room() == targetRoom) {
+                if (!Username.same(existingSession.username(), displayName)) {
+                    targetRoom.leaveNow(existingSession.username(), existingSession.connection());
+                }
+            } else {
                 leftPublicRoom = !existingSession.room().isPrivate();
-                existingSession.room().leaveNow(existingSession.username(), existingSession.connection());
+                departedOtherRoomSession = existingSession;
             }
         }
 
+        List<WsContext> replaced = new ArrayList<>();
         sessions.entrySet().removeIf(entry -> {
             boolean sameUser = entry.getValue().room() == targetRoom
                     && Username.same(entry.getValue().username(), displayName)
                     && entry.getKey() != ctx;
             if (sameUser) {
                 replacedContexts.put(entry.getKey(), targetRoom.name());
-                sendAndClose(entry.getKey(), replacedPayload(targetRoom.name()), 1000, "Moved to another tab");
+                replaced.add(entry.getKey());
             }
             return sameUser;
         });
 
         sessions.put(ctx, new Session(targetRoom, displayName, connection));
 
+        Map<String, Object> usersPayload = targetRoom.usersPayload();
         Map<String, Object> welcome = new LinkedHashMap<>();
         welcome.put("type", "welcome");
         welcome.put("room", targetRoom.name());
@@ -343,16 +360,36 @@ public final class WebChatServer {
         welcome.put("reconnected", reconnect);
         welcome.put("history", targetRoom.history().forUser(displayName));
         welcome.putAll(targetRoom.roomFields());
-        welcome.putAll(targetRoom.usersPayload());
+        welcome.putAll(usersPayload);
         welcome.put("type", "welcome");
         welcome.put("role", targetRoom.roleOf(displayName));
-        send(ctx, welcome);
 
-        if (!reconnect) {
-            targetRoom.registry().broadcast(system(displayName + " joined #" + targetRoom.name()));
+        return new JoinOutcome(
+                targetRoom,
+                displayName,
+                reconnect,
+                targetRoom.isPrivate(),
+                leftPublicRoom,
+                departedOtherRoomSession,
+                replaced,
+                welcome,
+                usersPayload);
+    }
+
+    private void finishJoin(WsContext ctx, JoinOutcome outcome) {
+        if (outcome.departedOtherRoomSession() != null) {
+            Session prior = outcome.departedOtherRoomSession();
+            prior.room().leaveNow(prior.username(), prior.connection());
         }
-        targetRoom.registry().broadcast(targetRoom.usersPayload());
-        if (!targetRoom.isPrivate() || leftPublicRoom) {
+        for (WsContext oldCtx : outcome.replaced()) {
+            sendAndClose(oldCtx, replacedPayload(outcome.room().name()), 1000, "Moved to another tab");
+        }
+        send(ctx, outcome.welcome());
+        if (!outcome.reconnected()) {
+            outcome.room().registry().broadcast(system(outcome.displayName() + " joined #" + outcome.room().name()));
+        }
+        outcome.room().registry().broadcast(outcome.usersPayload());
+        if (!outcome.privateRoom() || outcome.leftPublicRoom()) {
             scheduleRoomsBroadcast();
         }
     }
@@ -712,8 +749,8 @@ public final class WebChatServer {
             send(ctx, error("Only the room owner can end this room."));
             return;
         }
-        sessions.entrySet().removeIf(entry -> entry.getValue().room() == room);
         room.endRoom(true, "This room was ended by " + username + ". Every message is gone.");
+        sessions.entrySet().removeIf(entry -> entry.getValue().room() == room);
         scheduleRoomsBroadcast();
     }
 
@@ -823,6 +860,17 @@ public final class WebChatServer {
     }
 
     private record Session(Room room, String username, ChatConnection connection) {}
+
+    private record JoinOutcome(
+            Room room,
+            String displayName,
+            boolean reconnected,
+            boolean privateRoom,
+            boolean leftPublicRoom,
+            Session departedOtherRoomSession,
+            List<WsContext> replaced,
+            Map<String, Object> welcome,
+            Map<String, Object> usersPayload) {}
 
     private void send(WsContext ctx, Map<String, Object> payload) {
         sendAndClose(ctx, payload, -1, null);

@@ -43,6 +43,7 @@ public final class Room {
     private Instant expiresAt;
     private String creator;
     private boolean privateRoom;
+    private boolean closed;
     private byte[] passwordSalt;
     private byte[] passwordHash;
     private ScheduledFuture<?> expiryTask;
@@ -190,9 +191,19 @@ public final class Room {
         return payload;
     }
 
+    Object lock() {
+        return lock;
+    }
+
+    public boolean isClosed() {
+        synchronized (lock) {
+            return closed;
+        }
+    }
+
     public boolean isOpen() {
         synchronized (lock) {
-            return lifetime != null;
+            return !closed && lifetime != null;
         }
     }
 
@@ -202,6 +213,9 @@ public final class Room {
 
     public boolean open(String displayName, String requestedLifetime, boolean privateRoom, String password) {
         synchronized (lock) {
+            if (closed) {
+                return false;
+            }
             if (lifetime != null) {
                 return true;
             }
@@ -402,14 +416,16 @@ public final class Room {
     }
 
     private void depart(String username, ChatConnection connection, boolean explicitLeave) {
-        if (!registry.release(username, connection)) {
-            return;
-        }
         boolean wipe;
         String newOwner = null;
         synchronized (lock) {
+            if (!registry.release(username, connection)) {
+                return;
+            }
             wipe = "last".equals(lifetime) && registry.usernames().isEmpty();
-            if (!wipe) {
+            if (wipe) {
+                closeLocked();
+            } else {
                 String key = Username.key(username);
                 moderators.remove(key);
                 if (explicitLeave) {
@@ -431,7 +447,8 @@ public final class Room {
             }
         }
         if (wipe) {
-            endRoom(false);
+            history.clear();
+            registry.clear();
             return;
         }
         registry.broadcast(WebChatServer.system(username + " left #" + name));
@@ -447,23 +464,10 @@ public final class Room {
 
     public void endRoom(boolean tellPeople, String message) {
         synchronized (lock) {
-            if (lifetime == null && expiryTask == null) {
+            if (closed || (lifetime == null && expiryTask == null)) {
                 return;
             }
-            lifetime = null;
-            expiresAt = null;
-            creator = null;
-            privateRoom = false;
-            passwordSalt = null;
-            passwordHash = null;
-            moderators.clear();
-            mutedUsers.clear();
-            authorizedUsers.clear();
-            inviteTokens.clear();
-            if (expiryTask != null) {
-                expiryTask.cancel(false);
-                expiryTask = null;
-            }
+            closeLocked();
         }
 
         if (tellPeople) {
@@ -478,7 +482,24 @@ public final class Room {
 
         history.clear();
         registry.clear();
+    }
 
+    private void closeLocked() {
+        closed = true;
+        lifetime = null;
+        expiresAt = null;
+        creator = null;
+        privateRoom = false;
+        passwordSalt = null;
+        passwordHash = null;
+        moderators.clear();
+        mutedUsers.clear();
+        authorizedUsers.clear();
+        inviteTokens.clear();
+        if (expiryTask != null) {
+            expiryTask.cancel(false);
+            expiryTask = null;
+        }
         if (onClosed != null) {
             onClosed.accept(this);
         }
