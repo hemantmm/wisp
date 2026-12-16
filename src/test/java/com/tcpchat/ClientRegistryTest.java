@@ -8,6 +8,8 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ClientRegistryTest {
@@ -42,15 +44,19 @@ class ClientRegistryTest {
         ChatConnection replacement = payload -> {};
 
         assertEquals(ClientRegistry.Claim.NEW, registry.claim("alice", "token-alice-123", first));
+        assertSame(first, registry.connectionOf("ALICE"));
         assertEquals(ClientRegistry.Claim.RECLAIM, registry.claim("alice", "token-alice-123", replacement));
+        assertSame(replacement, registry.connectionOf("alice"));
 
         // Stale connection from replaced tab must not disconnect or release the active connection
         assertFalse(registry.disconnect("alice", first));
         assertFalse(registry.release("alice", first));
         assertTrue(registry.isOnline("alice"));
+        assertSame(replacement, registry.connectionOf("alice"));
 
         // Disconnect marks user offline while keeping identity known for reclaim
         assertTrue(registry.disconnect("alice", replacement));
+        assertNull(registry.connectionOf("alice"));
         assertFalse(registry.isOnline("alice"));
         assertTrue(registry.isKnown("alice"));
         assertTrue(registry.usernames().isEmpty());
@@ -59,6 +65,8 @@ class ClientRegistryTest {
         // Release removes identity completely so another device can claim the name
         assertEquals(ClientRegistry.Claim.RECLAIM, registry.claim("alice", "token-alice-123", replacement));
         assertTrue(registry.release("alice", replacement));
+        assertNull(registry.connectionOf("alice"));
+        assertNull(registry.connectionOf("bad name"));
         assertFalse(registry.isKnown("alice"));
         assertEquals(ClientRegistry.Claim.NEW, registry.claim("alice", "token-new-9999", first));
     }

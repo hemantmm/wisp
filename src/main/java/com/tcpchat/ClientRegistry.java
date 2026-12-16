@@ -83,6 +83,14 @@ final class ClientRegistry {
         return identity != null && identity.connection != null;
     }
 
+    synchronized ChatConnection connectionOf(String username) {
+        if (!Username.isValid(username)) {
+            return null;
+        }
+        Identity identity = identities.get(Username.key(username));
+        return identity == null ? null : identity.connection;
+    }
+
     List<String> knownUsernames() {
         return identities.values().stream()
                 .map(identity -> identity.displayName)

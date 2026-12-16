@@ -258,6 +258,13 @@ class WebChatServerIntegrationTest {
             troublemaker.send(Map.of("type", "chat", "text", "Can I talk?"));
             Map<String, Object> muteErr = troublemaker.awaitType("error");
             assertEquals("You are muted in this room.", muteErr.get("text"));
+
+            // Disconnecting abruptly starts 8s grace window; kick must still succeed immediately
+            troublemaker.close();
+            owner.send(Map.of("type", "kick", "to", "troll"));
+            Map<String, Object> kickedNotice = owner.await(m ->
+                    "system".equals(m.get("type")) && String.valueOf(m.get("text")).contains("troll was removed"));
+            assertNotNull(kickedNotice);
         }
     }
 
@@ -407,6 +414,20 @@ class WebChatServerIntegrationTest {
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(200, statusResp.statusCode());
             assertTrue(statusResp.body().contains("\"open\":false"));
+
+            // Session was cleared so chat requires rejoining, and the same socket can join a new room
+            guest.send(Map.of("type", "chat", "text", "Still there?"));
+            Map<String, Object> joinFirstErr = guest.awaitType("error");
+            assertEquals("Join with a username first.", joinFirstErr.get("text"));
+
+            guest.send(Map.of(
+                    "type", "join",
+                    "room", "next-hub",
+                    "username", "bob",
+                    "token", "token-bob-123456",
+                    "lifetime", "1h"
+            ));
+            assertEquals("next-hub", guest.awaitType("welcome").get("room"));
         }
     }
 

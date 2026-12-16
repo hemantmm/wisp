@@ -83,7 +83,7 @@ public final class WebChatServer {
         this.guard = guard;
         this.linkPreviews = linkPreviews;
         this.trustedProxy = trustedProxy != null ? trustedProxy : TrustedProxy.disabled();
-        this.roomManager = new RoomManager(departures, this::scheduleRoomsBroadcast, maxRooms, idleEmptyMs);
+        this.roomManager = new RoomManager(departures, this::onRoomsChanged, maxRooms, idleEmptyMs);
     }
 
     public static void main(String[] args) {
@@ -722,24 +722,34 @@ public final class WebChatServer {
         if (target == null) {
             return;
         }
-        Map.Entry<WsContext, Session> targetSession = sessions.entrySet().stream()
-                .filter(entry -> entry.getValue().room() == room
-                        && Username.same(entry.getValue().username(), target))
-                .findFirst().orElse(null);
-        if (targetSession == null || !sessions.remove(targetSession.getKey(), targetSession.getValue())) {
-            send(ctx, error("That user is no longer in this room."));
-            return;
-        }
-        if (!room.onKicked(target, targetSession.getValue().connection())) {
-            send(ctx, error("That user is no longer in this room."));
-            return;
+        Map.Entry<WsContext, Session> targetSession;
+        synchronized (room.lock()) {
+            targetSession = sessions.entrySet().stream()
+                    .filter(entry -> entry.getValue().room() == room
+                            && Username.same(entry.getValue().username(), target))
+                    .findFirst().orElse(null);
+            if (targetSession != null) {
+                if (!sessions.remove(targetSession.getKey(), targetSession.getValue())
+                        || !room.onKicked(target, targetSession.getValue().connection())) {
+                    send(ctx, error("That user is no longer in this room."));
+                    return;
+                }
+            } else {
+                ChatConnection graceConnection = room.registry().connectionOf(target);
+                if (graceConnection == null || !room.onKicked(target, graceConnection)) {
+                    send(ctx, error("That user is no longer in this room."));
+                    return;
+                }
+            }
         }
 
-        send(targetSession.getKey(), Map.of(
-                "type", "kicked",
-                "room", room.name(),
-                "text", "You were removed from #" + room.name() + " by " + actor + ". You may rejoin."));
-        guard.forget(targetSession.getKey());
+        if (targetSession != null) {
+            send(targetSession.getKey(), Map.of(
+                    "type", "kicked",
+                    "room", room.name(),
+                    "text", "You were removed from #" + room.name() + " by " + actor + ". You may rejoin."));
+            guard.forget(targetSession.getKey());
+        }
         room.registry().broadcast(system(target + " was removed from the room by " + actor + "."));
         room.registry().broadcast(room.usersPayload());
         if (!room.isPrivate()) {
@@ -889,7 +899,7 @@ public final class WebChatServer {
             return;
         }
         room.endRoom(true, "This room was ended by " + username + ". Every message is gone.");
-        sessions.entrySet().removeIf(entry -> entry.getValue().room() == room);
+        cleanupClosedRoomSessions(room);
         scheduleRoomsBroadcast();
     }
 
@@ -934,6 +944,47 @@ public final class WebChatServer {
         room.registry().broadcast(payload);
     }
 
+    private void onRoomsChanged() {
+        cleanupClosedRoomSessions(null);
+        scheduleRoomsBroadcast();
+    }
+
+    private void cleanupClosedRoomSessions(Room closedRoom) {
+        sessions.entrySet().removeIf(entry -> {
+            Room entryRoom = entry.getValue().room();
+            boolean match = closedRoom != null ? entryRoom == closedRoom : entryRoom.isClosed();
+            if (match) {
+                WsContext ctx = entry.getKey();
+                if (!ctx.session.isOpen()) {
+                    cleanupContext(ctx);
+                }
+            }
+            return match;
+        });
+        pruneClosedContexts();
+    }
+
+    private void cleanupContext(WsContext ctx) {
+        replacedContexts.remove(ctx);
+        writeLocks.remove(ctx);
+        pendingAuth.remove(ctx);
+        guard.forget(ctx);
+    }
+
+    private void pruneClosedContexts() {
+        for (WsContext ctx : writeLocks.keySet()) {
+            if (!ctx.session.isOpen()) {
+                sessions.remove(ctx);
+                cleanupContext(ctx);
+            }
+        }
+        for (WsContext ctx : replacedContexts.keySet()) {
+            if (!ctx.session.isOpen()) {
+                cleanupContext(ctx);
+            }
+        }
+    }
+
     private void leave(WsContext ctx) {
         Session session = sessions.remove(ctx);
         if (session != null) {
@@ -945,18 +996,12 @@ public final class WebChatServer {
                 }
             }, 8, TimeUnit.SECONDS);
         }
-        replacedContexts.remove(ctx);
-        writeLocks.remove(ctx);
-        pendingAuth.remove(ctx);
-        guard.forget(ctx);
+        cleanupContext(ctx);
     }
 
     private void departNow(WsContext ctx) {
         Session session = sessions.remove(ctx);
-        replacedContexts.remove(ctx);
-        writeLocks.remove(ctx);
-        pendingAuth.remove(ctx);
-        guard.forget(ctx);
+        cleanupContext(ctx);
         if (session != null) {
             boolean wasPrivate = session.room().isPrivate();
             session.room().leaveNow(session.username(), session.connection());
@@ -999,6 +1044,9 @@ public final class WebChatServer {
         for (WsContext ctx : writeLocks.keySet()) {
             if (ctx.session.isOpen()) {
                 sendJson(ctx, json, -1, null);
+            } else {
+                sessions.remove(ctx);
+                cleanupContext(ctx);
             }
         }
     }
@@ -1093,6 +1141,9 @@ public final class WebChatServer {
                     ctx.send(json);
                     if (closeCode > 0) {
                         ctx.closeSession(closeCode, closeReason);
+                        writeLocks.remove(ctx);
+                        pendingAuth.remove(ctx);
+                        guard.forget(ctx);
                     }
                 }
             } catch (Exception ignored) {
