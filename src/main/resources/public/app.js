@@ -91,6 +91,8 @@ const NAME_KEY = "wisp.username";
 const TOKEN_KEY = "wisp.token";
 const SOUND_MUTED_KEY = "wisp.soundMuted";
 const NOTIFY_KEY = "wisp.notifications";
+const THEME_KEY = "wisp.theme";
+const THEMES = ["midnight", "aurora", "ember", "daylight"];
 const USERNAME_PATTERN = /^[A-Za-z0-9_]{1,20}$/;
 const ROOM_PATTERN = /^[A-Za-z0-9_-]{1,30}$/;
 const MAX_TEXT = 2000;
@@ -470,16 +472,16 @@ function initial(name) {
 }
 
 const AVATAR_PALETTE = [
-  { bg: "#8c3b2b", fg: "#fde8e1", meta: "#f29b82" },
-  { bg: "#2d5e4f", fg: "#ddf5ec", meta: "#86d8bd" },
-  { bg: "#6d4790", fg: "#efe4fa", meta: "#c8a6ee" },
-  { bg: "#8f5b1e", fg: "#faecd6", meta: "#efc48a" },
-  { bg: "#2c557d", fg: "#dfeefc", meta: "#92c4f5" },
-  { bg: "#874162", fg: "#fae3ee", meta: "#eb9ec2" },
-  { bg: "#4b6327", fg: "#ebf5dc", meta: "#b2d97b" },
-  { bg: "#9c4923", fg: "#fde8dc", meta: "#f5a77f" },
-  { bg: "#27646c", fg: "#dcf5f7", meta: "#82d4de" },
-  { bg: "#704e32", fg: "#f5ebe1", meta: "#d9b491" }
+  { bg: "#4338ca", fg: "#eef2ff", meta: "#a5b4fc", metaLight: "#4338ca" },
+  { bg: "#0f766e", fg: "#ecfdf5", meta: "#5eead4", metaLight: "#0f766e" },
+  { bg: "#7e22ce", fg: "#f3e8ff", meta: "#d8b4fe", metaLight: "#7e22ce" },
+  { bg: "#b45309", fg: "#fef3c7", meta: "#fcd34d", metaLight: "#b45309" },
+  { bg: "#0369a1", fg: "#e0f2fe", meta: "#7dd3fc", metaLight: "#0369a1" },
+  { bg: "#be185d", fg: "#fce7f3", meta: "#f9a8d4", metaLight: "#be185d" },
+  { bg: "#4d7c0f", fg: "#ecfccb", meta: "#bef264", metaLight: "#3f6212" },
+  { bg: "#c2410c", fg: "#ffedd5", meta: "#fdba74", metaLight: "#c2410c" },
+  { bg: "#155e75", fg: "#cffafe", meta: "#67e8f9", metaLight: "#0e7490" },
+  { bg: "#6d28d9", fg: "#ede9fe", meta: "#c4b5fd", metaLight: "#5b21b6" }
 ];
 
 function avatarStyle(name) {
@@ -943,7 +945,14 @@ function renderMessage(data) {
     item.insertBefore(meta, toolbar ? toolbar.nextSibling : item.firstChild);
   }
   if (meta.textContent !== metaText) meta.textContent = metaText;
-  meta.style.color = !isMine && kind !== "pm" && data.from ? avatarStyle(data.from).meta : "";
+  if (!isMine && kind !== "pm" && data.from) {
+    const palette = avatarStyle(data.from);
+    meta.style.setProperty("--sender-dark", palette.meta);
+    meta.style.setProperty("--sender-light", palette.metaLight);
+  } else {
+    meta.style.removeProperty("--sender-dark");
+    meta.style.removeProperty("--sender-light");
+  }
 
   let quote = item.querySelector(":scope > .quote");
   if (data.reply) {
@@ -2936,6 +2945,10 @@ document.addEventListener("keydown", (event) => {
 });
 
 window.addEventListener("storage", (event) => {
+  if (event.key === THEME_KEY) {
+    applyTheme(event.newValue || "midnight", false);
+    return;
+  }
   if (event.key !== NAME_KEY) {
     return;
   }
@@ -3034,7 +3047,27 @@ function updateAlertControls() {
 function toggleSoundMute() {
   soundMuted = !soundMuted;
   localStorage.setItem(SOUND_MUTED_KEY, String(soundMuted));
-  updateAlertControls();
+  function applyTheme(rawTheme, persist = true) {
+  const theme = THEMES.includes(rawTheme) ? rawTheme : "midnight";
+  if (theme === "midnight") {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = theme;
+  }
+  if (persist) {
+    localStorage.setItem(THEME_KEY, theme);
+  }
+  for (const btn of document.querySelectorAll("[data-theme-choice]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.themeChoice === theme));
+  }
+}
+
+for (const btn of document.querySelectorAll("[data-theme-choice]")) {
+  btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
+}
+
+applyTheme(localStorage.getItem(THEME_KEY) || "midnight", false);
+updateAlertControls();
   if (!soundMuted) {
     playChime(false);
     showToast("Notification chime enabled.", "info");
@@ -3054,7 +3087,27 @@ if (notifyToggle) {
     if (notifyEnabled) {
       notifyEnabled = false;
       localStorage.setItem(NOTIFY_KEY, "false");
-      updateAlertControls();
+      function applyTheme(rawTheme, persist = true) {
+  const theme = THEMES.includes(rawTheme) ? rawTheme : "midnight";
+  if (theme === "midnight") {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = theme;
+  }
+  if (persist) {
+    localStorage.setItem(THEME_KEY, theme);
+  }
+  for (const btn of document.querySelectorAll("[data-theme-choice]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.themeChoice === theme));
+  }
+}
+
+for (const btn of document.querySelectorAll("[data-theme-choice]")) {
+  btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
+}
+
+applyTheme(localStorage.getItem(THEME_KEY) || "midnight", false);
+updateAlertControls();
       showToast("Desktop alerts turned off.", "info");
       return;
     }
@@ -3064,7 +3117,27 @@ if (notifyToggle) {
     }
     if (Notification.permission === "denied") {
       showToast("Browser notifications are blocked in site settings.", "error");
-      updateAlertControls();
+      function applyTheme(rawTheme, persist = true) {
+  const theme = THEMES.includes(rawTheme) ? rawTheme : "midnight";
+  if (theme === "midnight") {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = theme;
+  }
+  if (persist) {
+    localStorage.setItem(THEME_KEY, theme);
+  }
+  for (const btn of document.querySelectorAll("[data-theme-choice]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.themeChoice === theme));
+  }
+}
+
+for (const btn of document.querySelectorAll("[data-theme-choice]")) {
+  btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
+}
+
+applyTheme(localStorage.getItem(THEME_KEY) || "midnight", false);
+updateAlertControls();
       return;
     }
     const permission = Notification.permission === "granted"
@@ -3079,10 +3152,50 @@ if (notifyToggle) {
       localStorage.setItem(NOTIFY_KEY, "false");
       showToast("Notification permission was not granted.", "info");
     }
-    updateAlertControls();
+    function applyTheme(rawTheme, persist = true) {
+  const theme = THEMES.includes(rawTheme) ? rawTheme : "midnight";
+  if (theme === "midnight") {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = theme;
+  }
+  if (persist) {
+    localStorage.setItem(THEME_KEY, theme);
+  }
+  for (const btn of document.querySelectorAll("[data-theme-choice]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.themeChoice === theme));
+  }
+}
+
+for (const btn of document.querySelectorAll("[data-theme-choice]")) {
+  btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
+}
+
+applyTheme(localStorage.getItem(THEME_KEY) || "midnight", false);
+updateAlertControls();
   });
 }
 
+function applyTheme(rawTheme, persist = true) {
+  const theme = THEMES.includes(rawTheme) ? rawTheme : "midnight";
+  if (theme === "midnight") {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = theme;
+  }
+  if (persist) {
+    localStorage.setItem(THEME_KEY, theme);
+  }
+  for (const btn of document.querySelectorAll("[data-theme-choice]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.themeChoice === theme));
+  }
+}
+
+for (const btn of document.querySelectorAll("[data-theme-choice]")) {
+  btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
+}
+
+applyTheme(localStorage.getItem(THEME_KEY) || "midnight", false);
 updateAlertControls();
 
 const savedName = lockedName();
