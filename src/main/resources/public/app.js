@@ -1759,9 +1759,6 @@ async function refreshRoomOffer() {
     joinSubmit.disabled = false;
     lifetimePicker.hidden = true;
     roomStatus.hidden = false;
-    const lifetimeText = room.lifetime === "last"
-      ? "Messages disappear when the last person leaves."
-      : `It ends in ${formatRemaining(Date.parse(room.expiresAt) - Date.now())}.`;
     const inviteNeedsFallback = invitePresent && !joinError.hidden;
     const showPasswordField = room.private && room.hasPassword && (!invitePresent || inviteNeedsFallback);
     joinPasswordWrap.hidden = !showPasswordField;
@@ -1777,6 +1774,9 @@ async function refreshRoomOffer() {
         roomStatus.textContent = `Room #${currentRoom} is invite-only. Join with an invite link from the owner.`;
       }
     } else {
+      const lifetimeText = room.lifetime === "last"
+        ? "Messages disappear when the last person leaves."
+        : `It ends in ${formatRemaining(Date.parse(room.expiresAt) - Date.now())}.`;
       roomStatus.textContent = `Room #${currentRoom} is open. ${lifetimeText}`;
     }
     joinSubmit.textContent = saved ? `Continue as ${saved}` : "Join the room";

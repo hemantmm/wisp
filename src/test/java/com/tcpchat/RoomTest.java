@@ -146,6 +146,20 @@ class RoomTest {
             assertTrue(room.isPrivate());
             assertTrue(room.hasPassword());
             assertFalse(room.roomFields().containsKey("password"));
+            assertTrue(room.roomFields().containsKey("creator"));
+            assertTrue(room.roomFields().containsKey("expiresAt"));
+            assertTrue(room.roomFields().containsKey("messageSeq"));
+
+            Map<String, Object> publicStatus = room.roomStatus();
+            assertEquals("private-room", publicStatus.get("room"));
+            assertEquals(true, publicStatus.get("open"));
+            assertEquals(true, publicStatus.get("private"));
+            assertEquals(true, publicStatus.get("hasPassword"));
+            assertFalse(publicStatus.containsKey("creator"));
+            assertFalse(publicStatus.containsKey("lifetime"));
+            assertFalse(publicStatus.containsKey("expiresAt"));
+            assertFalse(publicStatus.containsKey("messageSeq"));
+            assertFalse(publicStatus.containsKey("password"));
 
             assertTrue(room.canJoin("member", "token-member-123", null, null));
             assertFalse(room.canJoin("stranger", "token-stranger-123", null, null));

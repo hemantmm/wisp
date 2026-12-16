@@ -349,6 +349,20 @@ class WebChatServerIntegrationTest {
             assertTrue(roomsResp.body().contains("\"messageSeq\":1"));
             assertFalse(roomsResp.body().contains("hidden-hub"));
 
+            HttpResponse<String> privateStatusResp = http.send(
+                    HttpRequest.newBuilder(baseUri.resolve("/room?name=hidden-hub")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, privateStatusResp.statusCode());
+            Map<String, Object> privateStatus = MAPPER.readValue(privateStatusResp.body(), MAP_TYPE);
+            assertEquals("hidden-hub", privateStatus.get("room"));
+            assertEquals(true, privateStatus.get("open"));
+            assertEquals(true, privateStatus.get("private"));
+            assertEquals(true, privateStatus.get("hasPassword"));
+            assertFalse(privateStatus.containsKey("creator"));
+            assertFalse(privateStatus.containsKey("lifetime"));
+            assertFalse(privateStatus.containsKey("expiresAt"));
+            assertFalse(privateStatus.containsKey("messageSeq"));
+
             HttpResponse<String> invalidRoomResp = http.send(
                     HttpRequest.newBuilder(baseUri.resolve("/room?name=bad%20room")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());

@@ -365,7 +365,15 @@ public final class Room {
 
     public Map<String, Object> roomStatus() {
         synchronized (lock) {
-            return roomFields();
+            if (closed || lifetime == null || !privateRoom) {
+                return roomFields();
+            }
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("room", name);
+            body.put("open", true);
+            body.put("private", true);
+            body.put("hasPassword", passwordHash != null);
+            return body;
         }
     }
 
@@ -373,8 +381,9 @@ public final class Room {
         synchronized (lock) {
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("room", name);
-            body.put("open", lifetime != null);
-            if (lifetime == null) {
+            boolean open = !closed && lifetime != null;
+            body.put("open", open);
+            if (!open) {
                 return body;
             }
             body.put("lifetime", lifetime);
