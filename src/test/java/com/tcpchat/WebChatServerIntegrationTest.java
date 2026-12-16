@@ -604,6 +604,43 @@ class WebChatServerIntegrationTest {
         }
     }
 
+    @Test
+    void publicChatSendsLightweightRoomSeqOnlyToOtherRooms() throws Exception {
+        try (TestClient alice = connectClient();
+             TestClient bob = connectClient()) {
+
+            alice.send(Map.of(
+                    "type", "join",
+                    "room", "room-a",
+                    "username", "alice",
+                    "token", "token-alice-1234",
+                    "lifetime", "1h"
+            ));
+            alice.awaitType("welcome");
+
+            bob.send(Map.of(
+                    "type", "join",
+                    "room", "room-b",
+                    "username", "bob",
+                    "token", "token-bob-123456",
+                    "lifetime", "1h"
+            ));
+            bob.awaitType("welcome");
+            alice.awaitType("rooms");
+            bob.awaitType("rooms");
+
+            alice.send(Map.of("type", "chat", "text", "Ping other rooms"));
+            alice.awaitType("chat");
+
+            Map<String, Object> seqDelta = bob.await(m -> "room-seq".equals(m.get("type"))
+                    && "room-a".equals(m.get("room")));
+            assertEquals(1, ((Number) seqDelta.get("messageSeq")).intValue());
+            assertFalse(alice.hasPendingType("room-seq"));
+            assertFalse(alice.hasPendingType("rooms"));
+            assertFalse(bob.hasPendingType("rooms"));
+        }
+    }
+
     private TestClient connectClient() {
         return connectClient(wsUri, Map.of());
     }

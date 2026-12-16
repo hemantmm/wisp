@@ -311,6 +311,7 @@ class ChatClientTest {
                             "title", "Example Domain",
                             "description", "Illustrative examples"))));
             client.handle("{not-valid-json");
+            client.handle(MAPPER.writeValueAsString(Map.of("type", "room-seq", "room", "other", "messageSeq", 4)));
             client.handle(MAPPER.writeValueAsString(Map.of("type", "mystery")));
 
             String out = outBuf.toString(StandardCharsets.UTF_8);
@@ -319,6 +320,7 @@ class ChatClientTest {
             assertTrue(out.contains("Illustrative examples"));
             assertTrue(out.contains("Received invalid server message:"));
             assertTrue(out.contains("Unknown server message type: mystery"));
+            assertFalse(out.contains("room-seq"));
             assertFalse(out.contains("{not-valid-json"));
         } finally {
             System.setOut(origOut);

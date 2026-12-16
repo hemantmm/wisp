@@ -30,6 +30,11 @@ public final class WebChatServer {
         thread.setDaemon(true);
         return thread;
     });
+    private final ScheduledExecutorService roomUpdates = Executors.newSingleThreadScheduledExecutor(task -> {
+        Thread thread = new Thread(task, "room-updates");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final RoomManager roomManager = new RoomManager(departures, this::scheduleRoomsBroadcast);
     private final MessageGuard guard;
     private final LinkPreviews linkPreviews;
@@ -38,7 +43,9 @@ public final class WebChatServer {
     private final ConcurrentHashMap<WsContext, Session> sessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<WsContext, Object> writeLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<WsContext, String> replacedContexts = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Room> pendingRoomSeq = new ConcurrentHashMap<>();
     private final AtomicBoolean roomsBroadcastPending = new AtomicBoolean(false);
+    private final AtomicBoolean roomSeqBroadcastPending = new AtomicBoolean(false);
     private volatile Javalin app;
 
     public WebChatServer() {
@@ -129,6 +136,7 @@ public final class WebChatServer {
             server.stop();
         }
         departures.shutdownNow();
+        roomUpdates.shutdownNow();
         linkPreviews.close();
     }
 
@@ -414,7 +422,7 @@ public final class WebChatServer {
         }
         room.registry().broadcast(payload);
         if (!room.isPrivate()) {
-            scheduleRoomsBroadcast();
+            scheduleRoomSequenceUpdate(room);
         }
         if (!payload.containsKey("preview")) {
             schedulePreview(room, stringify(payload.get("id")), message);
@@ -833,12 +841,12 @@ public final class WebChatServer {
     }
 
     private void scheduleRoomsBroadcast() {
-        if (app == null || departures.isShutdown()) {
+        if (app == null || roomUpdates.isShutdown()) {
             return;
         }
         if (roomsBroadcastPending.compareAndSet(false, true)) {
             try {
-                departures.schedule(() -> {
+                roomUpdates.schedule(() -> {
                     roomsBroadcastPending.set(false);
                     if (app != null) {
                         broadcastRooms();
@@ -851,10 +859,62 @@ public final class WebChatServer {
     }
 
     private void broadcastRooms() {
-        Map<String, Object> payload = roomsPayload();
+        String json = serialize(roomsPayload());
+        if (json == null) {
+            return;
+        }
         for (WsContext ctx : writeLocks.keySet()) {
             if (ctx.session.isOpen()) {
-                send(ctx, payload);
+                sendJson(ctx, json, -1, null);
+            }
+        }
+    }
+
+    private void scheduleRoomSequenceUpdate(Room room) {
+        if (app == null || roomUpdates.isShutdown()) {
+            return;
+        }
+        pendingRoomSeq.put(room.name(), room);
+        if (roomSeqBroadcastPending.compareAndSet(false, true)) {
+            try {
+                roomUpdates.schedule(() -> {
+                    roomSeqBroadcastPending.set(false);
+                    if (app != null) {
+                        broadcastRoomSequences();
+                    }
+                }, 1000, TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+                roomSeqBroadcastPending.set(false);
+            }
+        }
+    }
+
+    private void broadcastRoomSequences() {
+        if (pendingRoomSeq.isEmpty()) {
+            return;
+        }
+        List<Room> dirtyRooms = new ArrayList<>();
+        for (String key : List.copyOf(pendingRoomSeq.keySet())) {
+            Room room = pendingRoomSeq.remove(key);
+            if (room != null && room.isOpen() && !room.isPrivate()) {
+                dirtyRooms.add(room);
+            }
+        }
+        for (Room room : dirtyRooms) {
+            Map<String, Object> delta = new LinkedHashMap<>();
+            delta.put("type", "room-seq");
+            delta.put("room", room.name());
+            delta.put("messageSeq", room.history().publicSequence());
+            String json = serialize(delta);
+            if (json == null) {
+                continue;
+            }
+            for (Map.Entry<WsContext, Session> entry : sessions.entrySet()) {
+                WsContext ctx = entry.getKey();
+                Session session = entry.getValue();
+                if (session.room() != room && ctx.session.isOpen()) {
+                    sendJson(ctx, json, -1, null);
+                }
             }
         }
     }
@@ -877,12 +937,22 @@ public final class WebChatServer {
     }
 
     private void sendAndClose(WsContext ctx, Map<String, Object> payload, int closeCode, String closeReason) {
-        String json;
-        try {
-            json = mapper.writeValueAsString(payload);
-        } catch (Exception e) {
+        String json = serialize(payload);
+        if (json == null) {
             return;
         }
+        sendJson(ctx, json, closeCode, closeReason);
+    }
+
+    private String serialize(Map<String, Object> payload) {
+        try {
+            return mapper.writeValueAsString(payload);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void sendJson(WsContext ctx, String json, int closeCode, String closeReason) {
         Object lock = writeLocks.computeIfAbsent(ctx, ignored -> new Object());
         synchronized (lock) {
             try {

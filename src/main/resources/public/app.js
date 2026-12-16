@@ -411,6 +411,9 @@ function handle(data) {
     case "rooms":
       renderActiveRooms(data.rooms || []);
       break;
+    case "room-seq":
+      updateRoomSequence(data.room, data.messageSeq);
+      break;
     case "system":
       addSystem(data.text);
       break;
@@ -1862,6 +1865,17 @@ function updateEmptyRoomCard() {
       : `java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient ${wsUrl()} ${currentRoom}`;
     emptyCliCmd.textContent = cliHost;
   }
+}
+
+function updateRoomSequence(roomName, rawSeq) {
+  if (!joined || !roomName || roomName === currentRoom) return;
+  const seq = Number(rawSeq || 0);
+  if (!Number.isFinite(seq)) return;
+  const entry = latestRooms.find((r) => r.room === roomName);
+  if (!entry) return;
+  if (seq <= Number(entry.messageSeq || 0)) return;
+  entry.messageSeq = seq;
+  renderActiveRooms(latestRooms);
 }
 
 function renderActiveRooms(list) {
