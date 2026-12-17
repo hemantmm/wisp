@@ -187,8 +187,8 @@ public final class Room {
         }
     }
 
-    public Map<String, Object> usersPayload() {
-        Map<String, Object> payload = registry.usersPayload();
+    public Protocol.UsersPayload usersPayload() {
+        Protocol.UsersPayload base = registry.usersPayload();
         Map<String, String> roles = new LinkedHashMap<>();
         List<String> muted = new ArrayList<>();
         synchronized (lock) {
@@ -199,9 +199,7 @@ public final class Room {
                 }
             }
         }
-        payload.put("roles", roles);
-        payload.put("mutedUsers", muted);
-        return payload;
+        return new Protocol.UsersPayload("users", base.users(), roles, muted);
     }
 
     Object lock() {
@@ -447,7 +445,7 @@ public final class Room {
         }
     }
 
-    public boolean remember(Map<String, Object> payload) {
+    public boolean remember(Protocol.MessagePayload payload) {
         synchronized (lock) {
             if (lifetime == null) {
                 return false;
@@ -457,56 +455,43 @@ public final class Room {
         }
     }
 
-    public Map<String, Object> roomStatus() {
+    public Protocol.RoomStatus roomStatus() {
         synchronized (lock) {
             if (closed || lifetime == null || !privateRoom) {
                 return roomFields();
             }
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("room", name);
-            body.put("open", true);
-            body.put("private", true);
-            body.put("hasPassword", passwordHash != null);
-            return body;
+            return Protocol.RoomStatus.privateSummary(name, passwordHash != null);
         }
     }
 
-    public Map<String, Object> roomFields() {
+    public Protocol.RoomStatus roomFields() {
         synchronized (lock) {
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("room", name);
             boolean open = !closed && lifetime != null;
-            body.put("open", open);
             if (!open) {
-                return body;
+                return Protocol.RoomStatus.closed(name);
             }
-            body.put("lifetime", lifetime);
-            body.put("creator", creator);
-            body.put("private", privateRoom);
-            body.put("hasPassword", passwordHash != null);
-            body.put("messageSeq", history.publicSequence());
-            if (expiresAt != null) {
-                body.put("expiresAt", expiresAt.toString());
-            }
-            return body;
+            return new Protocol.RoomStatus(
+                    name,
+                    true,
+                    lifetime,
+                    creator,
+                    privateRoom,
+                    passwordHash != null,
+                    history.publicSequence(),
+                    expiresAt != null ? expiresAt.toString() : null);
         }
     }
 
-    public Map<String, Object> summary() {
+    public Protocol.RoomSummary summary() {
         synchronized (lock) {
-            Map<String, Object> map = new LinkedHashMap<>();
-            map.put("room", name);
-            map.put("open", lifetime != null);
-            map.put("users", registry.usernames().size());
-            map.put("private", privateRoom);
-            map.put("messageSeq", history.publicSequence());
-            if (lifetime != null) {
-                map.put("lifetime", lifetime);
-                if (expiresAt != null) {
-                    map.put("expiresAt", expiresAt.toString());
-                }
-            }
-            return map;
+            return new Protocol.RoomSummary(
+                    name,
+                    lifetime != null,
+                    registry.usernames().size(),
+                    privateRoom,
+                    history.publicSequence(),
+                    lifetime,
+                    lifetime != null && expiresAt != null ? expiresAt.toString() : null);
         }
     }
 
@@ -575,13 +560,10 @@ public final class Room {
         }
 
         if (tellPeople) {
-            Map<String, Object> ended = new LinkedHashMap<>();
-            ended.put("type", "ended");
-            ended.put("room", name);
-            ended.put("text", message != null && !message.isBlank()
+            String text = message != null && !message.isBlank()
                     ? message
-                    : "This room ended. Every message is gone.");
-            registry.broadcast(ended);
+                    : "This room ended. Every message is gone.";
+            registry.broadcast(new Protocol.NoticePayload("ended", name, text));
         }
 
         history.clear();

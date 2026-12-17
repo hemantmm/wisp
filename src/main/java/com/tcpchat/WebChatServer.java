@@ -1,6 +1,5 @@
 package com.tcpchat;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.javalin.Javalin;
 import io.javalin.http.staticfiles.Location;
@@ -11,7 +10,6 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -28,7 +26,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class WebChatServer {
     public static final int DEFAULT_PORT = 8080;
-    private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
 
     private final ScheduledExecutorService departures = Executors.newSingleThreadScheduledExecutor(task -> {
         Thread thread = new Thread(task, "departures");
@@ -113,12 +110,12 @@ public final class WebChatServer {
             }
             String normalized = Room.normalize(roomName);
             if (normalized == null) {
-                ctx.status(400).json(Map.of("error", "Invalid room name"));
+                ctx.status(400).json(new Protocol.ErrorResponse("Invalid room name"));
                 return;
             }
             Room room = roomManager.get(normalized);
             if (room == null) {
-                ctx.json(Map.of("room", normalized, "open", false));
+                ctx.json(Protocol.RoomStatus.closed(normalized));
             } else {
                 ctx.json(room.roomStatus());
             }
@@ -170,19 +167,23 @@ public final class WebChatServer {
             send(ctx, error("Message is too large."));
             return;
         }
-        Map<String, Object> incoming;
+        Protocol.IncomingMessage incoming;
         try {
-            incoming = mapper.readValue(raw, MAP_TYPE);
+            incoming = mapper.readValue(raw, Protocol.IncomingMessage.class);
         } catch (Exception e) {
             send(ctx, error("Invalid message."));
             return;
         }
+        if (incoming == null) {
+            send(ctx, error("Invalid message."));
+            return;
+        }
 
-        String type = String.valueOf(incoming.getOrDefault("type", ""));
+        String type = incoming.type() != null ? incoming.type() : "";
         Session session = sessions.get(ctx);
 
         if ("ping".equals(type)) {
-            send(ctx, Map.of("type", "pong"));
+            send(ctx, new Protocol.PongPayload("pong"));
             return;
         }
 
@@ -209,23 +210,23 @@ public final class WebChatServer {
         String username = session.username();
 
         switch (type) {
-            case "chat" -> broadcastChat(ctx, room, username, stringify(incoming.get("text")), stringify(incoming.get("replyTo")));
-            case "pm" -> sendPrivate(ctx, room, username, stringify(incoming.get("to")), stringify(incoming.get("text")), stringify(incoming.get("replyTo")));
-            case "typing" -> showTyping(room, username, stringify(incoming.get("to")));
-            case "seen" -> markSeen(room, username, incoming.get("ids"));
-            case "edit" -> editMessage(ctx, room, username, stringify(incoming.get("id")), stringify(incoming.get("text")));
-            case "delete" -> deleteMessage(ctx, room, username, stringify(incoming.get("id")));
-            case "react" -> react(ctx, room, username, stringify(incoming.get("id")), stringify(incoming.get("emoji")));
-            case "kick" -> kickUser(ctx, room, username, stringify(incoming.get("to")));
-            case "mute" -> setUserMuted(ctx, room, username, stringify(incoming.get("to")), true);
-            case "unmute" -> setUserMuted(ctx, room, username, stringify(incoming.get("to")), false);
-            case "promote" -> changeModerator(ctx, room, username, stringify(incoming.get("to")), true);
-            case "demote" -> changeModerator(ctx, room, username, stringify(incoming.get("to")), false);
-            case "transfer" -> transferOwnership(ctx, room, username, stringify(incoming.get("to")));
+            case "chat" -> broadcastChat(ctx, room, username, nonNull(incoming.text()), nonNull(incoming.replyTo()));
+            case "pm" -> sendPrivate(ctx, room, username, nonNull(incoming.to()), nonNull(incoming.text()), nonNull(incoming.replyTo()));
+            case "typing" -> showTyping(room, username, nonNull(incoming.to()));
+            case "seen" -> markSeen(room, username, incoming.ids());
+            case "edit" -> editMessage(ctx, room, username, nonNull(incoming.id()), nonNull(incoming.text()));
+            case "delete" -> deleteMessage(ctx, room, username, nonNull(incoming.id()));
+            case "react" -> react(ctx, room, username, nonNull(incoming.id()), nonNull(incoming.emoji()));
+            case "kick" -> kickUser(ctx, room, username, nonNull(incoming.to()));
+            case "mute" -> setUserMuted(ctx, room, username, nonNull(incoming.to()), true);
+            case "unmute" -> setUserMuted(ctx, room, username, nonNull(incoming.to()), false);
+            case "promote" -> changeModerator(ctx, room, username, nonNull(incoming.to()), true);
+            case "demote" -> changeModerator(ctx, room, username, nonNull(incoming.to()), false);
+            case "transfer" -> transferOwnership(ctx, room, username, nonNull(incoming.to()));
             case "privacy" -> configurePrivacy(ctx, room, username, incoming);
             case "create-invite" -> createInvite(ctx, room, username);
             case "list-invites" -> listInvites(ctx, room, username);
-            case "revoke-invite" -> revokeInvite(ctx, room, username, stringify(incoming.get("invite")));
+            case "revoke-invite" -> revokeInvite(ctx, room, username, nonNull(incoming.invite()));
             case "end-room" -> endRoomNow(ctx, room, username);
             case "users" -> send(ctx, room.usersPayload());
             case "leave" -> departNow(ctx);
@@ -233,7 +234,7 @@ public final class WebChatServer {
         }
     }
 
-    private void dispatchJoin(WsContext ctx, Map<String, Object> incoming, boolean unjoined) {
+    private void dispatchJoin(WsContext ctx, Protocol.IncomingMessage incoming, boolean unjoined) {
         if (guard.tooFast(ctx) || guard.joinTooFast(clientAddress(ctx))) {
             send(ctx, error("You're sending too fast. Wait a moment."));
             return;
@@ -241,14 +242,14 @@ public final class WebChatServer {
         if (unjoined) {
             replacedContexts.remove(ctx);
         }
-        String rawRoom = stringify(incoming.get("room"));
-        String username = stringify(incoming.get("username"));
-        String token = stringify(incoming.get("token"));
-        String lifetime = stringify(incoming.get("lifetime"));
-        boolean privateRoom = Boolean.TRUE.equals(incoming.get("privateRoom"));
-        String password = stringify(incoming.get("password"));
-        String invite = stringify(incoming.get("invite"));
-        String access = stringify(incoming.get("access"));
+        String rawRoom = nonNull(incoming.room());
+        String username = nonNull(incoming.username());
+        String token = nonNull(incoming.token());
+        String lifetime = nonNull(incoming.lifetime());
+        boolean privateRoom = Boolean.TRUE.equals(incoming.privateRoom());
+        String password = nonNull(incoming.password());
+        String invite = nonNull(incoming.invite());
+        String access = nonNull(incoming.access());
         if (hasText(password) || hasText(access)) {
             submitAuthTask(ctx, () -> join(ctx, rawRoom, username, token, lifetime,
                     privateRoom, password, invite, access));
@@ -475,17 +476,15 @@ public final class WebChatServer {
 
         sessions.put(ctx, new Session(targetRoom, displayName, connection));
 
-        Map<String, Object> usersPayload = targetRoom.usersPayload();
-        Map<String, Object> welcome = new LinkedHashMap<>();
-        welcome.put("type", "welcome");
-        welcome.put("room", targetRoom.name());
-        welcome.put("username", displayName);
-        welcome.put("reconnected", reconnect);
-        welcome.put("history", targetRoom.history().forUser(displayName));
-        welcome.putAll(targetRoom.roomFields());
-        welcome.putAll(usersPayload);
-        welcome.put("type", "welcome");
-        welcome.put("role", targetRoom.roleOf(displayName));
+        Protocol.UsersPayload usersPayload = targetRoom.usersPayload();
+        Protocol.WelcomePayload welcome = Protocol.WelcomePayload.of(
+                targetRoom.name(),
+                displayName,
+                reconnect,
+                targetRoom.history().forUser(displayName),
+                targetRoom.roomFields(),
+                usersPayload,
+                targetRoom.roleOf(displayName));
 
         return new JoinOutcome(
                 targetRoom,
@@ -530,7 +529,15 @@ public final class WebChatServer {
         if (message == null) {
             return;
         }
-        Map<String, Object> payload = baseMessage("chat", room, from, message, replyTo);
+        Protocol.MessagePayload payload = Protocol.MessagePayload.chat(
+                room.name(),
+                UUID.randomUUID().toString(),
+                from,
+                room.roleOf(from),
+                message,
+                Instant.now().toString(),
+                room.history().replySnapshot(replyTo, from),
+                linkPreviews.cachedForText(message));
         if (!room.remember(payload)) {
             send(ctx, error("This room has ended."));
             return;
@@ -539,8 +546,8 @@ public final class WebChatServer {
         if (!room.isPrivate()) {
             scheduleRoomSequenceUpdate(room);
         }
-        if (!payload.containsKey("preview")) {
-            schedulePreview(room, stringify(payload.get("id")), message);
+        if (payload.preview() == null) {
+            schedulePreview(room, payload.id(), message);
         }
     }
 
@@ -568,15 +575,23 @@ public final class WebChatServer {
             send(ctx, error("User not found in this room: " + target));
             return;
         }
-        Map<String, Object> payload = baseMessage("pm", room, from, message, replyTo);
-        payload.put("to", canonicalTo);
+        Protocol.MessagePayload payload = Protocol.MessagePayload.pm(
+                room.name(),
+                UUID.randomUUID().toString(),
+                from,
+                room.roleOf(from),
+                canonicalTo,
+                message,
+                Instant.now().toString(),
+                room.history().replySnapshot(replyTo, from),
+                linkPreviews.cachedForText(message));
         if (!room.remember(payload)) {
             send(ctx, error("This room has ended."));
             return;
         }
         deliver(room, payload, false);
-        if (!payload.containsKey("preview")) {
-            schedulePreview(room, stringify(payload.get("id")), message);
+        if (payload.preview() == null) {
+            schedulePreview(room, payload.id(), message);
         }
     }
 
@@ -596,26 +611,6 @@ public final class WebChatServer {
         return message;
     }
 
-    private Map<String, Object> baseMessage(String type, Room room, String from, String text, String replyTo) {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("type", type);
-        payload.put("room", room.name());
-        payload.put("id", UUID.randomUUID().toString());
-        payload.put("from", from);
-        payload.put("fromRole", room.roleOf(from));
-        payload.put("text", text);
-        payload.put("time", Instant.now().toString());
-        Map<String, Object> reply = room.history().replySnapshot(replyTo, from);
-        if (reply != null) {
-            payload.put("reply", reply);
-        }
-        Map<String, Object> preview = linkPreviews.cachedForText(text);
-        if (preview != null) {
-            payload.put("preview", preview);
-        }
-        return payload;
-    }
-
     private void schedulePreview(Room room, String messageId, String expectedText) {
         if (LinkPreviews.extractUrl(expectedText) == null) {
             return;
@@ -624,7 +619,7 @@ public final class WebChatServer {
             if (preview == null || !room.isOpen()) {
                 return;
             }
-            Map<String, Object> updated = room.history().attachPreview(messageId, expectedText, preview);
+            Protocol.MessagePayload updated = room.history().attachPreview(messageId, expectedText, preview);
             if (updated != null && room.isOpen()) {
                 deliver(room, updated, true);
             }
@@ -638,37 +633,25 @@ public final class WebChatServer {
         if (guard.typingTooSoon(Username.key(username) + ":typing")) {
             return;
         }
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("type", "typing");
-        payload.put("room", room.name());
-        payload.put("from", username);
         if (Username.isValid(to)) {
-            payload.put("to", room.registry().displayName(to));
+            Protocol.TypingPayload payload = new Protocol.TypingPayload(
+                    "typing", room.name(), username, room.registry().displayName(to));
             room.registry().sendTo(to, payload);
             return;
         }
-        room.registry().broadcastExcept(username, payload);
+        room.registry().broadcastExcept(username, new Protocol.TypingPayload("typing", room.name(), username, null));
     }
 
-    private void markSeen(Room room, String username, Object rawIds) {
-        if (!(rawIds instanceof List<?> ids) || ids.isEmpty()) {
+    private void markSeen(Room room, String username, List<String> ids) {
+        if (ids == null || ids.isEmpty()) {
             return;
         }
         RoomHistory.SeenBatch batch = room.history().markSeen(ids, username);
         if (!batch.publicIds().isEmpty()) {
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("type", "seen");
-            payload.put("room", room.name());
-            payload.put("user", username);
-            payload.put("ids", batch.publicIds());
-            room.registry().broadcast(payload);
+            room.registry().broadcast(new Protocol.SeenPayload("seen", room.name(), username, batch.publicIds()));
         }
         for (Map.Entry<String, List<String>> entry : batch.pmIdsByPeer().entrySet()) {
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("type", "seen");
-            payload.put("room", room.name());
-            payload.put("user", username);
-            payload.put("ids", entry.getValue());
+            Protocol.SeenPayload payload = new Protocol.SeenPayload("seen", room.name(), username, entry.getValue());
             room.registry().sendTo(entry.getKey(), payload);
             room.registry().sendTo(username, payload);
         }
@@ -683,8 +666,8 @@ public final class WebChatServer {
         if (message == null) {
             return;
         }
-        Map<String, Object> cachedPreview = linkPreviews.cachedForText(message);
-        Map<String, Object> updated = room.history().edit(id, username, message, cachedPreview);
+        Protocol.LinkPreview cachedPreview = linkPreviews.cachedForText(message);
+        Protocol.MessagePayload updated = room.history().edit(id, username, message, cachedPreview);
         if (updated == null) {
             send(ctx, error("You can only edit your own messages."));
             return;
@@ -700,11 +683,11 @@ public final class WebChatServer {
             send(ctx, error("You're sending too fast. Wait a moment."));
             return;
         }
-        Map<String, Object> updated = room.history().delete(id, username);
+        Protocol.MessagePayload updated = room.history().delete(id, username);
         if (updated == null) {
-            Map<String, Object> target = room.history().messageForUser(id, username);
-            if (target == null || !"chat".equals(target.get("type"))
-                    || !room.canModerateUser(username, stringify(target.get("from")))) {
+            Protocol.MessagePayload target = room.history().messageForUser(id, username);
+            if (target == null || !"chat".equals(target.type())
+                    || !room.canModerateUser(username, target.from())) {
                 send(ctx, error("You can only delete your own messages or messages from users you moderate."));
                 return;
             }
@@ -744,10 +727,10 @@ public final class WebChatServer {
         }
 
         if (targetSession != null) {
-            send(targetSession.getKey(), Map.of(
-                    "type", "kicked",
-                    "room", room.name(),
-                    "text", "You were removed from #" + room.name() + " by " + actor + ". You may rejoin."));
+            send(targetSession.getKey(), new Protocol.NoticePayload(
+                    "kicked",
+                    room.name(),
+                    "You were removed from #" + room.name() + " by " + actor + ". You may rejoin."));
             guard.forget(targetSession.getKey());
         }
         room.registry().broadcast(system(target + " was removed from the room by " + actor + "."));
@@ -837,13 +820,13 @@ public final class WebChatServer {
         return room.registry().displayName(target);
     }
 
-    private void configurePrivacy(WsContext ctx, Room room, String username, Map<String, Object> incoming) {
+    private void configurePrivacy(WsContext ctx, Room room, String username, Protocol.IncomingMessage incoming) {
         if (!room.isOwner(username)) {
             send(ctx, error("Only the room owner can change room privacy."));
             return;
         }
-        boolean makePrivate = Boolean.TRUE.equals(incoming.get("private"));
-        String password = incoming.containsKey("password") ? stringify(incoming.get("password")) : null;
+        boolean makePrivate = Boolean.TRUE.equals(incoming.isPrivate());
+        String password = incoming.password();
         if (makePrivate && hasText(password)) {
             if (password.length() < 8 || password.length() > 128) {
                 send(ctx, error("Room passwords must be 8–128 characters."));
@@ -864,12 +847,7 @@ public final class WebChatServer {
                     : "Only the room owner can change room privacy."));
             return;
         }
-        Map<String, Object> changed = new LinkedHashMap<>();
-        changed.put("type", "privacy");
-        changed.put("room", room.name());
-        changed.put("private", room.isPrivate());
-        changed.put("hasPassword", room.hasPassword());
-        room.registry().broadcast(changed);
+        room.registry().broadcast(new Protocol.PrivacyPayload("privacy", room.name(), room.isPrivate(), room.hasPassword()));
         room.registry().broadcast(system(room.isPrivate()
                 ? "This room is now private. New members need an invite or password."
                 : "This room is now public."));
@@ -882,7 +860,7 @@ public final class WebChatServer {
             send(ctx, error("Only the owner can create invites for a private room, up to 100 active links."));
             return;
         }
-        send(ctx, Map.of("type", "invite-created", "room", room.name(), "invite", invite));
+        send(ctx, new Protocol.InviteCreatedPayload("invite-created", room.name(), invite));
     }
 
     private void listInvites(WsContext ctx, Room room, String username) {
@@ -890,7 +868,7 @@ public final class WebChatServer {
             send(ctx, error("Only the owner can list invites for a private room."));
             return;
         }
-        send(ctx, Map.of("type", "invites", "room", room.name(), "invites", room.invitesFor(username)));
+        send(ctx, new Protocol.InvitesPayload("invites", room.name(), room.invitesFor(username)));
     }
 
     private void endRoomNow(WsContext ctx, Room room, String username) {
@@ -908,7 +886,7 @@ public final class WebChatServer {
             send(ctx, error("Only the owner can revoke an active invite."));
             return;
         }
-        send(ctx, Map.of("type", "invite-revoked", "room", room.name()));
+        send(ctx, new Protocol.NoticePayload("invite-revoked", room.name(), null));
         room.registry().broadcast(system("An invite link was revoked by " + username + "."));
     }
 
@@ -921,7 +899,7 @@ public final class WebChatServer {
             send(ctx, error("You're sending too fast. Wait a moment."));
             return;
         }
-        Map<String, Object> updated = room.history().react(id, username, emoji);
+        Protocol.MessagePayload updated = room.history().react(id, username, emoji);
         if (updated == null) {
             send(ctx, error("Could not add that reaction."));
             return;
@@ -929,16 +907,11 @@ public final class WebChatServer {
         deliver(room, updated, true);
     }
 
-    private void deliver(Room room, Map<String, Object> message, boolean mutation) {
-        Map<String, Object> payload = new LinkedHashMap<>(message);
-        payload.put("room", room.name());
-        payload.put("messageType", message.get("type"));
-        if (mutation) {
-            payload.put("type", "update");
-        }
-        if ("pm".equals(message.get("type"))) {
-            room.registry().sendTo(stringify(message.get("from")), payload);
-            room.registry().sendTo(stringify(message.get("to")), payload);
+    private void deliver(Room room, Protocol.MessagePayload message, boolean mutation) {
+        Protocol.MessagePayload payload = mutation ? message.asUpdate(room.name()) : message;
+        if ("pm".equals(message.type())) {
+            room.registry().sendTo(message.from(), payload);
+            room.registry().sendTo(message.to(), payload);
             return;
         }
         room.registry().broadcast(payload);
@@ -1011,11 +984,8 @@ public final class WebChatServer {
         }
     }
 
-    private Map<String, Object> roomsPayload() {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("type", "rooms");
-        payload.put("rooms", roomManager.listActiveRooms());
-        return payload;
+    private Protocol.RoomsPayload roomsPayload() {
+        return new Protocol.RoomsPayload("rooms", roomManager.listActiveRooms());
     }
 
     private void scheduleRoomsBroadcast() {
@@ -1082,11 +1052,8 @@ public final class WebChatServer {
             }
         }
         for (Room room : dirtyRooms) {
-            Map<String, Object> delta = new LinkedHashMap<>();
-            delta.put("type", "room-seq");
-            delta.put("room", room.name());
-            delta.put("messageSeq", room.history().publicSequence());
-            String json = serialize(delta);
+            String json = serialize(new Protocol.RoomSeqPayload(
+                    "room-seq", room.name(), room.history().publicSequence()));
             if (json == null) {
                 continue;
             }
@@ -1110,14 +1077,14 @@ public final class WebChatServer {
             boolean leftPublicRoom,
             Session departedOtherRoomSession,
             List<WsContext> replaced,
-            Map<String, Object> welcome,
-            Map<String, Object> usersPayload) {}
+            Protocol.WelcomePayload welcome,
+            Protocol.UsersPayload usersPayload) {}
 
-    private void send(WsContext ctx, Map<String, Object> payload) {
+    private void send(WsContext ctx, Object payload) {
         sendAndClose(ctx, payload, -1, null);
     }
 
-    private void sendAndClose(WsContext ctx, Map<String, Object> payload, int closeCode, String closeReason) {
+    private void sendAndClose(WsContext ctx, Object payload, int closeCode, String closeReason) {
         String json = serialize(payload);
         if (json == null) {
             return;
@@ -1125,7 +1092,7 @@ public final class WebChatServer {
         sendJson(ctx, json, closeCode, closeReason);
     }
 
-    private String serialize(Map<String, Object> payload) {
+    private String serialize(Object payload) {
         try {
             return mapper.writeValueAsString(payload);
         } catch (Exception e) {
@@ -1152,25 +1119,19 @@ public final class WebChatServer {
         }
     }
 
-    private static Map<String, Object> replacedPayload(String roomName) {
-        return Map.of(
-                "type", "replaced",
-                "room", roomName,
-                "text", "You connected to #" + roomName + " from another tab or window.");
+    private static Protocol.NoticePayload replacedPayload(String roomName) {
+        return new Protocol.NoticePayload(
+                "replaced",
+                roomName,
+                "You connected to #" + roomName + " from another tab or window.");
     }
 
-    static Map<String, Object> error(String text) {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("type", "error");
-        payload.put("text", text);
-        return payload;
+    static Protocol.NoticePayload error(String text) {
+        return Protocol.NoticePayload.error(text);
     }
 
-    static Map<String, Object> system(String text) {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("type", "system");
-        payload.put("text", text);
-        return payload;
+    static Protocol.NoticePayload system(String text) {
+        return Protocol.NoticePayload.system(text);
     }
 
     private String clientAddress(WsContext ctx) {
@@ -1186,7 +1147,7 @@ public final class WebChatServer {
         }
     }
 
-    private static String stringify(Object value) {
-        return value == null ? "" : String.valueOf(value);
+    private static String nonNull(String value) {
+        return value == null ? "" : value;
     }
 }

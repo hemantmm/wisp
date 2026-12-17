@@ -2,7 +2,6 @@ package com.tcpchat;
 
 import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 
@@ -75,11 +74,11 @@ public final class RoomManager {
         }
     }
 
-    public List<Map<String, Object>> listActiveRooms() {
+    public List<Protocol.RoomSummary> listActiveRooms() {
         return rooms.values().stream()
                 .filter(room -> room.isOpen() && !room.isPrivate())
                 .map(Room::summary)
-                .sorted(Comparator.comparing(m -> String.valueOf(m.get("room"))))
+                .sorted(Comparator.comparing(Protocol.RoomSummary::room))
                 .toList();
     }
 }

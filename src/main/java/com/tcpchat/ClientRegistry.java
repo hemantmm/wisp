@@ -1,9 +1,7 @@
 package com.tcpchat;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 final class ClientRegistry {
@@ -131,11 +129,11 @@ final class ClientRegistry {
         return null;
     }
 
-    void broadcast(Map<String, Object> payload) {
+    void broadcast(Object payload) {
         broadcastExcept(null, payload);
     }
 
-    void broadcastExcept(String username, Map<String, Object> payload) {
+    void broadcastExcept(String username, Object payload) {
         for (Identity identity : identities.values()) {
             ChatConnection connection = identity.connection;
             if (connection != null && (username == null || !Username.same(identity.displayName, username))) {
@@ -144,7 +142,7 @@ final class ClientRegistry {
         }
     }
 
-    boolean sendTo(String username, Map<String, Object> payload) {
+    boolean sendTo(String username, Object payload) {
         if (!Username.isValid(username)) {
             return false;
         }
@@ -164,11 +162,8 @@ final class ClientRegistry {
                 .toList();
     }
 
-    Map<String, Object> usersPayload() {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("type", "users");
-        payload.put("users", new ArrayList<>(usernames()));
-        return payload;
+    Protocol.UsersPayload usersPayload() {
+        return new Protocol.UsersPayload("users", usernames(), null, null);
     }
 
     synchronized void clear() {

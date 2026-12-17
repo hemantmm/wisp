@@ -1,6 +1,7 @@
 package com.tcpchat;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.BufferedReader;
@@ -38,8 +39,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 public final class ChatClient implements WebSocket.Listener {
-    private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
-    private static final TypeReference<List<Map<String, Object>>> LIST_OF_MAPS = new TypeReference<>() {};
+    private static final TypeReference<List<Protocol.RoomSummary>> ROOM_SUMMARIES_TYPE = new TypeReference<>() {};
     private static final String ANSI_RESET = "\u001B[0m";
     private static final String ANSI_DIM = "\u001B[2m";
     private static final String ANSI_SYSTEM = "\u001B[36m";
@@ -91,7 +91,7 @@ public final class ChatClient implements WebSocket.Listener {
     private final ObjectMapper mapper = new ObjectMapper();
     private final StringBuilder fragments = new StringBuilder();
     private final CountDownLatch closed = new CountDownLatch(1);
-    private final Map<String, Map<String, Object>> recentMessages = new LinkedHashMap<>();
+    private final Map<String, Protocol.MessagePayload> recentMessages = new LinkedHashMap<>();
     private final Map<String, Integer> idToShort = new LinkedHashMap<>();
     private final Map<Integer, String> shortToId = new LinkedHashMap<>();
     private int nextShortId = 1;
@@ -407,23 +407,27 @@ public final class ChatClient implements WebSocket.Listener {
     }
 
     void handle(String raw) {
-        Map<String, Object> data;
+        JsonNode root;
         try {
-            data = mapper.readValue(raw, MAP_TYPE);
+            root = mapper.readTree(raw);
+            if (root == null || !root.isObject()) {
+                throw new IllegalArgumentException("Expected JSON object");
+            }
         } catch (Exception e) {
             printError("Received invalid server message: " + errorDetail(e));
             return;
         }
         try {
-            String type = String.valueOf(data.getOrDefault("type", ""));
+            String type = root.path("type").asText("");
             switch (type) {
                 case "welcome" -> {
+                    Protocol.WelcomePayload welcome = mapper.treeToValue(root, Protocol.WelcomePayload.class);
                     joined = true;
                     allowReconnect = true;
-                    me = String.valueOf(data.get("username"));
-                    currentRoom = String.valueOf(data.getOrDefault("room", currentRoom));
-                    role = String.valueOf(data.getOrDefault("role", "member"));
-                    privateRoom = Boolean.TRUE.equals(data.get("private"));
+                    me = welcome.username() != null ? welcome.username() : "";
+                    currentRoom = welcome.room() != null && !welcome.room().isBlank() ? welcome.room() : currentRoom;
+                    role = welcome.role() != null && !welcome.role().isBlank() ? welcome.role() : "member";
+                    privateRoom = welcome.isPrivate();
                     pendingUsername = me;
                     privateAccess = "";
                     createPrivate = false;
@@ -434,78 +438,80 @@ public final class ChatClient implements WebSocket.Listener {
                     shortToId.clear();
                     nextShortId = 1;
                     seenMessageIds.clear();
-                    if (data.get("expiresAt") != null) {
-                        printSystem("This room ends at " + data.get("expiresAt") + ".");
-                    } else if ("last".equals(String.valueOf(data.get("lifetime")))) {
+                    if (welcome.expiresAt() != null) {
+                        printSystem("This room ends at " + welcome.expiresAt() + ".");
+                    } else if ("last".equals(welcome.lifetime())) {
                         printSystem("This room ends when the last person leaves.");
                     }
                     if (privateRoom) {
                         printSystem("This is a private room; new members need an invite or password.");
                     }
-                    printUsers(data.get("users"), data.get("roles"), data.get("mutedUsers"));
-                    if (data.get("history") instanceof List<?> history && !history.isEmpty()) {
+                    printUsers(welcome.users(), welcome.roles(), welcome.mutedUsers());
+                    if (welcome.history() != null && !welcome.history().isEmpty()) {
                         printSystem("Recent messages in #" + currentRoom + ":");
                         List<String> unseenIds = new ArrayList<>();
-                        for (Object item : history) {
-                            if (item instanceof Map<?, ?> message) {
-                                Map<String, Object> typedMessage = stringMap(message);
-                                printMessage(typedMessage, "");
-                                String unseenId = collectUnseenId(typedMessage);
-                                if (unseenId != null) {
-                                    unseenIds.add(unseenId);
-                                }
+                        for (Protocol.MessagePayload message : welcome.history()) {
+                            printMessage(message, "");
+                            String unseenId = collectUnseenId(message);
+                            if (unseenId != null) {
+                                unseenIds.add(unseenId);
                             }
                         }
                         sendSeenBatch(unseenIds);
                     }
                 }
-                case "users" -> printUsers(data.get("users"), data.get("roles"), data.get("mutedUsers"));
-                case "system" -> printSystem(String.valueOf(data.get("text")));
-                case "chat" -> {
-                    printMessage(data, "");
-                    noteSeen(data);
+                case "users" -> {
+                    Protocol.UsersPayload users = mapper.treeToValue(root, Protocol.UsersPayload.class);
+                    printUsers(users.users(), users.roles(), users.mutedUsers());
                 }
-                case "pm" -> {
-                    printMessage(data, "");
-                    noteSeen(data);
+                case "system" -> printSystem(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
+                case "chat", "pm" -> {
+                    Protocol.MessagePayload message = mapper.treeToValue(root, Protocol.MessagePayload.class);
+                    printMessage(message, "");
+                    noteSeen(message);
                 }
                 case "update" -> {
-                    if (shouldPrintUpdate(data)) {
-                        printMessage(data, colorize(ANSI_DIM, "* Updated "));
+                    Protocol.MessagePayload message = mapper.treeToValue(root, Protocol.MessagePayload.class);
+                    if (shouldPrintUpdate(message)) {
+                        printMessage(message, colorize(ANSI_DIM, "* Updated "));
                     } else {
-                        remember(data);
+                        remember(message);
                     }
-                    noteSeen(data);
+                    noteSeen(message);
                 }
-                case "seen" -> applySeen(data);
+                case "seen" -> applySeen(mapper.treeToValue(root, Protocol.SeenPayload.class));
                 case "ended" -> {
                     joined = false;
                     allowReconnect = false;
-                    printSystem(String.valueOf(data.get("text")));
+                    printSystem(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
                 }
                 case "replaced" -> {
                     joined = false;
                     allowReconnect = false;
-                    printError(String.valueOf(data.get("text")));
+                    printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
                 }
                 case "kicked" -> {
                     joined = false;
-                    printError(String.valueOf(data.get("text")));
+                    printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
                     System.out.println("Enter username to rejoin:");
                 }
                 case "privacy" -> {
-                    privateRoom = Boolean.TRUE.equals(data.get("private"));
+                    Protocol.PrivacyPayload privacy = mapper.treeToValue(root, Protocol.PrivacyPayload.class);
+                    privateRoom = privacy.isPrivate();
                     printSystem(privateRoom
                             ? "This room is now private; invite or password required for new members."
                             : "This room is now public.");
                 }
-                case "invite-created" -> printSystem("Invite link (share it carefully): " + inviteUrl(data.get("invite")));
-                case "invites" -> printInvites(data.get("invites"));
+                case "invite-created" -> {
+                    Protocol.InviteCreatedPayload invite = mapper.treeToValue(root, Protocol.InviteCreatedPayload.class);
+                    printSystem("Invite link (share it carefully): " + inviteUrl(invite.invite()));
+                }
+                case "invites" -> printInvites(mapper.treeToValue(root, Protocol.InvitesPayload.class).invites());
                 case "invite-revoked" -> printSystem("Invite link revoked.");
                 case "typing", "pong", "rooms", "room-seq" -> {
                 }
                 case "error" -> {
-                    printError(String.valueOf(data.get("text")));
+                    printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
                     if (!joined) {
                         System.out.println(pendingUsername.isBlank()
                                 ? "Enter username:"
@@ -520,33 +526,33 @@ public final class ChatClient implements WebSocket.Listener {
         }
     }
 
-    private static String formatTime(Object iso) {
-        if (iso == null) {
+    private static String formatTime(String iso) {
+        if (iso == null || iso.isBlank()) {
             return "";
         }
         try {
             String clock = DateTimeFormatter.ofPattern("h:mm a")
                     .withZone(ZoneId.systemDefault())
-                    .format(Instant.parse(String.valueOf(iso)));
+                    .format(Instant.parse(iso));
             return "  (" + clock + ")";
         } catch (Exception e) {
             return "";
         }
     }
 
-    private void printMessage(Map<String, Object> data, String prefix) {
+    private void printMessage(Protocol.MessagePayload data, String prefix) {
         remember(data);
-        String from = String.valueOf(data.getOrDefault("from", "unknown"));
-        String fromRole = String.valueOf(data.getOrDefault("fromRole", "member"));
+        String from = data.from() != null ? data.from() : "unknown";
+        String fromRole = data.fromRole() != null ? data.fromRole() : "member";
         String roleTag = ("owner".equals(fromRole) || "moderator".equals(fromRole))
                 ? " (" + fromRole + ")"
                 : "";
-        String kind = String.valueOf(data.getOrDefault("messageType", data.getOrDefault("type", "")));
-        String id = String.valueOf(data.getOrDefault("id", ""));
+        String kind = data.effectiveType();
+        String id = data.id() != null ? data.id() : "";
         String label;
         if ("pm".equals(kind)) {
             boolean fromMe = Username.same(from, me);
-            String peer = fromMe ? String.valueOf(data.get("to")) : from;
+            String peer = fromMe ? String.valueOf(data.to()) : from;
             String rawLabel = fromMe
                     ? "[PM to " + peer + "] "
                     : "[PM from " + peer + roleTag + "] ";
@@ -555,39 +561,40 @@ public final class ChatClient implements WebSocket.Listener {
             String styledRole = roleTag.isEmpty() ? "" : colorize(ANSI_DIM, roleTag);
             label = "[" + colorUsername(from) + styledRole + "] ";
         }
-        String text = Boolean.TRUE.equals(data.get("deleted"))
+        boolean deleted = Boolean.TRUE.equals(data.deleted());
+        String text = deleted
                 ? colorize(ANSI_DIM, "This message was deleted")
-                : String.valueOf(data.getOrDefault("text", ""));
+                : (data.text() != null ? data.text() : "");
         int shortNum = shortIdFor(id);
         String messageId = shortNum > 0 ? colorize(ANSI_DIM, "[#" + shortNum + "] ") : "";
-        String edited = Boolean.TRUE.equals(data.get("edited")) && !Boolean.TRUE.equals(data.get("deleted"))
+        String edited = Boolean.TRUE.equals(data.edited()) && !deleted
                 ? colorize(ANSI_DIM, " (edited)")
                 : "";
-        System.out.println(prefix + messageId + label + text + edited + colorize(ANSI_DIM, formatTime(data.get("time"))));
+        System.out.println(prefix + messageId + label + text + edited + colorize(ANSI_DIM, formatTime(data.time())));
 
-        if (data.get("reply") instanceof Map<?, ?> reply) {
+        if (data.reply() != null) {
             System.out.println(colorize(ANSI_DIM, "  Reply to ")
-                    + colorUsername(String.valueOf(reply.get("from")))
-                    + colorize(ANSI_DIM, ": " + reply.get("text")));
+                    + colorUsername(String.valueOf(data.reply().from()))
+                    + colorize(ANSI_DIM, ": " + data.reply().text()));
         }
-        if (!Boolean.TRUE.equals(data.get("deleted"))) {
-            printPreview(data.get("preview"));
-            boolean hasReactions = printReactions(data.get("reactions"));
+        if (!deleted) {
+            printPreview(data.preview());
+            boolean hasReactions = printReactions(data.reactions());
             if (!prefix.isEmpty() && !hasReactions) {
                 System.out.println(colorize(ANSI_DIM, "  Reactions: none"));
             }
         }
-        printSeen(data.get("seen"), from);
+        printSeen(data.seen(), from);
     }
 
-    private void printPreview(Object rawPreview) {
-        if (!(rawPreview instanceof Map<?, ?> preview)) {
+    private void printPreview(Protocol.LinkPreview preview) {
+        if (preview == null) {
             return;
         }
-        String url = nonBlank(preview.get("url"));
-        String site = nonBlank(preview.get("site"));
-        String title = nonBlank(preview.get("title"));
-        String description = nonBlank(preview.get("description"));
+        String url = nonBlank(preview.url());
+        String site = nonBlank(preview.site());
+        String title = nonBlank(preview.title());
+        String description = nonBlank(preview.description());
         if (title.isEmpty() && description.isEmpty() && site.isEmpty() && url.isEmpty()) {
             return;
         }
@@ -599,11 +606,11 @@ public final class ChatClient implements WebSocket.Listener {
         }
     }
 
-    private static String nonBlank(Object value) {
+    private static String nonBlank(String value) {
         if (value == null) {
             return "";
         }
-        String text = String.valueOf(value).trim();
+        String text = value.trim();
         return text.isEmpty() ? "" : text;
     }
 
@@ -612,22 +619,22 @@ public final class ChatClient implements WebSocket.Listener {
         return (message != null && !message.isBlank()) ? message : e.getClass().getSimpleName();
     }
 
-    private boolean printReactions(Object rawReactions) {
-        if (!(rawReactions instanceof Map<?, ?> reactions) || reactions.isEmpty()) {
+    private boolean printReactions(Map<String, List<String>> reactions) {
+        if (reactions == null || reactions.isEmpty()) {
             return false;
         }
         StringBuilder summary = new StringBuilder("  Reactions: ");
         boolean first = true;
-        for (Map.Entry<?, ?> entry : reactions.entrySet()) {
-            if (!(entry.getValue() instanceof List<?> people) || people.isEmpty()) {
+        for (Map.Entry<String, List<String>> entry : reactions.entrySet()) {
+            List<String> people = entry.getValue();
+            if (people == null || people.isEmpty()) {
                 continue;
             }
             if (!first) {
                 summary.append(", ");
             }
             first = false;
-            summary.append(entry.getKey()).append(" (").append(String.join(", ",
-                    people.stream().map(String::valueOf).toList())).append(")");
+            summary.append(entry.getKey()).append(" (").append(String.join(", ", people)).append(")");
         }
         if (!first) {
             System.out.println(summary);
@@ -635,9 +642,9 @@ public final class ChatClient implements WebSocket.Listener {
         return !first;
     }
 
-    private void printSeen(Object rawSeen, String author) {
-        if (rawSeen instanceof List<?> seen) {
-            List<String> readers = seen.stream().map(String::valueOf)
+    private void printSeen(List<String> seen, String author) {
+        if (seen != null) {
+            List<String> readers = seen.stream()
                     .filter(name -> !Username.same(name, author)).toList();
             if (!readers.isEmpty()) {
                 System.out.println(colorize(ANSI_DIM, "  Seen by " + String.join(", ", readers)));
@@ -645,17 +652,13 @@ public final class ChatClient implements WebSocket.Listener {
         }
     }
 
-    void remember(Map<String, Object> message) {
-        Object rawId = message.get("id");
-        if (!(rawId instanceof String id) || id.isBlank()) {
+    void remember(Protocol.MessagePayload message) {
+        if (message == null || message.id() == null || message.id().isBlank()) {
             return;
         }
+        String id = message.id();
         shortIdFor(id);
-        Map<String, Object> snapshot = new LinkedHashMap<>(message);
-        if (snapshot.containsKey("messageType")) {
-            snapshot.put("type", snapshot.get("messageType"));
-        }
-        recentMessages.put(id, snapshot);
+        recentMessages.put(id, message.normalized());
         while (recentMessages.size() > MessageGuard.HISTORY_LIMIT) {
             String oldest = recentMessages.keySet().iterator().next();
             recentMessages.remove(oldest);
@@ -698,12 +701,12 @@ public final class ChatClient implements WebSocket.Listener {
         return trimmed;
     }
 
-    private String collectUnseenId(Map<String, Object> message) {
-        Object rawId = message.get("id");
-        if (!(rawId instanceof String id) || id.isBlank()
-                || Boolean.TRUE.equals(message.get("deleted"))
-                || Username.same(String.valueOf(message.get("from")), me)
-                || seenByMe(message.get("seen"))) {
+    private String collectUnseenId(Protocol.MessagePayload message) {
+        String id = message.id();
+        if (id == null || id.isBlank()
+                || Boolean.TRUE.equals(message.deleted())
+                || Username.same(message.from(), me)
+                || seenByMe(message.seen())) {
             return null;
         }
         if (!seenMessageIds.add(id)) {
@@ -718,86 +721,68 @@ public final class ChatClient implements WebSocket.Listener {
     private void sendSeenBatch(List<String> ids) throws Exception {
         for (int i = 0; i < ids.size(); i += 30) {
             List<String> chunk = ids.subList(i, Math.min(i + 30, ids.size()));
-            send(Map.of("type", "seen", "ids", List.copyOf(chunk)));
+            send(new Protocol.SeenRequest("seen", List.copyOf(chunk)));
         }
     }
 
-    private void noteSeen(Map<String, Object> message) throws Exception {
+    private void noteSeen(Protocol.MessagePayload message) throws Exception {
         String id = collectUnseenId(message);
         if (id != null) {
-            send(Map.of("type", "seen", "ids", List.of(id)));
+            send(new Protocol.SeenRequest("seen", List.of(id)));
         }
     }
 
-    private boolean shouldPrintUpdate(Map<String, Object> data) {
-        Object rawId = data.get("id");
-        if (!(rawId instanceof String id) || id.isBlank()) {
+    private boolean shouldPrintUpdate(Protocol.MessagePayload data) {
+        String id = data.id();
+        if (id == null || id.isBlank()) {
             return true;
         }
-        Map<String, Object> previous = recentMessages.get(id);
+        Protocol.MessagePayload previous = recentMessages.get(id);
         if (previous == null) {
             return true;
         }
-        return !Objects.equals(previous.get("text"), data.get("text"))
-                || !Objects.equals(Boolean.TRUE.equals(previous.get("deleted")), Boolean.TRUE.equals(data.get("deleted")))
-                || !Objects.equals(Boolean.TRUE.equals(previous.get("edited")), Boolean.TRUE.equals(data.get("edited")))
-                || !Objects.equals(previous.get("reactions"), data.get("reactions"))
-                || !Objects.equals(previous.get("preview"), data.get("preview"));
+        return !Objects.equals(previous.text(), data.text())
+                || !Objects.equals(Boolean.TRUE.equals(previous.deleted()), Boolean.TRUE.equals(data.deleted()))
+                || !Objects.equals(Boolean.TRUE.equals(previous.edited()), Boolean.TRUE.equals(data.edited()))
+                || !Objects.equals(previous.reactions(), data.reactions())
+                || !Objects.equals(previous.preview(), data.preview());
     }
 
-    private void applySeen(Map<String, Object> data) {
-        String user = data.get("user") == null ? "" : String.valueOf(data.get("user"));
-        if (user.isBlank() || !(data.get("ids") instanceof List<?> ids)) {
+    private void applySeen(Protocol.SeenPayload data) {
+        String user = data.user() == null ? "" : data.user();
+        if (user.isBlank() || data.ids() == null) {
             return;
         }
-        for (Object rawId : ids) {
-            if (!(rawId instanceof String id)) {
+        for (String id : data.ids()) {
+            if (id == null) {
                 continue;
             }
-            Map<String, Object> message = recentMessages.get(id);
-            if (message == null || Username.same(String.valueOf(message.get("from")), user)) {
+            Protocol.MessagePayload message = recentMessages.get(id);
+            if (message == null || Username.same(message.from(), user)) {
                 continue;
             }
-            @SuppressWarnings("unchecked")
-            List<String> seen = message.get("seen") instanceof List<?> existing
-                    ? new ArrayList<>(existing.stream().map(String::valueOf).toList())
-                    : new ArrayList<>();
+            List<String> seen = message.seen() != null ? new ArrayList<>(message.seen()) : new ArrayList<>();
             if (seen.stream().noneMatch(name -> Username.same(name, user))) {
                 seen.add(user);
-                message.put("seen", seen);
+                recentMessages.put(id, message.withSeen(List.copyOf(seen)));
             }
         }
     }
 
-    private boolean seenByMe(Object rawSeen) {
-        return rawSeen instanceof List<?> seen
-                && seen.stream().anyMatch(name -> Username.same(String.valueOf(name), me));
+    private boolean seenByMe(List<String> seen) {
+        return seen != null && seen.stream().anyMatch(name -> Username.same(name, me));
     }
 
-    private static Map<String, Object> stringMap(Map<?, ?> source) {
-        Map<String, Object> result = new LinkedHashMap<>();
-        for (Map.Entry<?, ?> entry : source.entrySet()) {
-            result.put(String.valueOf(entry.getKey()), entry.getValue());
-        }
-        return result;
-    }
-
-    private void printUsers(Object users, Object rawRoles, Object rawMuted) {
-        if (users instanceof List<?> list) {
-            Map<String, String> roles = new LinkedHashMap<>();
-            if (rawRoles instanceof Map<?, ?> roleMap) {
-                roleMap.forEach((name, userRole) -> roles.put(String.valueOf(name), String.valueOf(userRole)));
-            }
+    private void printUsers(List<String> list, Map<String, String> rawRoles, List<String> rawMuted) {
+        if (list != null) {
+            Map<String, String> roles = rawRoles != null ? rawRoles : Map.of();
             roles.entrySet().stream()
                     .filter(entry -> Username.same(entry.getKey(), me))
                     .map(Map.Entry::getValue)
                     .findFirst()
                     .ifPresent(value -> role = value);
-            Set<String> muted = rawMuted instanceof List<?> mutedList
-                    ? mutedList.stream().map(String::valueOf).collect(java.util.stream.Collectors.toSet())
-                    : Set.of();
-            String names = String.join(", ", list.stream().map(value -> {
-                String name = String.valueOf(value);
+            Set<String> muted = rawMuted != null ? Set.copyOf(rawMuted) : Set.of();
+            String names = String.join(", ", list.stream().map(name -> {
                 String userRole = roles.entrySet().stream()
                         .filter(entry -> Username.same(entry.getKey(), name))
                         .map(Map.Entry::getValue)
@@ -865,7 +850,7 @@ public final class ChatClient implements WebSocket.Listener {
             }
             if (handleCommand(line)) {
                 userInitiatedClose = true;
-                send(Map.of("type", "leave"));
+                send(new Protocol.SimpleRequest("leave"));
                 ws.sendClose(WebSocket.NORMAL_CLOSURE, "quit");
                 break;
             }
@@ -881,7 +866,7 @@ public final class ChatClient implements WebSocket.Listener {
                 System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
                 return false;
             }
-            send(Map.of("type", "chat", "text", line));
+            send(new Protocol.ChatRequest("chat", line, null));
             return false;
         }
         String[] parts = line.split("\\s+", 3);
@@ -892,7 +877,7 @@ public final class ChatClient implements WebSocket.Listener {
             case "/help" -> System.out.println(HELP_TEXT);
             case "/room" -> printSystem("Current room: #" + currentRoom);
             case "/rooms" -> listActiveRooms();
-            case "/users" -> send(Map.of("type", "users"));
+            case "/users" -> send(new Protocol.SimpleRequest("users"));
             case "/join", "/switch" -> {
                 if (parts.length < 2 || parts[1].isBlank()) {
                     System.out.println("Usage: /join <room>");
@@ -921,35 +906,27 @@ public final class ChatClient implements WebSocket.Listener {
                 if (!password.isEmpty() && (password.length() < 8 || password.length() > 128)) {
                     System.out.println("Room passwords must be 8–128 characters.");
                 } else {
-                    Map<String, Object> payload = new LinkedHashMap<>();
-                    payload.put("type", "privacy");
-                    payload.put("private", true);
-                    payload.put("password", password);
-                    send(payload);
+                    send(new Protocol.PrivacyRequest("privacy", true, password));
                 }
             }
-            case "/public" -> send(Map.of("type", "privacy", "private", false));
-            case "/invite" -> send(Map.of("type", "create-invite"));
-            case "/invites" -> send(Map.of("type", "list-invites"));
+            case "/public" -> send(new Protocol.PrivacyRequest("privacy", false, null));
+            case "/invite" -> send(new Protocol.SimpleRequest("create-invite"));
+            case "/invites" -> send(new Protocol.SimpleRequest("list-invites"));
             case "/revokeinvite" -> {
                 if (parts.length < 2 || parts[1].isBlank()) {
                     System.out.println("Usage: /revokeinvite <token>");
                 } else {
-                    send(Map.of("type", "revoke-invite", "invite", parts[1]));
+                    send(new Protocol.RevokeInviteRequest("revoke-invite", parts[1]));
                 }
             }
-            case "/endroom" -> send(Map.of("type", "end-room"));
+            case "/endroom" -> send(new Protocol.SimpleRequest("end-room"));
             case "/msg" -> {
                 if (parts.length < 3 || parts[2].isBlank()) {
                     System.out.println("Usage: /msg <user> <text>");
                 } else if (parts[2].length() > MessageGuard.MAX_TEXT) {
                     System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
                 } else {
-                    Map<String, Object> payload = new LinkedHashMap<>();
-                    payload.put("type", "pm");
-                    payload.put("to", parts[1]);
-                    payload.put("text", parts[2]);
-                    send(payload);
+                    send(new Protocol.PmRequest("pm", parts[1], parts[2], null));
                 }
             }
             case "/reply" -> {
@@ -957,19 +934,19 @@ public final class ChatClient implements WebSocket.Listener {
                     System.out.println("Usage: /reply <#num|id> <text>");
                 } else {
                     String targetId = resolveMessageId(parts[1]);
-                    Map<String, Object> original = recentMessages.get(targetId);
+                    Protocol.MessagePayload original = recentMessages.get(targetId);
                     if (original == null) {
                         System.out.println("Message not found. Use the #num or ID shown with a recent message.");
                     } else if (parts[2].length() > MessageGuard.MAX_TEXT) {
                         System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
-                    } else if ("pm".equals(original.get("type"))) {
-                        String from = String.valueOf(original.get("from"));
+                    } else if ("pm".equals(original.effectiveType())) {
+                        String from = String.valueOf(original.from());
                         String recipient = Username.same(from, me)
-                                ? String.valueOf(original.get("to"))
+                                ? String.valueOf(original.to())
                                 : from;
-                        send(Map.of("type", "pm", "to", recipient, "text", parts[2], "replyTo", targetId));
+                        send(new Protocol.PmRequest("pm", recipient, parts[2], targetId));
                     } else {
-                        send(Map.of("type", "chat", "text", parts[2], "replyTo", targetId));
+                        send(new Protocol.ChatRequest("chat", parts[2], targetId));
                     }
                 }
             }
@@ -979,21 +956,21 @@ public final class ChatClient implements WebSocket.Listener {
                 } else if (parts[2].length() > MessageGuard.MAX_TEXT) {
                     System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
                 } else {
-                    send(Map.of("type", "edit", "id", resolveMessageId(parts[1]), "text", parts[2]));
+                    send(new Protocol.EditRequest("edit", resolveMessageId(parts[1]), parts[2]));
                 }
             }
             case "/delete" -> {
                 if (parts.length < 2 || parts[1].isBlank()) {
                     System.out.println("Usage: /delete <#num|id>");
                 } else {
-                    send(Map.of("type", "delete", "id", resolveMessageId(parts[1])));
+                    send(new Protocol.IdRequest("delete", resolveMessageId(parts[1])));
                 }
             }
             case "/react" -> {
                 if (parts.length < 3 || parts[1].isBlank() || parts[2].isBlank()) {
                     System.out.println("Usage: /react <#num|id> <emoji>");
                 } else {
-                    send(Map.of("type", "react", "id", resolveMessageId(parts[1]), "emoji", parts[2]));
+                    send(new Protocol.ReactRequest("react", resolveMessageId(parts[1]), parts[2]));
                 }
             }
             case "/kick", "/mute", "/unmute", "/promote", "/demote", "/transfer" -> {
@@ -1001,7 +978,7 @@ public final class ChatClient implements WebSocket.Listener {
                     System.out.println("Usage: " + parts[0] + " <user>");
                 } else {
                     String type = parts[0].substring(1).toLowerCase();
-                    send(Map.of("type", type, "to", parts[1]));
+                    send(new Protocol.ModerationRequest(type, parts[1]));
                 }
             }
             default -> System.out.println("Unknown command. Type /help.");
@@ -1025,29 +1002,13 @@ public final class ChatClient implements WebSocket.Listener {
         return role;
     }
 
-    private void send(Map<String, Object> payload) throws Exception {
+    private void send(Object payload) throws Exception {
         webSocket.sendText(mapper.writeValueAsString(payload), true);
     }
 
-    Map<String, Object> joinPayload(String room, String username, String credential) {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("type", "join");
-        payload.put("room", room);
-        payload.put("username", username);
-        payload.put("token", deviceToken());
-        if (requestedLifetime != null && !requestedLifetime.isBlank()) {
-            payload.put("lifetime", requestedLifetime);
-        }
-        if (createPrivate) {
-            payload.put("privateRoom", true);
-        }
-        if (createPassword != null && !createPassword.isEmpty()) {
-            payload.put("password", createPassword);
-        }
-        if (credential != null && !credential.isBlank()) {
-            payload.put("access", credential);
-        }
-        return payload;
+    Protocol.JoinRequest joinPayload(String room, String username, String credential) {
+        return Protocol.JoinRequest.of(
+                room, username, deviceToken(), requestedLifetime, createPrivate, createPassword, credential);
     }
 
     void listActiveRooms() {
@@ -1062,17 +1023,15 @@ public final class ChatClient implements WebSocket.Listener {
                 printError("Could not fetch rooms (HTTP " + response.statusCode() + ").");
                 return;
             }
-            List<Map<String, Object>> rooms = mapper.readValue(response.body(), LIST_OF_MAPS);
+            List<Protocol.RoomSummary> rooms = mapper.readValue(response.body(), ROOM_SUMMARIES_TYPE);
             if (rooms.isEmpty()) {
                 printSystem("No active public rooms.");
                 return;
             }
             printSystem("Active public rooms:");
-            for (Map<String, Object> entry : rooms) {
-                String name = String.valueOf(entry.get("room"));
-                Object users = entry.getOrDefault("users", 0);
+            for (Protocol.RoomSummary entry : rooms) {
                 String lifetime = formatRoomLifetime(entry);
-                System.out.println("  " + colorize(ANSI_SYSTEM, "#" + name) + " — " + users + " online" + lifetime);
+                System.out.println("  " + colorize(ANSI_SYSTEM, "#" + entry.room()) + " — " + entry.users() + " online" + lifetime);
             }
         } catch (Exception e) {
             printError("Could not fetch rooms: " + e.getMessage());
@@ -1085,18 +1044,18 @@ public final class ChatClient implements WebSocket.Listener {
         return URI.create(scheme + "://" + authority);
     }
 
-    private static String formatRoomLifetime(Map<String, Object> entry) {
-        Object expiresAt = entry.get("expiresAt");
+    private static String formatRoomLifetime(Protocol.RoomSummary entry) {
+        String expiresAt = entry.expiresAt();
         if (expiresAt != null) {
             try {
-                long seconds = Math.max(0L, Duration.between(Instant.now(), Instant.parse(String.valueOf(expiresAt))).getSeconds());
+                long seconds = Math.max(0L, Duration.between(Instant.now(), Instant.parse(expiresAt)).getSeconds());
                 long hours = seconds / 3600;
                 long minutes = (seconds % 3600) / 60;
                 return hours > 0 ? " (ends in " + hours + "h " + minutes + "m)" : " (ends in " + minutes + "m)";
             } catch (Exception ignored) {
             }
         }
-        if ("last".equals(entry.get("lifetime"))) {
+        if ("last".equals(entry.lifetime())) {
             return " (ends when last person leaves)";
         }
         return "";
@@ -1135,18 +1094,18 @@ public final class ChatClient implements WebSocket.Listener {
         return reconnecting;
     }
 
-    private String inviteUrl(Object rawInvite) {
+    private String inviteUrl(String invite) {
         String scheme = "wss".equalsIgnoreCase(serverUri.getScheme()) ? "https" : "http";
         String authority = serverUri.getHost() + (serverUri.getPort() < 0 ? "" : ":" + serverUri.getPort());
-        return scheme + "://" + authority + "/?invite=" + rawInvite + "#" + currentRoom;
+        return scheme + "://" + authority + "/?invite=" + invite + "#" + currentRoom;
     }
 
-    private void printInvites(Object rawInvites) {
-        if (!(rawInvites instanceof List<?> invites) || invites.isEmpty()) {
+    private void printInvites(List<String> invites) {
+        if (invites == null || invites.isEmpty()) {
             System.out.println("No active invite links.");
             return;
         }
-        for (Object invite : invites) {
+        for (String invite : invites) {
             System.out.println(inviteUrl(invite));
         }
     }

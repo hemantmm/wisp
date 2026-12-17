@@ -74,26 +74,28 @@ class ClientRegistryTest {
     @Test
     void broadcastAndDirectDeliveryRespectOnlineStatus() {
         ClientRegistry registry = new ClientRegistry();
-        List<Map<String, Object>> aliceInbox = new ArrayList<>();
-        List<Map<String, Object>> bobInbox = new ArrayList<>();
+        List<Object> aliceInbox = new ArrayList<>();
+        List<Object> bobInbox = new ArrayList<>();
 
         registry.claim("alice", "token-alice-123", aliceInbox::add);
         registry.claim("bob", "token-bob-12345", bobInbox::add);
 
-        Map<String, Object> msg = Map.of("type", "chat", "text", "hi");
+        Protocol.MessagePayload msg = Protocol.MessagePayload.chat(
+                "general", "m1", "alice", "member", "hi", null, null, null);
         registry.broadcastExcept("ALICE", msg);
         assertTrue(aliceInbox.isEmpty());
         assertEquals(1, bobInbox.size());
 
-        assertTrue(registry.sendTo("ALICE", Map.of("type", "pm", "text", "secret")));
+        assertTrue(registry.sendTo("ALICE", Protocol.MessagePayload.pm(
+                "general", "m2", "bob", "member", "alice", "secret", null, null, null)));
         assertEquals(1, aliceInbox.size());
 
         assertFalse(registry.sendTo("missing", msg));
         assertFalse(registry.sendTo("bad name", msg));
 
-        Map<String, Object> users = registry.usersPayload();
-        assertEquals("users", users.get("type"));
-        assertEquals(List.of("alice", "bob"), users.get("users"));
+        Protocol.UsersPayload users = registry.usersPayload();
+        assertEquals("users", users.type());
+        assertEquals(List.of("alice", "bob"), users.users());
     }
 
     @Test

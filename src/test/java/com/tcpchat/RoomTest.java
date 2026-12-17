@@ -1,5 +1,7 @@
 package com.tcpchat;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -53,12 +55,12 @@ class RoomTest {
 
             assertTrue(room.open("alice", "1h"));
             assertTrue(room.isOpen());
-            assertEquals("1h", room.roomFields().get("lifetime"));
-            assertEquals("alice", room.roomFields().get("creator"));
-            assertNotNull(room.roomFields().get("expiresAt"));
+            assertEquals("1h", room.roomFields().lifetime());
+            assertEquals("alice", room.roomFields().creator());
+            assertNotNull(room.roomFields().expiresAt());
 
             assertTrue(room.open("bob", "24h"));
-            assertEquals("1h", room.roomFields().get("lifetime"));
+            assertEquals("1h", room.roomFields().lifetime());
         } finally {
             scheduler.shutdownNow();
         }
@@ -69,15 +71,16 @@ class RoomTest {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
         try {
             Room room = new Room("standup", scheduler, null);
-            Map<String, Object> msg = Map.of("id", "msg-1", "from", "alice", "text", "Morning team!");
+            Protocol.MessagePayload msg = Protocol.MessagePayload.chat(
+                    "standup", "msg-1", "alice", "member", "Morning team!", null, null, null);
 
             assertFalse(room.remember(msg));
             room.open("alice", "last");
             assertTrue(room.remember(msg));
 
-            List<Map<String, Object>> history = room.history().forUser("alice");
+            List<Protocol.MessagePayload> history = room.history().forUser("alice");
             assertEquals(1, history.size());
-            assertEquals("Morning team!", history.get(0).get("text"));
+            assertEquals("Morning team!", history.get(0).text());
         } finally {
             scheduler.shutdownNow();
         }
@@ -115,8 +118,8 @@ class RoomTest {
             assertTrue(room.demote("owner", "mod"));
             assertEquals("member", room.roleOf("mod"));
 
-            room.remember(Map.of("id", "public-1", "type", "chat", "from", "member", "text", "Public"));
-            room.remember(Map.of("id", "private-1", "type", "pm", "from", "member", "to", "owner", "text", "Private"));
+            room.remember(Protocol.MessagePayload.chat("moderated", "public-1", "member", "member", "Public", null, null, null));
+            room.remember(Protocol.MessagePayload.pm("moderated", "private-1", "member", "member", "owner", "Private", null, null, null));
             assertNotNull(room.history().deleteByModerator("public-1"));
             assertNull(room.history().deleteByModerator("private-1"));
 
@@ -145,21 +148,19 @@ class RoomTest {
             assertTrue(room.configurePrivacy("owner", true, "correct horse battery"));
             assertTrue(room.isPrivate());
             assertTrue(room.hasPassword());
-            assertFalse(room.roomFields().containsKey("password"));
-            assertTrue(room.roomFields().containsKey("creator"));
-            assertTrue(room.roomFields().containsKey("expiresAt"));
-            assertTrue(room.roomFields().containsKey("messageSeq"));
+            assertNotNull(room.roomFields().creator());
+            assertNotNull(room.roomFields().expiresAt());
+            assertNotNull(room.roomFields().messageSeq());
 
-            Map<String, Object> publicStatus = room.roomStatus();
-            assertEquals("private-room", publicStatus.get("room"));
-            assertEquals(true, publicStatus.get("open"));
-            assertEquals(true, publicStatus.get("private"));
-            assertEquals(true, publicStatus.get("hasPassword"));
-            assertFalse(publicStatus.containsKey("creator"));
-            assertFalse(publicStatus.containsKey("lifetime"));
-            assertFalse(publicStatus.containsKey("expiresAt"));
-            assertFalse(publicStatus.containsKey("messageSeq"));
-            assertFalse(publicStatus.containsKey("password"));
+            Protocol.RoomStatus publicStatus = room.roomStatus();
+            assertEquals("private-room", publicStatus.room());
+            assertTrue(publicStatus.open());
+            assertEquals(Boolean.TRUE, publicStatus.isPrivate());
+            assertEquals(Boolean.TRUE, publicStatus.hasPassword());
+            assertNull(publicStatus.creator());
+            assertNull(publicStatus.lifetime());
+            assertNull(publicStatus.expiresAt());
+            assertNull(publicStatus.messageSeq());
 
             assertTrue(room.canJoin("member", "token-member-123", null, null));
             assertFalse(room.canJoin("stranger", "token-stranger-123", null, null));
@@ -205,7 +206,7 @@ class RoomTest {
             hidden.open("hidden-owner", "1h");
             hidden.configurePrivacy("hidden-owner", true, "");
             assertEquals(1, manager.listActiveRooms().size());
-            assertEquals("listed", manager.listActiveRooms().get(0).get("room"));
+            assertEquals("listed", manager.listActiveRooms().get(0).room());
         } finally {
             scheduler.shutdownNow();
         }
@@ -219,7 +220,7 @@ class RoomTest {
             Room room = new Room("ephemeral", scheduler, r -> closed.set(true));
             room.open("alice", "last");
 
-            List<Map<String, Object>> received = new ArrayList<>();
+            List<Object> received = new ArrayList<>();
             ChatConnection conn = received::add;
 
             assertEquals(ClientRegistry.Claim.NEW, room.registry().claim("alice", "token-12345", conn));
@@ -257,10 +258,10 @@ class RoomTest {
             assertEquals(1, general.registry().usernames().size());
             assertEquals(2, engineering.registry().usernames().size());
 
-            List<Map<String, Object>> active = manager.listActiveRooms();
+            List<Protocol.RoomSummary> active = manager.listActiveRooms();
             assertEquals(2, active.size());
-            assertEquals("engineering", active.get(0).get("room"));
-            assertEquals("general", active.get(1).get("room"));
+            assertEquals("engineering", active.get(0).room());
+            assertEquals("general", active.get(1).room());
 
             engineering.endRoom(false);
             assertNull(manager.get("engineering"));
@@ -282,33 +283,32 @@ class RoomTest {
             if ("https://example.com/slow".equals(uri.toString())) {
                 started.countDown();
                 release.await(3, TimeUnit.SECONDS);
-                return Map.of("url", uri.toString(), "title", "Slow Example", "site", "example.com");
+                return new Protocol.LinkPreview(uri.toString(), "example.com", "Slow Example", null, null);
             }
             if ("https://example.com/empty".equals(uri.toString())) {
                 return null;
             }
-            return Map.of("url", uri.toString(), "title", "Call " + n);
+            return new Protocol.LinkPreview(uri.toString(), null, "Call " + n, null, null);
         });
         try {
             assertNull(previews.cachedForText("check https://example.com/slow."));
 
-            CompletableFuture<Map<String, Object>> f1 = previews.forTextAsync("look https://example.com/slow.");
-            CompletableFuture<Map<String, Object>> f2 = previews.forTextAsync("again https://example.com/slow)");
+            CompletableFuture<Protocol.LinkPreview> f1 = previews.forTextAsync("look https://example.com/slow.");
+            CompletableFuture<Protocol.LinkPreview> f2 = previews.forTextAsync("again https://example.com/slow)");
             assertTrue(started.await(2, TimeUnit.SECONDS));
             assertEquals(1, calls.get());
             release.countDown();
 
-            Map<String, Object> r1 = f1.get(2, TimeUnit.SECONDS);
-            Map<String, Object> r2 = f2.get(2, TimeUnit.SECONDS);
+            Protocol.LinkPreview r1 = f1.get(2, TimeUnit.SECONDS);
+            Protocol.LinkPreview r2 = f2.get(2, TimeUnit.SECONDS);
             assertNotNull(r1);
-            assertEquals("Slow Example", r1.get("title"));
+            assertEquals("Slow Example", r1.title());
             assertNotNull(r2);
-            assertEquals("Slow Example", r2.get("title"));
-            assertNotSame(r1, r2);
+            assertEquals("Slow Example", r2.title());
 
-            Map<String, Object> cached = previews.cachedForText("https://example.com/slow");
+            Protocol.LinkPreview cached = previews.cachedForText("https://example.com/slow");
             assertNotNull(cached);
-            assertEquals("Slow Example", cached.get("title"));
+            assertEquals("Slow Example", cached.title());
             assertNotNull(previews.forTextAsync("https://example.com/slow").get(1, TimeUnit.SECONDS));
             assertEquals(1, calls.get());
 
@@ -382,10 +382,10 @@ class RoomTest {
         CountDownLatch hang = new CountDownLatch(1);
         LinkPreviews previews = new LinkPreviews(uri -> {
             hang.await(5, TimeUnit.SECONDS);
-            return Map.of("url", uri.toString(), "title", "Never");
+            return new Protocol.LinkPreview(uri.toString(), null, "Never", null, null);
         }, Duration.ofMillis(100));
         try {
-            Map<String, Object> result = previews.forTextAsync("https://example.com/hang")
+            Protocol.LinkPreview result = previews.forTextAsync("https://example.com/hang")
                     .get(1, TimeUnit.SECONDS);
             assertNull(result);
         } finally {
@@ -397,17 +397,18 @@ class RoomTest {
     @Test
     void historyAttachPreview() {
         RoomHistory history = new RoomHistory();
-        history.add(Map.of("id", "m1", "type", "chat", "from", "alice", "text", "see https://example.com/a"));
-        history.add(Map.of("id", "m2", "type", "chat", "from", "alice", "text", "see https://example.com/b"));
+        history.add(Protocol.MessagePayload.chat("general", "m1", "alice", "member", "see https://example.com/a", null, null, null));
+        history.add(Protocol.MessagePayload.chat("general", "m2", "alice", "member", "see https://example.com/b", null, null, null));
 
-        assertNull(history.attachPreview("m1", "stale text", Map.of("url", "https://example.com/a")));
-        Map<String, Object> attached = history.attachPreview("m1", "see https://example.com/a",
-                Map.of("url", "https://example.com/a", "title", "Example A"));
+        assertNull(history.attachPreview("m1", "stale text", new Protocol.LinkPreview("https://example.com/a", null, null, null, null)));
+        Protocol.MessagePayload attached = history.attachPreview("m1", "see https://example.com/a",
+                new Protocol.LinkPreview("https://example.com/a", null, "Example A", null, null));
         assertNotNull(attached);
-        assertNotNull(attached.get("preview"));
+        assertNotNull(attached.preview());
 
         history.delete("m2", "alice");
-        assertNull(history.attachPreview("m2", "see https://example.com/b", Map.of("url", "https://example.com/b")));
+        assertNull(history.attachPreview("m2", "see https://example.com/b",
+                new Protocol.LinkPreview("https://example.com/b", null, null, null, null)));
     }
 
     @Test
@@ -465,10 +466,10 @@ class RoomTest {
     @Test
     void batchedSeenReceipts() {
         RoomHistory history = new RoomHistory();
-        history.add(Map.of("id", "c1", "type", "chat", "from", "alice", "text", "hi"));
-        history.add(Map.of("id", "c2", "type", "chat", "from", "bob", "text", "self"));
-        history.add(Map.of("id", "p1", "type", "pm", "from", "alice", "to", "bob", "text", "psst"));
-        history.add(Map.of("id", "p2", "type", "pm", "from", "alice", "to", "carol", "text", "secret"));
+        history.add(Protocol.MessagePayload.chat("general", "c1", "alice", "member", "hi", null, null, null));
+        history.add(Protocol.MessagePayload.chat("general", "c2", "bob", "member", "self", null, null, null));
+        history.add(Protocol.MessagePayload.pm("general", "p1", "alice", "member", "bob", "psst", null, null, null));
+        history.add(Protocol.MessagePayload.pm("general", "p2", "alice", "member", "carol", "secret", null, null, null));
 
         RoomHistory.SeenBatch batch = history.markSeen(List.of("c1", "c2", "p1", "p2", "c1"), "bob");
         assertEquals(List.of("c1"), batch.publicIds());
@@ -483,10 +484,11 @@ class RoomTest {
     @Test
     void cliShortMessageIdsResolveAndStayStable() {
         ChatClient client = new ChatClient("general");
-        client.remember(Map.of("id", "uuid-first", "type", "chat", "from", "alice", "text", "first"));
-        client.remember(Map.of("id", "uuid-second", "type", "chat", "from", "bob", "text", "second"));
+        client.remember(Protocol.MessagePayload.chat("general", "uuid-first", "alice", "member", "first", null, null, null));
+        client.remember(Protocol.MessagePayload.chat("general", "uuid-second", "bob", "member", "second", null, null, null));
         // Updating existing message preserves its short ID
-        client.remember(Map.of("id", "uuid-first", "type", "chat", "from", "alice", "text", "edited", "edited", true));
+        client.remember(new Protocol.MessagePayload(
+                "chat", null, "general", "uuid-first", "alice", "member", null, "edited", null, null, null, true, null, null, null));
 
         assertEquals(1, client.shortIdFor("uuid-first"));
         assertEquals(2, client.shortIdFor("uuid-second"));
@@ -543,14 +545,14 @@ class RoomTest {
         RoomHistory history = new RoomHistory();
         assertEquals(0L, history.publicSequence());
 
-        history.add(Map.of("id", "c1", "type", "chat", "from", "alice", "text", "public 1"));
+        history.add(Protocol.MessagePayload.chat("general", "c1", "alice", "member", "public 1", null, null, null));
         assertEquals(1L, history.publicSequence());
 
         // PMs must not advance public channel unread sequence
-        history.add(Map.of("id", "p1", "type", "pm", "from", "alice", "to", "bob", "text", "whisper"));
+        history.add(Protocol.MessagePayload.pm("general", "p1", "alice", "member", "bob", "whisper", null, null, null));
         assertEquals(1L, history.publicSequence());
 
-        history.add(Map.of("id", "c2", "type", "chat", "from", "bob", "text", "public 2"));
+        history.add(Protocol.MessagePayload.chat("general", "c2", "bob", "member", "public 2", null, null, null));
         assertEquals(2L, history.publicSequence());
 
         history.clear();
@@ -560,27 +562,72 @@ class RoomTest {
     @Test
     void historyEvictsPublicAndPrivateMessagesIndependently() {
         RoomHistory history = new RoomHistory();
-        history.add(Map.of("id", "pm-early", "type", "pm", "from", "alice", "to", "bob", "text", "secret"));
+        history.add(Protocol.MessagePayload.pm("general", "pm-early", "alice", "member", "bob", "secret", null, null, null));
 
         for (int i = 1; i <= MessageGuard.HISTORY_LIMIT + 10; i++) {
-            history.add(Map.of("id", "chat-" + i, "type", "chat", "from", "carol", "text", "public " + i));
+            history.add(Protocol.MessagePayload.chat("general", "chat-" + i, "carol", "member", "public " + i, null, null, null));
         }
 
-        List<Map<String, Object>> aliceHistory = history.forUser("alice");
+        List<Protocol.MessagePayload> aliceHistory = history.forUser("alice");
         assertEquals(MessageGuard.HISTORY_LIMIT + 1, aliceHistory.size());
-        assertEquals("pm-early", aliceHistory.get(0).get("id"));
-        assertEquals("chat-11", aliceHistory.get(1).get("id"));
+        assertEquals("pm-early", aliceHistory.get(0).id());
+        assertEquals("chat-11", aliceHistory.get(1).id());
         assertEquals(MessageGuard.HISTORY_LIMIT, history.forUser("carol").size());
 
         for (int i = 1; i <= MessageGuard.HISTORY_LIMIT + 5; i++) {
-            history.add(Map.of("id", "pm-" + i, "type", "pm", "from", "alice", "to", "bob", "text", "whisper " + i));
+            history.add(Protocol.MessagePayload.pm("general", "pm-" + i, "alice", "member", "bob", "whisper " + i, null, null, null));
         }
 
-        List<Map<String, Object>> bobHistory = history.forUser("bob");
+        List<Protocol.MessagePayload> bobHistory = history.forUser("bob");
         assertEquals(MessageGuard.HISTORY_LIMIT * 2, bobHistory.size());
-        assertEquals("chat-11", bobHistory.get(0).get("id"));
+        assertEquals("chat-11", bobHistory.get(0).id());
         assertNull(history.messageForUser("pm-early", "alice"));
         assertNotNull(history.messageForUser("pm-6", "alice"));
+    }
+
+    @Test
+    void welcomePayloadPreservesTypeAndRoomFields() throws Exception {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Room room = new Room("welcome-check", scheduler, null);
+            ChatConnection conn = payload -> {};
+            room.registry().claim("alice", "token-alice-1234", conn);
+            room.open("alice", "1h", true, "secretpass99");
+
+            Protocol.UsersPayload users = room.usersPayload();
+            assertEquals("users", users.type());
+
+            Protocol.WelcomePayload welcome = Protocol.WelcomePayload.of(
+                    room.name(),
+                    "alice",
+                    false,
+                    room.history().forUser("alice"),
+                    room.roomFields(),
+                    users,
+                    room.roleOf("alice"));
+            assertEquals("welcome", welcome.type());
+            assertEquals("welcome-check", welcome.room());
+            assertEquals("alice", welcome.username());
+            assertTrue(welcome.open());
+            assertTrue(welcome.isPrivate());
+            assertTrue(welcome.hasPassword());
+            assertEquals("owner", welcome.role());
+            assertEquals(List.of("alice"), welcome.users());
+
+            ObjectMapper mapper = new ObjectMapper();
+            JsonNode json = mapper.readTree(mapper.writeValueAsString(welcome));
+            assertEquals("welcome", json.get("type").asText());
+            assertTrue(json.get("private").asBoolean());
+            assertTrue(json.get("hasPassword").asBoolean());
+            assertFalse(json.has("isPrivate"));
+
+            JsonNode statusJson = mapper.readTree(mapper.writeValueAsString(room.roomStatus()));
+            assertTrue(statusJson.get("private").asBoolean());
+            assertFalse(statusJson.has("creator"));
+            assertFalse(statusJson.has("expiresAt"));
+        } finally {
+            scheduler.shutdownNow();
+        }
     }
 
     @Test

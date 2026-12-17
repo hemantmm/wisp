@@ -1,0 +1,268 @@
+package com.tcpchat;
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
+
+import java.util.List;
+import java.util.Map;
+
+public final class Protocol {
+    private Protocol() {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record IncomingMessage(
+            String type,
+            String room,
+            String username,
+            String token,
+            String lifetime,
+            Boolean privateRoom,
+            @JsonProperty("private") Boolean isPrivate,
+            String password,
+            String invite,
+            String access,
+            String text,
+            String replyTo,
+            String to,
+            String id,
+            String emoji,
+            List<String> ids) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record JoinRequest(
+            String type,
+            String room,
+            String username,
+            String token,
+            String lifetime,
+            Boolean privateRoom,
+            String password,
+            String access) {
+        static JoinRequest of(String room, String username, String token, String lifetime,
+                              boolean privateRoom, String password, String access) {
+            return new JoinRequest(
+                    "join",
+                    room,
+                    username,
+                    token,
+                    lifetime != null && !lifetime.isBlank() ? lifetime : null,
+                    privateRoom ? Boolean.TRUE : null,
+                    password != null && !password.isEmpty() ? password : null,
+                    access != null && !access.isBlank() ? access : null);
+        }
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record ChatRequest(String type, String text, String replyTo) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record PmRequest(String type, String to, String text, String replyTo) {}
+
+    record EditRequest(String type, String id, String text) {}
+
+    record IdRequest(String type, String id) {}
+
+    record ReactRequest(String type, String id, String emoji) {}
+
+    record ModerationRequest(String type, String to) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record PrivacyRequest(String type, @JsonProperty("private") boolean isPrivate, String password) {}
+
+    record RevokeInviteRequest(String type, String invite) {}
+
+    record SeenRequest(String type, List<String> ids) {}
+
+    record SimpleRequest(String type) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record ReplySnapshot(String id, String from, String text) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record LinkPreview(String url, String site, String title, String description, String image) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record MessagePayload(
+            String type,
+            String messageType,
+            String room,
+            String id,
+            String from,
+            String fromRole,
+            String to,
+            String text,
+            String time,
+            ReplySnapshot reply,
+            LinkPreview preview,
+            Boolean edited,
+            Boolean deleted,
+            Map<String, List<String>> reactions,
+            List<String> seen) {
+        static MessagePayload chat(String room, String id, String from, String fromRole, String text,
+                                   String time, ReplySnapshot reply, LinkPreview preview) {
+            return new MessagePayload("chat", null, room, id, from, fromRole, null,
+                    text, time, reply, preview, null, null, null, null);
+        }
+
+        static MessagePayload pm(String room, String id, String from, String fromRole, String to, String text,
+                                 String time, ReplySnapshot reply, LinkPreview preview) {
+            return new MessagePayload("pm", null, room, id, from, fromRole, to,
+                    text, time, reply, preview, null, null, null, null);
+        }
+
+        String effectiveType() {
+            return messageType != null && !messageType.isBlank() ? messageType : (type != null ? type : "");
+        }
+
+        MessagePayload normalized() {
+            if (messageType == null || messageType.isBlank()) {
+                return this;
+            }
+            return new MessagePayload(messageType, messageType, room, id, from, fromRole, to,
+                    text, time, reply, preview, edited, deleted, reactions, seen);
+        }
+
+        MessagePayload asUpdate(String roomName) {
+            return new MessagePayload("update", type, roomName, id, from, fromRole, to,
+                    text, time, reply, preview, edited, deleted, reactions, seen);
+        }
+
+        MessagePayload withSeen(List<String> updatedSeen) {
+            return new MessagePayload(type, messageType, room, id, from, fromRole, to,
+                    text, time, reply, preview, edited, deleted, reactions, updatedSeen);
+        }
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record RoomStatus(
+            String room,
+            boolean open,
+            String lifetime,
+            String creator,
+            @JsonProperty("private") Boolean isPrivate,
+            Boolean hasPassword,
+            Long messageSeq,
+            String expiresAt) {
+        static RoomStatus closed(String room) {
+            return new RoomStatus(room, false, null, null, null, null, null, null);
+        }
+
+        static RoomStatus privateSummary(String room, boolean hasPassword) {
+            return new RoomStatus(room, true, null, null, Boolean.TRUE, hasPassword, null, null);
+        }
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record RoomSummary(
+            String room,
+            boolean open,
+            int users,
+            @JsonProperty("private") boolean isPrivate,
+            long messageSeq,
+            String lifetime,
+            String expiresAt) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record UsersPayload(
+            String type,
+            List<String> users,
+            Map<String, String> roles,
+            List<String> mutedUsers) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record WelcomePayload(
+            String type,
+            String room,
+            String username,
+            boolean reconnected,
+            List<MessagePayload> history,
+            boolean open,
+            String lifetime,
+            String creator,
+            @JsonProperty("private") boolean isPrivate,
+            boolean hasPassword,
+            long messageSeq,
+            String expiresAt,
+            List<String> users,
+            Map<String, String> roles,
+            List<String> mutedUsers,
+            String role) {
+        static WelcomePayload of(
+                String room,
+                String username,
+                boolean reconnected,
+                List<MessagePayload> history,
+                RoomStatus roomStatus,
+                UsersPayload usersPayload,
+                String role) {
+            return new WelcomePayload(
+                    "welcome",
+                    room,
+                    username,
+                    reconnected,
+                    history,
+                    roomStatus.open(),
+                    roomStatus.lifetime(),
+                    roomStatus.creator(),
+                    Boolean.TRUE.equals(roomStatus.isPrivate()),
+                    Boolean.TRUE.equals(roomStatus.hasPassword()),
+                    roomStatus.messageSeq() != null ? roomStatus.messageSeq() : 0L,
+                    roomStatus.expiresAt(),
+                    usersPayload.users(),
+                    usersPayload.roles(),
+                    usersPayload.mutedUsers(),
+                    role);
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record RoomsPayload(String type, List<RoomSummary> rooms) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record RoomSeqPayload(String type, String room, long messageSeq) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record NoticePayload(String type, String room, String text) {
+        static NoticePayload system(String text) {
+            return new NoticePayload("system", null, text);
+        }
+
+        static NoticePayload error(String text) {
+            return new NoticePayload("error", null, text);
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record PongPayload(String type) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record TypingPayload(String type, String room, String from, String to) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record SeenPayload(String type, String room, String user, List<String> ids) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record PrivacyPayload(
+            String type,
+            String room,
+            @JsonProperty("private") boolean isPrivate,
+            boolean hasPassword) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record InviteCreatedPayload(String type, String room, String invite) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record InvitesPayload(String type, String room, List<String> invites) {}
+
+    record ErrorResponse(String error) {}
+}

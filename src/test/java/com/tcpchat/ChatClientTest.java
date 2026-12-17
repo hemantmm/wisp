@@ -19,6 +19,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -134,7 +135,8 @@ class ChatClientTest {
     void rememberEvictsOldestShortIdsPastHistoryLimit() {
         ChatClient client = new ChatClient("general");
         for (int i = 1; i <= MessageGuard.HISTORY_LIMIT + 5; i++) {
-            client.remember(Map.of("id", "id-" + i, "type", "chat", "from", "alice", "text", "msg " + i));
+            client.remember(Protocol.MessagePayload.chat(
+                    "general", "id-" + i, "alice", "member", "msg " + i, null, null, null));
         }
         // Oldest short IDs (1..5) were evicted, so #1 falls back to raw "#1" instead of stale id-1
         assertEquals("#1", client.resolveMessageId("#1"));
@@ -198,9 +200,9 @@ class ChatClientTest {
                 "private", true,
                 "users", List.of("alice")
         )));
-        Map<String, Object> nextJoin = client.joinPayload("lobby", "alice", "");
-        assertFalse(nextJoin.containsKey("privateRoom"));
-        assertFalse(nextJoin.containsKey("password"));
+        Protocol.JoinRequest nextJoin = client.joinPayload("lobby", "alice", "");
+        assertNull(nextJoin.privateRoom());
+        assertNull(nextJoin.password());
     }
 
     @Test

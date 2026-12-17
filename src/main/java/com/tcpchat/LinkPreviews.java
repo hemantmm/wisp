@@ -12,7 +12,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -32,7 +31,7 @@ import java.util.regex.Pattern;
 final class LinkPreviews {
     @FunctionalInterface
     interface Fetcher {
-        Map<String, Object> fetch(URI uri) throws Exception;
+        Protocol.LinkPreview fetch(URI uri) throws Exception;
     }
 
     private static final Pattern URL = Pattern.compile("https?://[^\\s<>\"]+");
@@ -63,7 +62,7 @@ final class LinkPreviews {
             return size() > MAX_CACHE_ENTRIES;
         }
     };
-    private final ConcurrentHashMap<String, CompletableFuture<Map<String, Object>>> inFlight = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<Protocol.LinkPreview>> inFlight = new ConcurrentHashMap<>();
     private final Fetcher fetcher;
     private final Duration fetchTimeout;
 
@@ -87,7 +86,7 @@ final class LinkPreviews {
         watchdog.shutdownNow();
     }
 
-    private record CacheEntry(Map<String, Object> preview, long expiresAtMs) {}
+    private record CacheEntry(Protocol.LinkPreview preview, long expiresAtMs) {}
 
     static String extractUrl(String text) {
         if (text == null || text.isEmpty()) {
@@ -100,23 +99,23 @@ final class LinkPreviews {
         return trimTrailing(matcher.group());
     }
 
-    Map<String, Object> cachedForText(String text) {
+    Protocol.LinkPreview cachedForText(String text) {
         String raw = extractUrl(text);
         if (raw == null) {
             return null;
         }
         CacheEntry entry = cachedEntry(raw);
-        return entry == null ? null : copyPreview(entry.preview());
+        return entry == null ? null : entry.preview();
     }
 
-    CompletableFuture<Map<String, Object>> forTextAsync(String text) {
+    CompletableFuture<Protocol.LinkPreview> forTextAsync(String text) {
         String raw = extractUrl(text);
         if (raw == null) {
             return CompletableFuture.completedFuture(null);
         }
         CacheEntry entry = cachedEntry(raw);
         if (entry != null) {
-            return CompletableFuture.completedFuture(copyPreview(entry.preview()));
+            return CompletableFuture.completedFuture(entry.preview());
         }
         URI uri;
         try {
@@ -126,10 +125,10 @@ final class LinkPreviews {
             return CompletableFuture.completedFuture(null);
         }
 
-        CompletableFuture<Map<String, Object>> created = new CompletableFuture<>();
-        CompletableFuture<Map<String, Object>> existing = inFlight.putIfAbsent(raw, created);
+        CompletableFuture<Protocol.LinkPreview> created = new CompletableFuture<>();
+        CompletableFuture<Protocol.LinkPreview> existing = inFlight.putIfAbsent(raw, created);
         if (existing != null) {
-            return existing.thenApply(LinkPreviews::copyPreview);
+            return existing;
         }
 
         AtomicBoolean settled = new AtomicBoolean(false);
@@ -150,7 +149,7 @@ final class LinkPreviews {
         }, timeoutMs, TimeUnit.MILLISECONDS);
 
         Future<?> submitted = executor.submit(() -> {
-            Map<String, Object> result = null;
+            Protocol.LinkPreview result = null;
             try {
                 result = fetcher != null ? fetcher.fetch(uri) : fetch(uri, 0, deadlineNanos);
             } catch (Exception ignored) {
@@ -158,9 +157,9 @@ final class LinkPreviews {
             } finally {
                 timeoutTask.cancel(false);
                 if (settled.compareAndSet(false, true)) {
-                    Map<String, Object> immutable = cacheResult(raw, result);
+                    Protocol.LinkPreview stored = cacheResult(raw, result);
                     inFlight.remove(raw, created);
-                    created.complete(immutable);
+                    created.complete(stored);
                 } else {
                     inFlight.remove(raw, created);
                 }
@@ -168,10 +167,10 @@ final class LinkPreviews {
         });
         workerFuture.set(submitted);
 
-        return created.thenApply(LinkPreviews::copyPreview);
+        return created;
     }
 
-    Map<String, Object> forText(String text) {
+    Protocol.LinkPreview forText(String text) {
         try {
             return forTextAsync(text).join();
         } catch (Exception e) {
@@ -194,20 +193,15 @@ final class LinkPreviews {
         }
     }
 
-    private Map<String, Object> cacheResult(String url, Map<String, Object> preview) {
-        Map<String, Object> stored = preview == null ? null : Collections.unmodifiableMap(new LinkedHashMap<>(preview));
-        long ttl = stored == null ? MISS_TTL_MS : HIT_TTL_MS;
+    private Protocol.LinkPreview cacheResult(String url, Protocol.LinkPreview preview) {
+        long ttl = preview == null ? MISS_TTL_MS : HIT_TTL_MS;
         synchronized (cacheLock) {
-            cache.put(url, new CacheEntry(stored, System.currentTimeMillis() + ttl));
+            cache.put(url, new CacheEntry(preview, System.currentTimeMillis() + ttl));
         }
-        return stored;
+        return preview;
     }
 
-    private static Map<String, Object> copyPreview(Map<String, Object> preview) {
-        return preview == null ? null : new LinkedHashMap<>(preview);
-    }
-
-    private Map<String, Object> fetch(URI uri, int redirects, long deadlineNanos) throws Exception {
+    private Protocol.LinkPreview fetch(URI uri, int redirects, long deadlineNanos) throws Exception {
         long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
         if (remainingMs <= 0 || !isPublicHttp(uri)) {
             return null;
@@ -233,28 +227,22 @@ final class LinkPreviews {
             return null;
         }
         String body = readBody(response.body(), deadlineNanos);
-        Map<String, Object> preview = new LinkedHashMap<>();
-        preview.put("url", uri.toString());
-        preview.put("site", uri.getHost());
         String title = meta(body, "og:title");
         if (title.isBlank()) {
             title = tag(body, "title");
         }
-        if (!title.isBlank()) {
-            preview.put("title", cut(unescape(title), 120));
-        }
+        String cleanTitle = !title.isBlank() ? cut(unescape(title), 120) : null;
         String description = meta(body, "og:description");
-        if (!description.isBlank()) {
-            preview.put("description", cut(unescape(description), 200));
-        }
+        String cleanDescription = !description.isBlank() ? cut(unescape(description), 200) : null;
         String image = meta(body, "og:image");
+        String cleanImage = null;
         if (!image.isBlank()) {
             URI imageUri = uri.resolve(unescape(image));
             if (isPublicHttp(imageUri) && "https".equalsIgnoreCase(imageUri.getScheme())) {
-                preview.put("image", imageUri.toString());
+                cleanImage = imageUri.toString();
             }
         }
-        return preview;
+        return new Protocol.LinkPreview(uri.toString(), uri.getHost(), cleanTitle, cleanDescription, cleanImage);
     }
 
     String readBody(InputStream stream, long deadlineNanos) throws IOException {
