@@ -1,0 +1,755 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const crypto = require("node:crypto");
+
+const APP_JS_PATH = path.resolve(__dirname, "../../main/resources/public/app.js");
+const INDEX_HTML_PATH = path.resolve(__dirname, "../../main/resources/public/index.html");
+const APP_SOURCE = fs.readFileSync(APP_JS_PATH, "utf8");
+const INDEX_HTML = fs.readFileSync(INDEX_HTML_PATH, "utf8");
+
+function toAttrName(prop) {
+  return "data-" + prop.replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+}
+
+function toPropName(attr) {
+  return attr.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+}
+
+function matchSelector(el, selector) {
+  const parts = selector.trim().split(/\s+/);
+  if (parts.length > 1) {
+    const last = parts[parts.length - 1];
+    if (!matchSimple(el, last)) return false;
+    let cur = el.parentElement;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      if (parts[i] === ">") continue;
+      while (cur && !matchSimple(cur, parts[i])) {
+        cur = cur.parentElement;
+      }
+      if (!cur) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+  return matchSimple(el, selector.trim());
+}
+
+function matchSimple(el, sel) {
+  if (!el || el.nodeType !== 1) return false;
+  let rest = sel;
+  if (rest.startsWith(":scope")) {
+    rest = rest.slice(":scope".length).trim();
+  }
+  const tagMatch = rest.match(/^[a-zA-Z0-9]+/);
+  if (tagMatch) {
+    if (el.tagName.toLowerCase() !== tagMatch[0].toLowerCase()) return false;
+    rest = rest.slice(tagMatch[0].length);
+  }
+  const idMatch = rest.match(/#([A-Za-z0-9_-]+)/);
+  if (idMatch) {
+    if (el.id !== idMatch[1]) return false;
+    rest = rest.replace(idMatch[0], "");
+  }
+  const attrMatches = [...rest.matchAll(/\[([^\]=~]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g)];
+  for (const m of attrMatches) {
+    const attrName = m[1];
+    const expected = m[2] ?? m[3] ?? m[4];
+    if (attrName === "checked") {
+      if (!el.checked) return false;
+    } else {
+      const actual = el.getAttribute(attrName);
+      if (actual === null || actual === undefined) return false;
+      if (expected !== undefined && actual !== expected) return false;
+    }
+    rest = rest.replace(m[0], "");
+  }
+  const classMatches = [...rest.matchAll(/\.([A-Za-z0-9_-]+)/g)];
+  for (const m of classMatches) {
+    if (!el.classList.contains(m[1])) return false;
+  }
+  return true;
+}
+
+class MockNode {
+  constructor(nodeType, text = "") {
+    this.nodeType = nodeType;
+    this._text = text;
+    this.parentElement = null;
+    this.childNodes = [];
+  }
+
+  get textContent() {
+    if (this.nodeType === 3) return this._text;
+    return this.childNodes.map((c) => c.textContent).join("");
+  }
+
+  set textContent(val) {
+    this._text = String(val ?? "");
+    if (this.nodeType === 1) {
+      this.childNodes = this._text ? [new MockNode(3, this._text)] : [];
+      if (this.childNodes[0]) this.childNodes[0].parentElement = this;
+    }
+  }
+
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur._isRoot) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  remove() {
+    if (!this.parentElement) return;
+    const siblings = this.parentElement.childNodes;
+    const idx = siblings.indexOf(this);
+    if (idx >= 0) siblings.splice(idx, 1);
+    this.parentElement = null;
+  }
+}
+
+class MockElement extends MockNode {
+  constructor(tagName, ownerDoc) {
+    super(1);
+    this.tagName = tagName.toUpperCase();
+    this.ownerDocument = ownerDoc;
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.readOnly = false;
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 500;
+    this.clientHeight = 500;
+    this._classes = new Set();
+    const styleBacking = {};
+    this.style = new Proxy(styleBacking, {
+      get(target, prop) {
+        if (prop === "setProperty") return (k, v) => { target[k] = v; };
+        if (prop === "removeProperty") return (k) => { delete target[k]; };
+        return target[prop] || "";
+      },
+      set(target, prop, val) {
+        target[prop] = val;
+        return true;
+      }
+    });
+    const el = this;
+    this.classList = {
+      add(...names) { names.filter(Boolean).forEach((n) => el._classes.add(n)); },
+      remove(...names) { names.forEach((n) => el._classes.delete(n)); },
+      contains(name) { return el._classes.has(name); },
+      toggle(name, force) {
+        const next = force === undefined ? !el._classes.has(name) : Boolean(force);
+        if (next) el._classes.add(name);
+        else el._classes.delete(name);
+        return next;
+      }
+    };
+    this.dataset = new Proxy({}, {
+      get(_, prop) {
+        return el.attributes.get(toAttrName(String(prop)));
+      },
+      set(_, prop, val) {
+        el.attributes.set(toAttrName(String(prop)), String(val));
+        return true;
+      },
+      deleteProperty(_, prop) {
+        el.attributes.delete(toAttrName(String(prop)));
+        return true;
+      }
+    });
+  }
+
+  get id() { return this.attributes.get("id") || ""; }
+  set id(v) { this.setAttribute("id", v); }
+
+  get className() { return [...this._classes].join(" "); }
+  set className(v) {
+    this._classes = new Set(String(v || "").split(/\s+/).filter(Boolean));
+  }
+
+  get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+  get firstChild() { return this.childNodes[0] || null; }
+  get firstElementChild() { return this.children[0] || null; }
+  get nextSibling() {
+    if (!this.parentElement) return null;
+    const list = this.parentElement.childNodes;
+    const idx = list.indexOf(this);
+    return idx >= 0 ? (list[idx + 1] || null) : null;
+  }
+  get previousElementSibling() {
+    if (!this.parentElement) return null;
+    const list = this.parentElement.children;
+    const idx = list.indexOf(this);
+    return idx > 0 ? list[idx - 1] : null;
+  }
+  get nextElementSibling() {
+    if (!this.parentElement) return null;
+    const list = this.parentElement.children;
+    const idx = list.indexOf(this);
+    return idx >= 0 ? (list[idx + 1] || null) : null;
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+    if (name === "id") this.ownerDocument._byId.set(String(value), this);
+    if (name === "class") this.className = value;
+  }
+
+  getAttribute(name) {
+    if (name === "class") return this.className;
+    if (name === "type" && this.type) return this.type;
+    if (name === "name" && this.name) return this.name;
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
+
+  _adopt(node) {
+    const child = typeof node === "string" ? new MockNode(3, node) : node;
+    if (child.parentElement) child.remove();
+    child.parentElement = this;
+    return child;
+  }
+
+  append(...nodes) {
+    for (const n of nodes) this.childNodes.push(this._adopt(n));
+  }
+
+  prepend(...nodes) {
+    const adopted = nodes.map((n) => this._adopt(n));
+    this.childNodes.unshift(...adopted);
+  }
+
+  insertBefore(newNode, refNode) {
+    if (!refNode) {
+      this.append(newNode);
+      return newNode;
+    }
+    const idx = this.childNodes.indexOf(refNode);
+    if (idx < 0) {
+      this.append(newNode);
+      return newNode;
+    }
+    this.childNodes.splice(idx, 0, this._adopt(newNode));
+    return newNode;
+  }
+
+  insertAdjacentElement(pos, el) {
+    if (!this.parentElement) return el;
+    const list = this.parentElement.childNodes;
+    const idx = list.indexOf(this);
+    if (pos === "afterend" && idx >= 0) {
+      list.splice(idx + 1, 0, this.parentElement._adopt(el));
+    }
+    return el;
+  }
+
+  replaceChildren(...nodes) {
+    for (const c of this.childNodes) c.parentElement = null;
+    this.childNodes = [];
+    this.append(...nodes);
+  }
+
+  replaceWith(other) {
+    if (!this.parentElement) return;
+    const list = this.parentElement.childNodes;
+    const idx = list.indexOf(this);
+    if (idx >= 0) {
+      list[idx] = this.parentElement._adopt(other);
+      this.parentElement = null;
+    }
+  }
+
+  querySelectorAll(selector) {
+    const results = [];
+    for (const sub of selector.split(",").map((s) => s.trim())) {
+      const directOnly = sub.startsWith(":scope >");
+      const target = directOnly ? sub.slice(":scope >".length).trim() : sub;
+      if (directOnly) {
+        for (const child of this.children) {
+          if (matchSimple(child, target) && !results.includes(child)) results.push(child);
+        }
+      } else {
+        const walk = (node) => {
+          for (const child of node.children) {
+            if (matchSelector(child, target) && !results.includes(child)) results.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+      }
+    }
+    return results;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+
+  closest(selector) {
+    const subs = selector.split(",").map((s) => s.trim());
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (subs.some((s) => matchSelector(cur, s))) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+
+  removeEventListener(type, fn) {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+
+  dispatchEvent(event) {
+    event.target = event.target || this;
+    event.preventDefault = event.preventDefault || (() => {});
+    event.stopPropagation = event.stopPropagation || (() => {});
+    for (const fn of [...(this.listeners.get(event.type) || [])]) {
+      fn(event);
+    }
+  }
+
+  click() { this.dispatchEvent({ type: "click" }); }
+  focus() { this.ownerDocument.activeElement = this; }
+  select() {}
+  scrollIntoView() {}
+  scrollTo() {}
+  requestSubmit() { this.dispatchEvent({ type: "submit" }); }
+  getBoundingClientRect() { return { top: 0, bottom: 100 }; }
+}
+
+function createHarness(options = {}) {
+  const doc = {
+    _byId: new Map(),
+    _listeners: new Map(),
+    hidden: false,
+    visibilityState: "visible",
+    title: "",
+    activeElement: null,
+    hasFocus: () => true,
+    createElement(tag) { return new MockElement(tag, this); },
+    createTextNode(text) { return new MockNode(3, text); },
+    getElementById(id) { return this._byId.get(id) || null; },
+    querySelector(sel) { return this.documentElement.querySelector(sel); },
+    querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); },
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = this._listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+  };
+  const root = new MockElement("html", doc);
+  root._isRoot = true;
+  doc.documentElement = root;
+  const body = new MockElement("body", doc);
+  root.append(body);
+
+  const idTags = [...INDEX_HTML.matchAll(/<([a-z0-9]+)[^>]*\sid="([^"]+)"/gi)];
+  for (const [, tag, id] of idTags) {
+    const el = doc.createElement(tag);
+    el.id = id;
+    if (id === "modal-input-wrap") el.classList.add("modal-input-wrap");
+    body.append(el);
+  }
+  const modalInputWrap = doc.createElement("div");
+  modalInputWrap.className = "modal-input-wrap";
+  doc.getElementById("modal-field-wrap").append(modalInputWrap);
+
+  const composerSendBtn = doc.createElement("button");
+  composerSendBtn.type = "submit";
+  doc.getElementById("composer").append(composerSendBtn);
+
+  const modalDefaultRadio = doc.createElement("input");
+  modalDefaultRadio.type = "radio";
+  modalDefaultRadio.name = "modal-lifetime";
+  modalDefaultRadio.value = "1h";
+  modalDefaultRadio.checked = true;
+  doc.getElementById("modal-room-create").append(modalDefaultRadio);
+
+  const joinDefaultRadio = doc.createElement("input");
+  joinDefaultRadio.type = "radio";
+  joinDefaultRadio.name = "lifetime";
+  joinDefaultRadio.value = "1h";
+  joinDefaultRadio.checked = true;
+  doc.getElementById("lifetime").append(joinDefaultRadio);
+
+  const sockets = [];
+  class MockWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = url;
+      this.readyState = MockWebSocket.CONNECTING;
+      this.sent = [];
+      this.listeners = new Map();
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    send(raw) {
+      this.sent.push(JSON.parse(raw));
+    }
+    close() {
+      this.readyState = MockWebSocket.CLOSED;
+      this._emit("close", {});
+    }
+    _open() {
+      this.readyState = MockWebSocket.OPEN;
+      this._emit("open", {});
+    }
+    _receive(obj) {
+      this._emit("message", { data: JSON.stringify(obj) });
+    }
+    _emit(type, event) {
+      for (const fn of [...(this.listeners.get(type) || [])]) fn(event);
+    }
+  }
+
+  const observers = [];
+  class MockIntersectionObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.observed = new Set();
+      observers.push(this);
+    }
+    observe(el) { this.observed.add(el); }
+    unobserve(el) { this.observed.delete(el); }
+    disconnect() { this.observed.clear(); }
+    trigger(elements) {
+      this.cb(elements.map((target) => ({ target, isIntersecting: true })));
+    }
+  }
+
+  const store = new Map(Object.entries(options.storage || {}));
+  const localStorage = {
+    getItem(k) { return store.has(k) ? store.get(k) : null; },
+    setItem(k, v) { store.set(k, String(v)); },
+    removeItem(k) { store.delete(k); }
+  };
+
+  const timers = new Set();
+  const intervals = new Set();
+  let currentHash = options.hash || "#general";
+  const locationObj = {
+    protocol: "http:",
+    host: "localhost:8080",
+    origin: "http://localhost:8080",
+    href: options.href || "http://localhost:8080/#general",
+    get hash() { return currentHash; },
+    set hash(v) {
+      const s = String(v || "");
+      currentHash = !s || s.startsWith("#") ? s : `#${s}`;
+    },
+    search: options.search || ""
+  };
+
+  const fetchMock = options.fetch || (async (url) => {
+    if (String(url).startsWith("/room?")) {
+      const name = new URL(url, "http://localhost").searchParams.get("name");
+      return { ok: true, json: async () => ({ room: name, open: false }) };
+    }
+    return { ok: true, json: async () => [] };
+  });
+
+  const windowListeners = new Map();
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    RegExp,
+    Error,
+    Promise,
+    JSON,
+    URL,
+    URLSearchParams,
+    document: doc,
+    localStorage,
+    location: locationObj,
+    history: {
+      replaceState(_s, _t, url) {
+        locationObj.href = String(url);
+        locationObj.search = new URL(String(url)).search;
+      }
+    },
+    CSS: { escape: (v) => String(v).replace(/[^A-Za-z0-9_-]/g, "\\$&") },
+    HTMLElement: MockElement,
+    WebSocket: MockWebSocket,
+    IntersectionObserver: MockIntersectionObserver,
+    fetch: fetchMock,
+    crypto: { randomUUID: () => crypto.randomUUID() },
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    setTimeout(fn, ms) {
+      const id = global.setTimeout(() => { timers.delete(id); fn(); }, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); global.clearTimeout(id); },
+    setInterval(fn, ms) {
+      const id = global.setInterval(fn, ms);
+      intervals.add(id);
+      return id;
+    },
+    clearInterval(id) { intervals.delete(id); global.clearInterval(id); },
+    navigator: { clipboard: { writeText: async () => {} } },
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  vm.createContext(sandbox);
+  vm.runInContext(APP_SOURCE, sandbox, { filename: "app.js" });
+
+  return {
+    sandbox,
+    doc,
+    sockets,
+    observers,
+    location: locationObj,
+    cleanup() {
+      for (const id of timers) global.clearTimeout(id);
+      for (const id of intervals) global.clearInterval(id);
+      timers.clear();
+      intervals.clear();
+    }
+  };
+}
+
+test("renders markdown, escapes raw HTML, trims URLs, and handles @mentions", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true, private: false }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "member",
+      open: true,
+      users: ["alice", "bob"],
+      roles: { alice: "member", bob: "member" },
+      history: []
+    });
+
+    ws._receive({
+      type: "chat",
+      id: "m1",
+      from: "bob",
+      fromRole: "member",
+      text: "Hi @alice and @bob! **bold** and *italic* `code` <script>alert(1)</script> (see https://en.wikipedia.org/wiki/Java_(programming_language)).\n```js\nconst x = 1;\n```",
+      time: "2026-12-17T12:00:00Z"
+    });
+
+    const msgEl = env.doc.getElementById("messages").querySelector('[data-id="m1"]');
+    assert.ok(msgEl);
+    assert.equal(msgEl.classList.contains("mentioned"), true);
+
+    const body = msgEl.querySelector(":scope > .body");
+    const mentions = body.querySelectorAll("button.mention");
+    assert.equal(mentions.length, 2);
+    assert.equal(mentions[0].textContent, "@alice");
+    assert.equal(mentions[0].classList.contains("self"), true);
+    assert.equal(mentions[1].textContent, "@bob");
+    assert.equal(mentions[1].classList.contains("self"), false);
+
+    // Raw HTML tags stay plain text, never instantiated as <script> elements
+    assert.equal(body.querySelectorAll("script").length, 0);
+    assert.ok(body.textContent.includes("<script>alert(1)</script>"));
+
+    // Markdown elements and trimmed Wikipedia URL with balanced parentheses
+    assert.equal(body.querySelectorAll("strong").length, 1);
+    assert.equal(body.querySelectorAll("em").length, 1);
+    assert.equal(body.querySelectorAll("pre").length, 1);
+    assert.ok(body.querySelectorAll("code").length >= 2);
+    const link = body.querySelector("a");
+    assert.ok(link);
+    assert.equal(link.href, "https://en.wikipedia.org/wiki/Java_(programming_language)");
+
+    // Clicking @bob switches composer into whisper mode targeting bob
+    mentions[1].click();
+    assert.equal(env.doc.getElementById("composer").classList.contains("whispering"), true);
+    assert.equal(env.doc.getElementById("whisper-chip-label").textContent, "Whispering to @bob");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("batches seen receipts via IntersectionObserver and updates DOM receipts", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true, private: false }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+
+    const history = [];
+    for (let i = 1; i <= 35; i++) {
+      history.push({ id: `h-${i}`, type: "chat", from: "bob", text: `msg ${i}`, time: "2026-12-17T12:00:00Z" });
+    }
+    history.push({ id: "h-own", type: "chat", from: "alice", text: "mine", time: "2026-12-17T12:00:00Z" });
+    history.push({ id: "h-del", type: "chat", from: "bob", text: "", deleted: true, time: "2026-12-17T12:00:00Z" });
+
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "member",
+      open: true,
+      users: ["alice", "bob"],
+      roles: { alice: "member", bob: "member" },
+      history
+    });
+    ws.sent.length = 0;
+
+    const observer = env.observers[0];
+    // Only the 35 unseen messages from bob should be observed (not own or deleted)
+    assert.equal(observer.observed.size, 35);
+    observer.trigger([...observer.observed]);
+
+    // Flush chunks of max 30 IDs per seen payload (400ms debounce x 2)
+    await new Promise((r) => setTimeout(r, 950));
+
+    const seenFrames = ws.sent.filter((m) => m.type === "seen");
+    assert.equal(seenFrames.length, 2);
+    assert.equal(seenFrames[0].ids.length, 30);
+    assert.equal(seenFrames[1].ids.length, 5);
+
+    // Incoming seen event updates the DOM receipt on matching messages
+    ws._receive({ type: "seen", room: "general", user: "carol", ids: ["h-1"] });
+    const firstMsg = env.doc.getElementById("messages").querySelector('[data-id="h-1"]');
+    assert.equal(firstMsg.querySelector(":scope > .seen").textContent, "Seen by carol");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("switches public and private rooms, handles cancel, and updates unread badges on room-seq", async () => {
+  const roomMeta = {
+    general: { room: "general", open: true, private: false },
+    engineering: { room: "engineering", open: true, private: false },
+    vault: { room: "vault", open: true, private: true, hasPassword: true }
+  };
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async (url) => {
+      const name = new URL(url, "http://localhost").searchParams.get("name");
+      return { ok: true, json: async () => roomMeta[name] || { room: name, open: false } };
+    }
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "owner",
+      open: true,
+      messageSeq: 2,
+      users: ["alice"],
+      roles: { alice: "owner" },
+      history: []
+    });
+    ws._receive({
+      type: "rooms",
+      rooms: [
+        { room: "general", open: true, users: 1, private: false, messageSeq: 2 },
+        { room: "engineering", open: true, users: 2, private: false, messageSeq: 5 }
+      ]
+    });
+
+    // Incremental room-seq raises unread badge on inactive #engineering channel
+    ws._receive({ type: "room-seq", room: "engineering", messageSeq: 8 });
+    const engBadge = env.doc.getElementById("active-rooms").querySelector(".room-unread-badge");
+    assert.ok(engBadge);
+    assert.equal(engBadge.textContent, "3");
+
+    // Switching to public #engineering fetches /room and sends join
+    ws.sent.length = 0;
+    await env.sandbox.switchRoom("engineering");
+    const joinEng = ws.sent.find((m) => m.type === "join");
+    assert.ok(joinEng);
+    assert.equal(joinEng.room, "engineering");
+
+    ws._receive({
+      type: "welcome",
+      room: "engineering",
+      username: "alice",
+      role: "member",
+      open: true,
+      messageSeq: 8,
+      users: ["alice", "bob"],
+      roles: { alice: "member", bob: "owner" },
+      history: []
+    });
+    assert.equal(env.doc.getElementById("sidebar-room-name").textContent, "engineering");
+    assert.equal(env.location.hash, "#engineering");
+
+    // Cancelling private #vault password prompt keeps #engineering active
+    ws.sent.length = 0;
+    const cancelPromise = env.sandbox.switchRoom("vault");
+    await new Promise((r) => setImmediate(r));
+    assert.equal(env.doc.getElementById("modal-backdrop").hidden, false);
+    env.doc.getElementById("modal-cancel").click();
+    await cancelPromise;
+    assert.equal(ws.sent.length, 0);
+    assert.equal(env.location.hash, "#engineering");
+
+    // Submitting password in modal sends join with password for #vault
+    const submitPromise = env.sandbox.switchRoom("vault");
+    await new Promise((r) => setImmediate(r));
+    env.doc.getElementById("modal-input").value = "supersecret99";
+    env.doc.getElementById("modal-form").requestSubmit();
+    await submitPromise;
+    const joinVault = ws.sent.find((m) => m.type === "join" && m.room === "vault");
+    assert.ok(joinVault);
+    assert.equal(joinVault.password, "supersecret99");
+  } finally {
+    env.cleanup();
+  }
+});

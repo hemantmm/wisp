@@ -3061,27 +3061,7 @@ function updateAlertControls() {
 function toggleSoundMute() {
   soundMuted = !soundMuted;
   localStorage.setItem(SOUND_MUTED_KEY, String(soundMuted));
-  function applyTheme(rawTheme, persist = true) {
-  const theme = THEMES.includes(rawTheme) ? rawTheme : "midnight";
-  if (theme === "midnight") {
-    delete document.documentElement.dataset.theme;
-  } else {
-    document.documentElement.dataset.theme = theme;
-  }
-  if (persist) {
-    localStorage.setItem(THEME_KEY, theme);
-  }
-  for (const btn of document.querySelectorAll("[data-theme-choice]")) {
-    btn.setAttribute("aria-pressed", String(btn.dataset.themeChoice === theme));
-  }
-}
-
-for (const btn of document.querySelectorAll("[data-theme-choice]")) {
-  btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
-}
-
-applyTheme(localStorage.getItem(THEME_KEY) || "midnight", false);
-updateAlertControls();
+  updateAlertControls();
   if (!soundMuted) {
     playChime(false);
     showToast("Notification chime enabled.", "info");
@@ -3101,27 +3081,7 @@ if (notifyToggle) {
     if (notifyEnabled) {
       notifyEnabled = false;
       localStorage.setItem(NOTIFY_KEY, "false");
-      function applyTheme(rawTheme, persist = true) {
-  const theme = THEMES.includes(rawTheme) ? rawTheme : "midnight";
-  if (theme === "midnight") {
-    delete document.documentElement.dataset.theme;
-  } else {
-    document.documentElement.dataset.theme = theme;
-  }
-  if (persist) {
-    localStorage.setItem(THEME_KEY, theme);
-  }
-  for (const btn of document.querySelectorAll("[data-theme-choice]")) {
-    btn.setAttribute("aria-pressed", String(btn.dataset.themeChoice === theme));
-  }
-}
-
-for (const btn of document.querySelectorAll("[data-theme-choice]")) {
-  btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
-}
-
-applyTheme(localStorage.getItem(THEME_KEY) || "midnight", false);
-updateAlertControls();
+      updateAlertControls();
       showToast("Desktop alerts turned off.", "info");
       return;
     }
@@ -3131,27 +3091,7 @@ updateAlertControls();
     }
     if (Notification.permission === "denied") {
       showToast("Browser notifications are blocked in site settings.", "error");
-      function applyTheme(rawTheme, persist = true) {
-  const theme = THEMES.includes(rawTheme) ? rawTheme : "midnight";
-  if (theme === "midnight") {
-    delete document.documentElement.dataset.theme;
-  } else {
-    document.documentElement.dataset.theme = theme;
-  }
-  if (persist) {
-    localStorage.setItem(THEME_KEY, theme);
-  }
-  for (const btn of document.querySelectorAll("[data-theme-choice]")) {
-    btn.setAttribute("aria-pressed", String(btn.dataset.themeChoice === theme));
-  }
-}
-
-for (const btn of document.querySelectorAll("[data-theme-choice]")) {
-  btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
-}
-
-applyTheme(localStorage.getItem(THEME_KEY) || "midnight", false);
-updateAlertControls();
+      updateAlertControls();
       return;
     }
     const permission = Notification.permission === "granted"
@@ -3166,27 +3106,7 @@ updateAlertControls();
       localStorage.setItem(NOTIFY_KEY, "false");
       showToast("Notification permission was not granted.", "info");
     }
-    function applyTheme(rawTheme, persist = true) {
-  const theme = THEMES.includes(rawTheme) ? rawTheme : "midnight";
-  if (theme === "midnight") {
-    delete document.documentElement.dataset.theme;
-  } else {
-    document.documentElement.dataset.theme = theme;
-  }
-  if (persist) {
-    localStorage.setItem(THEME_KEY, theme);
-  }
-  for (const btn of document.querySelectorAll("[data-theme-choice]")) {
-    btn.setAttribute("aria-pressed", String(btn.dataset.themeChoice === theme));
-  }
-}
-
-for (const btn of document.querySelectorAll("[data-theme-choice]")) {
-  btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
-}
-
-applyTheme(localStorage.getItem(THEME_KEY) || "midnight", false);
-updateAlertControls();
+    updateAlertControls();
   });
 }
 

@@ -34,6 +34,18 @@ final class LinkPreviews {
         Protocol.LinkPreview fetch(URI uri) throws Exception;
     }
 
+    @FunctionalInterface
+    interface Transport {
+        Response send(HttpRequest request) throws Exception;
+    }
+
+    @FunctionalInterface
+    interface HostChecker {
+        boolean isAllowed(URI uri) throws Exception;
+    }
+
+    record Response(int statusCode, String location, InputStream body) {}
+
     private static final Pattern URL = Pattern.compile("https?://[^\\s<>\"]+");
     private static final int MAX_BODY = 65_536;
     private static final int MAX_CACHE_ENTRIES = 256;
@@ -64,21 +76,41 @@ final class LinkPreviews {
     };
     private final ConcurrentHashMap<String, CompletableFuture<Protocol.LinkPreview>> inFlight = new ConcurrentHashMap<>();
     private final Fetcher fetcher;
+    private final Transport transport;
+    private final HostChecker hostChecker;
     private final Duration fetchTimeout;
 
     LinkPreviews() {
-        this(null, DEFAULT_FETCH_TIMEOUT);
+        this(null, null, null, DEFAULT_FETCH_TIMEOUT);
     }
 
     LinkPreviews(Fetcher fetcher) {
-        this(fetcher, DEFAULT_FETCH_TIMEOUT);
+        this(fetcher, null, null, DEFAULT_FETCH_TIMEOUT);
     }
 
     LinkPreviews(Fetcher fetcher, Duration fetchTimeout) {
+        this(fetcher, null, null, fetchTimeout);
+    }
+
+    LinkPreviews(Transport transport, HostChecker hostChecker, Duration fetchTimeout) {
+        this(null, transport, hostChecker, fetchTimeout);
+    }
+
+    private LinkPreviews(Fetcher fetcher, Transport transport, HostChecker hostChecker, Duration fetchTimeout) {
         this.fetcher = fetcher;
+        this.transport = transport != null ? transport : this::defaultSend;
+        this.hostChecker = hostChecker != null ? hostChecker : LinkPreviews::isPublicHttp;
         this.fetchTimeout = fetchTimeout != null && !fetchTimeout.isNegative() && !fetchTimeout.isZero()
                 ? fetchTimeout
                 : DEFAULT_FETCH_TIMEOUT;
+    }
+
+    private Response defaultSend(HttpRequest request) throws Exception {
+        HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        return new Response(
+                response.statusCode(),
+                response.headers().firstValue("location").orElse(""),
+                response.body());
     }
 
     void close() {
@@ -203,7 +235,7 @@ final class LinkPreviews {
 
     private Protocol.LinkPreview fetch(URI uri, int redirects, long deadlineNanos) throws Exception {
         long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
-        if (remainingMs <= 0 || !isPublicHttp(uri)) {
+        if (remainingMs <= 0 || !hostChecker.isAllowed(uri)) {
             return null;
         }
         HttpRequest request = HttpRequest.newBuilder(uri)
@@ -212,10 +244,10 @@ final class LinkPreviews {
                 .header("Accept", "text/html,application/xhtml+xml")
                 .GET()
                 .build();
-        HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        Response response = transport.send(request);
         int status = response.statusCode();
         if (status >= 300 && status < 400 && redirects < 2) {
-            String location = response.headers().firstValue("location").orElse("");
+            String location = response.location() != null ? response.location() : "";
             closeQuietly(response.body());
             if (location.isBlank()) {
                 return null;
@@ -238,7 +270,7 @@ final class LinkPreviews {
         String cleanImage = null;
         if (!image.isBlank()) {
             URI imageUri = uri.resolve(unescape(image));
-            if (isPublicHttp(imageUri) && "https".equalsIgnoreCase(imageUri.getScheme())) {
+            if (hostChecker.isAllowed(imageUri) && "https".equalsIgnoreCase(imageUri.getScheme())) {
                 cleanImage = imageUri.toString();
             }
         }
