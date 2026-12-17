@@ -5,8 +5,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.Console;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.net.URI;
@@ -22,6 +26,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -37,6 +42,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 public final class ChatClient implements WebSocket.Listener {
     private static final TypeReference<List<Protocol.RoomSummary>> ROOM_SUMMARIES_TYPE = new TypeReference<>() {};
@@ -52,15 +58,21 @@ public final class ChatClient implements WebSocket.Listener {
     private static final int MAX_RECONNECT_ATTEMPTS = 5;
     static final int MAX_INCOMING_MESSAGE_CHARS = 2 * 1024 * 1024;
     private static final long[] RECONNECT_DELAYS_MS = { 500L, 1000L, 2000L, 4000L, 8000L };
+    static final String PASSWORD_ENV_VAR = "WISP_PASSWORD";
+    private static final String PASSWORD_LENGTH_ERROR = "Room passwords must be 8–128 characters.";
     private static final String USAGE_TEXT = """
             Usage: ChatClient [options] [room | host [port [room]] | ws://...]
             Options:
               --user <name>           join automatically as <name>
               --lifetime <1h|24h|last> room lifetime when creating a room (default: last)
               --private               mark a newly created room as private
-              --password <password>   room password (8–128 chars) for creating or joining
+              --password <password>   room password (8–128 chars; exposed in process list, prefer env/prompt/stdin)
+              --password-prompt       prompt interactively for the room password
+              --password-stdin        read the room password (one line) from stdin
               --no-color              disable ANSI terminal colors
-              -h, --help              show this usage help""";
+              -h, --help              show this usage help
+            Environment:
+              WISP_PASSWORD           room password fallback when no CLI password flag is set""";
     private static final String HELP_TEXT = """
             Commands:
               <message>            broadcast to everyone in room
@@ -203,11 +215,20 @@ public final class ChatClient implements WebSocket.Listener {
     }
 
     static CliOptions parseArgs(String[] args) {
+        return parseArgs(args, System::getenv, () -> promptConsolePassword(System.in), System.in);
+    }
+
+    static CliOptions parseArgs(
+            String[] args,
+            Function<String, String> envLookup,
+            Supplier<String> passwordPrompter,
+            InputStream stdin) {
         List<String> positional = new ArrayList<>();
         String username = "";
         String lifetime = "";
         boolean privateRoom = false;
         String password = "";
+        String passwordSource = null;
         boolean noColor = false;
         boolean showHelp = false;
 
@@ -232,20 +253,103 @@ public final class ChatClient implements WebSocket.Listener {
                 }
                 lifetime = value;
             } else if (arg.startsWith("--password=") || "--password".equals(arg)) {
+                passwordSource = selectPasswordSource(passwordSource, "--password");
                 String value = arg.startsWith("--password=") ? arg.substring("--password=".length()) : nextArgValue(args, ++i, "--password");
-                if (value.length() < 8 || value.length() > 128) {
-                    throw new IllegalArgumentException("Invalid --password value. Room passwords must be 8–128 characters.");
-                }
-                password = value;
+                password = validatePassword("--password", value);
+            } else if ("--password-prompt".equals(arg)) {
+                passwordSource = selectPasswordSource(passwordSource, "--password-prompt");
+            } else if ("--password-stdin".equals(arg)) {
+                passwordSource = selectPasswordSource(passwordSource, "--password-stdin");
             } else if (arg.startsWith("-")) {
                 throw new IllegalArgumentException("Unknown option: " + arg);
             } else {
                 positional.add(arg);
             }
         }
+        if (!showHelp) {
+            if ("--password-prompt".equals(passwordSource)) {
+                String prompted = passwordPrompter != null ? passwordPrompter.get() : null;
+                if (prompted == null) {
+                    throw new IllegalArgumentException("Password prompt aborted.");
+                }
+                password = validatePassword("--password-prompt", prompted);
+            } else if ("--password-stdin".equals(passwordSource)) {
+                String line = readPasswordLine(stdin);
+                if (line == null) {
+                    throw new IllegalArgumentException("Missing password on stdin for --password-stdin.");
+                }
+                password = validatePassword("--password-stdin", line);
+            } else if (passwordSource == null && envLookup != null) {
+                String envPassword = envLookup.apply(PASSWORD_ENV_VAR);
+                if (envPassword != null && !envPassword.isEmpty()) {
+                    password = validatePassword(PASSWORD_ENV_VAR, envPassword);
+                }
+            }
+        }
         String[] posArray = positional.toArray(String[]::new);
         return new CliOptions(parseUri(posArray), parseRoom(posArray), username, lifetime,
                 privateRoom, password, noColor, showHelp);
+    }
+
+    private static String selectPasswordSource(String existingSource, String nextSource) {
+        if (existingSource != null) {
+            throw new IllegalArgumentException("Specify only one of --password, --password-prompt, or --password-stdin.");
+        }
+        return nextSource;
+    }
+
+    private static String validatePassword(String source, String value) {
+        if (value == null || value.length() < 8 || value.length() > 128) {
+            throw new IllegalArgumentException("Invalid " + source + " value. " + PASSWORD_LENGTH_ERROR);
+        }
+        return value;
+    }
+
+    private static String promptConsolePassword(InputStream fallbackIn) {
+        Console console = System.console();
+        if (console != null) {
+            char[] chars = console.readPassword("Room password: ");
+            if (chars == null) {
+                return null;
+            }
+            try {
+                return new String(chars);
+            } finally {
+                Arrays.fill(chars, '\0');
+            }
+        }
+        System.err.print("Room password: ");
+        System.err.flush();
+        return readPasswordLine(fallbackIn);
+    }
+
+    private static String readPasswordLine(InputStream in) {
+        if (in == null) {
+            return null;
+        }
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        try {
+            int b;
+            boolean sawByte = false;
+            while ((b = in.read()) != -1) {
+                sawByte = true;
+                if (b == '\n') {
+                    break;
+                }
+                if (b != '\r') {
+                    buffer.write(b);
+                }
+                if (buffer.size() > 1024) {
+                    throw new IllegalArgumentException("Invalid --password-stdin value. " + PASSWORD_LENGTH_ERROR);
+                }
+            }
+            if (!sawByte) {
+                return null;
+            }
+            return buffer.toString(StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Failed to read password from stdin: " + e.getMessage(), e);
+        }
     }
 
     private static String nextArgValue(String[] args, int index, String flag) {

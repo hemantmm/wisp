@@ -2538,6 +2538,7 @@ const SLASH_COMMANDS = [
   { name: "/public", usage: "/public", desc: "Make room public", roles: ["owner"] },
   { name: "/invite", usage: "/invite", desc: "Create private invite link", roles: ["owner"] },
   { name: "/invites", usage: "/invites", desc: "List active invite links", roles: ["owner"] },
+  { name: "/revokeinvite", usage: "/revokeinvite <token>", desc: "Revoke a private invite link", roles: ["owner"] },
   { name: "/endroom", usage: "/endroom", desc: "End and wipe room now", roles: ["owner"] },
   { name: "/users", usage: "/users", desc: "Show online users", roles: ["owner", "moderator", "member"] },
   { name: "/leave", usage: "/leave", desc: "Leave current room", roles: ["owner", "moderator", "member"] },

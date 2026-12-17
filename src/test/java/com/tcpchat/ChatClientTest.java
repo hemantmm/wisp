@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.net.URI;
@@ -172,6 +173,71 @@ class ChatClientTest {
         assertThrows(IllegalArgumentException.class, () -> ChatClient.parseArgs(new String[]{"--lifetime", "7d"}));
         assertThrows(IllegalArgumentException.class, () -> ChatClient.parseArgs(new String[]{"--user", "bad name"}));
         assertThrows(IllegalArgumentException.class, () -> ChatClient.parseArgs(new String[]{"--unknown"}));
+    }
+
+    @Test
+    void parseArgsSupportsEnvStdinAndPromptPasswords() throws Exception {
+        Map<String, String> envWithPass = Map.of(ChatClient.PASSWORD_ENV_VAR, "env-secret-99");
+        ChatClient.CliOptions envOpts = ChatClient.parseArgs(
+                new String[]{"--private", "vault"},
+                envWithPass::get,
+                () -> { throw new AssertionError("prompter should not run"); },
+                new ByteArrayInputStream(new byte[0]));
+        assertEquals("env-secret-99", envOpts.password());
+
+        // Explicit --password overrides WISP_PASSWORD
+        ChatClient.CliOptions overrideOpts = ChatClient.parseArgs(
+                new String[]{"--password", "cli-secret-88", "vault"},
+                envWithPass::get,
+                () -> null,
+                new ByteArrayInputStream(new byte[0]));
+        assertEquals("cli-secret-88", overrideOpts.password());
+
+        // --password-stdin reads a single line and leaves remaining stdin unread for inputLoop
+        ByteArrayInputStream stdinStream = new ByteArrayInputStream(
+                "stdin-secret-77\r\nhello after\n".getBytes(StandardCharsets.UTF_8));
+        ChatClient.CliOptions stdinOpts = ChatClient.parseArgs(
+                new String[]{"--password-stdin", "vault"},
+                k -> null,
+                () -> null,
+                stdinStream);
+        assertEquals("stdin-secret-77", stdinOpts.password());
+        assertEquals("hello after\n", new String(stdinStream.readAllBytes(), StandardCharsets.UTF_8));
+
+        // --password-prompt invokes prompter interactively
+        ChatClient.CliOptions promptOpts = ChatClient.parseArgs(
+                new String[]{"--password-prompt", "vault"},
+                k -> null,
+                () -> "prompt-secret-66",
+                new ByteArrayInputStream(new byte[0]));
+        assertEquals("prompt-secret-66", promptOpts.password());
+
+        // --help skips prompting/stdin even when --password-prompt is supplied
+        ChatClient.CliOptions helpOpts = ChatClient.parseArgs(
+                new String[]{"--password-prompt", "--help"},
+                k -> null,
+                () -> { throw new AssertionError("prompter should not run with --help"); },
+                new ByteArrayInputStream(new byte[0]));
+        assertTrue(helpOpts.showHelp());
+
+        // Validation and mutual-exclusivity errors
+        assertThrows(IllegalArgumentException.class, () -> ChatClient.parseArgs(
+                new String[]{"--password", "secretpass99", "--password-stdin"},
+                k -> null, () -> null, new ByteArrayInputStream("otherpass99\n".getBytes(StandardCharsets.UTF_8))));
+        assertThrows(IllegalArgumentException.class, () -> ChatClient.parseArgs(
+                new String[]{"--password-prompt", "--password-stdin"},
+                k -> null, () -> "secretpass99", new ByteArrayInputStream("otherpass99\n".getBytes(StandardCharsets.UTF_8))));
+        assertThrows(IllegalArgumentException.class, () -> ChatClient.parseArgs(
+                new String[]{"--password-stdin"},
+                k -> null, () -> null, new ByteArrayInputStream(new byte[0])));
+        assertThrows(IllegalArgumentException.class, () -> ChatClient.parseArgs(
+                new String[]{"--password-prompt"},
+                k -> null, () -> "short", new ByteArrayInputStream(new byte[0])));
+        assertThrows(IllegalArgumentException.class, () -> ChatClient.parseArgs(
+                new String[]{"vault"},
+                Map.of(ChatClient.PASSWORD_ENV_VAR, "short")::get,
+                () -> null,
+                new ByteArrayInputStream(new byte[0])));
     }
 
     @Test

@@ -753,3 +753,54 @@ test("switches public and private rooms, handles cancel, and updates unread badg
     env.cleanup();
   }
 });
+
+test("lists /revokeinvite in owner slash menu and dispatches revoke-invite", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true, private: false }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "owner",
+      open: true,
+      users: ["alice"],
+      roles: { alice: "owner" },
+      history: []
+    });
+
+    const textInput = env.doc.getElementById("text");
+    const slashMenu = env.doc.getElementById("slash-menu");
+    textInput.value = "/rev";
+    env.sandbox.updateSlashMenu();
+    assert.equal(slashMenu.hidden, false);
+    assert.ok(slashMenu.textContent.includes("/revokeinvite"));
+
+    assert.equal(await env.sandbox.runSlashCommand("/revokeinvite"), false);
+    ws.sent.length = 0;
+    assert.equal(await env.sandbox.runSlashCommand("/revokeinvite tok-123"), true);
+    assert.deepEqual(ws.sent, [{ type: "revoke-invite", invite: "tok-123" }]);
+
+    // Non-owners do not see owner-only /revokeinvite in autocomplete
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "member",
+      open: true,
+      users: ["alice", "bob"],
+      roles: { alice: "member", bob: "owner" },
+      history: []
+    });
+    textInput.value = "/rev";
+    env.sandbox.updateSlashMenu();
+    assert.equal(slashMenu.hidden, true);
+  } finally {
+    env.cleanup();
+  }
+});
