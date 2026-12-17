@@ -50,6 +50,7 @@ public final class ChatClient implements WebSocket.Listener {
             "\u001B[36m", "\u001B[92m", "\u001B[93m", "\u001B[94m", "\u001B[96m"
     };
     private static final int MAX_RECONNECT_ATTEMPTS = 5;
+    static final int MAX_INCOMING_MESSAGE_CHARS = 2 * 1024 * 1024;
     private static final long[] RECONNECT_DELAYS_MS = { 500L, 1000L, 2000L, 4000L, 8000L };
     private static final String USAGE_TEXT = """
             Usage: ChatClient [options] [room | host [port [room]] | ws://...]
@@ -90,6 +91,8 @@ public final class ChatClient implements WebSocket.Listener {
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final StringBuilder fragments = new StringBuilder();
+    private final Object fragmentsLock = new Object();
+    private boolean discardingOversizedMessage;
     private final CountDownLatch closed = new CountDownLatch(1);
     private final Map<String, Protocol.MessagePayload> recentMessages = new LinkedHashMap<>();
     private final Map<String, Integer> idToShort = new LinkedHashMap<>();
@@ -318,6 +321,10 @@ public final class ChatClient implements WebSocket.Listener {
     @Override
     public void onOpen(WebSocket webSocket) {
         this.webSocket = webSocket;
+        synchronized (fragmentsLock) {
+            fragments.setLength(0);
+            discardingOversizedMessage = false;
+        }
         synchronized (reconnectLock) {
             reconnecting = false;
             reconnectAttempts = 0;
@@ -338,10 +345,34 @@ public final class ChatClient implements WebSocket.Listener {
 
     @Override
     public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
-        fragments.append(data);
-        if (last) {
-            handle(fragments.toString());
-            fragments.setLength(0);
+        String completed = null;
+        boolean oversized = false;
+        synchronized (fragmentsLock) {
+            if (this.webSocket != null && webSocket != this.webSocket) {
+                return null;
+            }
+            if (discardingOversizedMessage) {
+                if (last) {
+                    discardingOversizedMessage = false;
+                }
+            } else if (data != null && data.length() > MAX_INCOMING_MESSAGE_CHARS - fragments.length()) {
+                fragments.setLength(0);
+                discardingOversizedMessage = !last;
+                oversized = true;
+            } else {
+                if (data != null) {
+                    fragments.append(data);
+                }
+                if (last) {
+                    completed = fragments.toString();
+                    fragments.setLength(0);
+                }
+            }
+        }
+        if (oversized) {
+            printError("Received oversized server message.");
+        } else if (completed != null) {
+            handle(completed);
         }
         webSocket.request(1);
         return null;
@@ -349,12 +380,26 @@ public final class ChatClient implements WebSocket.Listener {
 
     @Override
     public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
+        synchronized (fragmentsLock) {
+            if (this.webSocket != null && webSocket != this.webSocket) {
+                return null;
+            }
+            fragments.setLength(0);
+            discardingOversizedMessage = false;
+        }
         handleDisconnect("Disconnected.");
         return null;
     }
 
     @Override
     public void onError(WebSocket webSocket, Throwable error) {
+        synchronized (fragmentsLock) {
+            if (this.webSocket != null && webSocket != this.webSocket) {
+                return;
+            }
+            fragments.setLength(0);
+            discardingOversizedMessage = false;
+        }
         handleDisconnect("Connection error: " + error.getMessage());
     }
 

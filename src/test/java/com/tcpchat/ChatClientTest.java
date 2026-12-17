@@ -329,6 +329,50 @@ class ChatClientTest {
         }
     }
 
+    @Test
+    void onTextReassemblesClearsOnOpenAndDropsOversizedFragments() throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            RecordingWebSocket ws1 = new RecordingWebSocket();
+            RecordingWebSocket ws2 = new RecordingWebSocket();
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--user", "alice", "--no-color", "general"}), null, null);
+            client.onOpen(ws1);
+
+            // Partial fragment on old socket must be cleared when a new socket opens
+            client.onText(ws1, "{\"type\":\"chat\",\"text\":\"stale", false);
+            client.onOpen(ws2);
+            // Stale socket fragments after replacement are ignored
+            client.onText(ws1, "ignored\"}", true);
+
+            String chatJson = MAPPER.writeValueAsString(Map.of(
+                    "type", "chat", "id", "c1", "from", "bob", "text", "split message"));
+            int mid = chatJson.length() / 2;
+            client.onText(ws2, chatJson.substring(0, mid), false);
+            client.onText(ws2, chatJson.substring(mid), true);
+
+            // Oversized fragmented message is dropped without breaking subsequent valid messages
+            String chunk = "x".repeat(ChatClient.MAX_INCOMING_MESSAGE_CHARS / 2 + 10);
+            client.onText(ws2, "{\"type\":\"chat\",\"text\":\"" + chunk, false);
+            client.onText(ws2, chunk + "\"}", true);
+
+            client.onText(ws2, MAPPER.writeValueAsString(Map.of(
+                    "type", "chat", "id", "c2", "from", "bob", "text", "recovered")), true);
+
+            String out = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(out.contains("[bob] split message"));
+            assertTrue(out.contains("Received oversized server message."));
+            assertTrue(out.contains("[bob] recovered"));
+            assertFalse(out.contains("stale"));
+            assertFalse(out.contains("ignored"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
     private static final class RecordingWebSocket implements WebSocket {
         private final List<Map<String, Object>> sent = new ArrayList<>();
 
