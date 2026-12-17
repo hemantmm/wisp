@@ -48,6 +48,12 @@ class ClientRegistryTest {
         assertEquals(ClientRegistry.Claim.RECLAIM, registry.claim("alice", "token-alice-123", replacement));
         assertSame(replacement, registry.connectionOf("alice"));
 
+        // Null or invalid usernames are safely ignored
+        assertFalse(registry.disconnect(null, replacement));
+        assertFalse(registry.disconnect("bad name", replacement));
+        assertFalse(registry.release(null, replacement));
+        assertFalse(registry.release("bad name", replacement));
+
         // Stale connection from replaced tab must not disconnect or release the active connection
         assertFalse(registry.disconnect("alice", first));
         assertFalse(registry.release("alice", first));

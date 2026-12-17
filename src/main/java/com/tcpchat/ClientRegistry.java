@@ -97,6 +97,9 @@ final class ClientRegistry {
     }
 
     synchronized boolean disconnect(String username, ChatConnection connection) {
+        if (!Username.isValid(username)) {
+            return false;
+        }
         Identity identity = identities.get(Username.key(username));
         if (identity == null || identity.connection != connection) {
             return false;
