@@ -4,11 +4,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.javalin.Javalin;
 import io.javalin.http.staticfiles.Location;
 import io.javalin.websocket.WsContext;
+import org.eclipse.jetty.websocket.api.WriteCallback;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -27,8 +29,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class WebChatServer {
     public static final int DEFAULT_PORT = 8080;
 
-    private final ScheduledExecutorService departures = Executors.newSingleThreadScheduledExecutor(task -> {
+    private final ScheduledExecutorService departures = Executors.newScheduledThreadPool(2, task -> {
         Thread thread = new Thread(task, "departures");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final ScheduledExecutorService roomTimers = Executors.newScheduledThreadPool(2, task -> {
+        Thread thread = new Thread(task, "room-timers");
         thread.setDaemon(true);
         return thread;
     });
@@ -55,7 +62,7 @@ public final class WebChatServer {
     private final TrustedProxy trustedProxy;
     private final ObjectMapper mapper = new ObjectMapper();
     private final ConcurrentHashMap<WsContext, Session> sessions = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<WsContext, Object> writeLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<WsContext, ClientSender> senders = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<WsContext, String> replacedContexts = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Room> pendingRoomSeq = new ConcurrentHashMap<>();
     private final Set<WsContext> pendingAuth = ConcurrentHashMap.newKeySet();
@@ -80,7 +87,7 @@ public final class WebChatServer {
         this.guard = guard;
         this.linkPreviews = linkPreviews;
         this.trustedProxy = trustedProxy != null ? trustedProxy : TrustedProxy.disabled();
-        this.roomManager = new RoomManager(departures, this::onRoomsChanged, maxRooms, idleEmptyMs);
+        this.roomManager = new RoomManager(roomTimers, this::onRoomsChanged, maxRooms, idleEmptyMs);
     }
 
     public static void main(String[] args) {
@@ -131,7 +138,7 @@ public final class WebChatServer {
 
         server.ws("/ws", ws -> {
             ws.onConnect(ctx -> {
-                writeLocks.putIfAbsent(ctx, new Object());
+                senders.putIfAbsent(ctx, new ClientSender(ctx));
                 ctx.enableAutomaticPings(8, TimeUnit.SECONDS);
                 send(ctx, roomsPayload());
             });
@@ -157,8 +164,11 @@ public final class WebChatServer {
             server.stop();
         }
         departures.shutdownNow();
+        roomTimers.shutdownNow();
         roomUpdates.shutdownNow();
         authExecutor.shutdownNow();
+        senders.values().forEach(ClientSender::close);
+        senders.clear();
         linkPreviews.close();
     }
 
@@ -939,13 +949,16 @@ public final class WebChatServer {
 
     private void cleanupContext(WsContext ctx) {
         replacedContexts.remove(ctx);
-        writeLocks.remove(ctx);
+        ClientSender sender = senders.remove(ctx);
+        if (sender != null) {
+            sender.close();
+        }
         pendingAuth.remove(ctx);
         guard.forget(ctx);
     }
 
     private void pruneClosedContexts() {
-        for (WsContext ctx : writeLocks.keySet()) {
+        for (WsContext ctx : senders.keySet()) {
             if (!ctx.session.isOpen()) {
                 sessions.remove(ctx);
                 cleanupContext(ctx);
@@ -961,13 +974,17 @@ public final class WebChatServer {
     private void leave(WsContext ctx) {
         Session session = sessions.remove(ctx);
         if (session != null) {
-            departures.schedule(() -> {
-                boolean wasPrivate = session.room().isPrivate();
-                session.room().departIfStill(session.username(), session.connection());
-                if (!wasPrivate) {
-                    scheduleRoomsBroadcast();
-                }
-            }, 8, TimeUnit.SECONDS);
+            try {
+                departures.schedule(() -> {
+                    boolean wasPrivate = session.room().isPrivate();
+                    session.room().departIfStill(session.username(), session.connection());
+                    if (!wasPrivate) {
+                        scheduleRoomsBroadcast();
+                    }
+                }, 8, TimeUnit.SECONDS);
+            } catch (RejectedExecutionException ignored) {
+                // server shutting down
+            }
         }
         cleanupContext(ctx);
     }
@@ -1011,7 +1028,7 @@ public final class WebChatServer {
         if (json == null) {
             return;
         }
-        for (WsContext ctx : writeLocks.keySet()) {
+        for (WsContext ctx : senders.keySet()) {
             if (ctx.session.isOpen()) {
                 sendJson(ctx, json, -1, null);
             } else {
@@ -1100,22 +1117,168 @@ public final class WebChatServer {
         }
     }
 
-    private void sendJson(WsContext ctx, String json, int closeCode, String closeReason) {
-        Object lock = writeLocks.computeIfAbsent(ctx, ignored -> new Object());
-        synchronized (lock) {
-            try {
-                if (ctx.session.isOpen()) {
-                    ctx.send(json);
-                    if (closeCode > 0) {
-                        ctx.closeSession(closeCode, closeReason);
-                        writeLocks.remove(ctx);
-                        pendingAuth.remove(ctx);
-                        guard.forget(ctx);
+    void sendJson(WsContext ctx, String json, int closeCode, String closeReason) {
+        if (ctx == null || ctx.session == null || !ctx.session.isOpen()) {
+            cleanupContext(ctx);
+            return;
+        }
+        ClientSender sender = senders.computeIfAbsent(ctx, ClientSender::new);
+        sender.enqueue(json, closeCode, closeReason);
+    }
+
+    private record OutboundFrame(String json, int closeCode, String closeReason) {}
+
+    private final class ClientSender implements WriteCallback {
+        static final int MAX_QUEUE_SIZE = 512;
+        private final WsContext ctx;
+        private final ArrayDeque<OutboundFrame> queue = new ArrayDeque<>();
+        private boolean sending;
+        private boolean draining;
+        private boolean rerunNeeded;
+        private boolean closed;
+        private OutboundFrame inFlight;
+
+        ClientSender(WsContext ctx) {
+            this.ctx = ctx;
+        }
+
+        void enqueue(String json, int closeCode, String closeReason) {
+            boolean shouldKick = false;
+            boolean dropSlow = false;
+            synchronized (this) {
+                if (closed || !ctx.session.isOpen()) {
+                    closed = true;
+                    queue.clear();
+                    return;
+                }
+                if (queue.size() >= MAX_QUEUE_SIZE) {
+                    closed = true;
+                    queue.clear();
+                    dropSlow = true;
+                } else {
+                    queue.addLast(new OutboundFrame(json, closeCode, closeReason));
+                    if (!sending) {
+                        sending = true;
+                        shouldKick = true;
                     }
                 }
-            } catch (Exception ignored) {
-                // client already gone
             }
+            if (dropSlow) {
+                closeAndCleanup(1008, "Slow consumer");
+                return;
+            }
+            if (shouldKick) {
+                pump();
+            }
+        }
+
+        void close() {
+            synchronized (this) {
+                closed = true;
+                queue.clear();
+            }
+        }
+
+        private void pump() {
+            while (true) {
+                OutboundFrame next;
+                synchronized (this) {
+                    if (draining) {
+                        rerunNeeded = true;
+                        return;
+                    }
+                    if (closed || !ctx.session.isOpen()) {
+                        closed = true;
+                        queue.clear();
+                        sending = false;
+                        return;
+                    }
+                    next = queue.pollFirst();
+                    if (next == null) {
+                        sending = false;
+                        return;
+                    }
+                    draining = true;
+                    rerunNeeded = false;
+                    inFlight = next;
+                }
+
+                try {
+                    ctx.session.getRemote().sendString(next.json(), this);
+                } catch (Exception e) {
+                    finishInFlight(false);
+                    return;
+                }
+
+                synchronized (this) {
+                    draining = false;
+                    if (!rerunNeeded) {
+                        return;
+                    }
+                    rerunNeeded = false;
+                }
+            }
+        }
+
+        @Override
+        public void writeSuccess() {
+            finishInFlight(true);
+        }
+
+        @Override
+        public void writeFailed(Throwable x) {
+            finishInFlight(false);
+        }
+
+        private void finishInFlight(boolean ok) {
+            OutboundFrame finished;
+            boolean reenterPump = false;
+            boolean dropFailed = false;
+            synchronized (this) {
+                finished = inFlight;
+                inFlight = null;
+                if (!ok || !ctx.session.isOpen()) {
+                    closed = true;
+                    queue.clear();
+                    sending = false;
+                    draining = false;
+                    rerunNeeded = false;
+                    dropFailed = !ok;
+                } else if (finished != null && finished.closeCode() > 0) {
+                    closed = true;
+                    queue.clear();
+                    sending = false;
+                    draining = false;
+                    rerunNeeded = false;
+                } else if (draining) {
+                    // Synchronous completion inside sendString(); let pump()'s loop continue
+                    rerunNeeded = true;
+                } else {
+                    reenterPump = true;
+                }
+            }
+            if (dropFailed) {
+                closeAndCleanup(1011, "Write failed");
+                return;
+            }
+            if (finished != null && finished.closeCode() > 0) {
+                closeAndCleanup(finished.closeCode(), finished.closeReason());
+                return;
+            }
+            if (reenterPump) {
+                pump();
+            }
+        }
+
+        private void closeAndCleanup(int code, String reason) {
+            try {
+                if (ctx.session.isOpen()) {
+                    ctx.closeSession(code, reason);
+                }
+            } catch (Exception ignored) {
+                // client already closed
+            }
+            cleanupContext(ctx);
         }
     }
 
