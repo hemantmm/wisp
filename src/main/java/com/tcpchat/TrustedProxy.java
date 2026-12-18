@@ -102,6 +102,10 @@ final class TrustedProxy {
         return enabled;
     }
 
+    boolean trustsPeer(InetAddress address) {
+        return enabled && address != null && isTrustedPeer(address);
+    }
+
     String resolve(InetAddress directAddress, Function<String, String> headerLookup) {
         String directIp = directAddress != null ? directAddress.getHostAddress() : null;
         if (!enabled || directAddress == null || !isTrustedPeer(directAddress) || headerLookup == null) {

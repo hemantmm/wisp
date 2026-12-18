@@ -2,6 +2,8 @@ package com.tcpchat;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.javalin.Javalin;
+import io.javalin.http.Context;
+import io.javalin.http.ForbiddenResponse;
 import io.javalin.http.staticfiles.Location;
 import io.javalin.websocket.WsContext;
 import org.eclipse.jetty.websocket.api.WriteCallback;
@@ -60,6 +62,7 @@ public final class WebChatServer {
     private final MessageGuard guard;
     private final LinkPreviews linkPreviews;
     private final TrustedProxy trustedProxy;
+    private final OriginPolicy originPolicy;
     private final ObjectMapper mapper = new ObjectMapper();
     private final ConcurrentHashMap<WsContext, Session> sessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<WsContext, ClientSender> senders = new ConcurrentHashMap<>();
@@ -71,22 +74,34 @@ public final class WebChatServer {
     private volatile Javalin app;
 
     public WebChatServer() {
-        this(new MessageGuard(), new LinkPreviews(), TrustedProxy.fromEnv());
+        this(new MessageGuard(), new LinkPreviews(), TrustedProxy.fromEnv(), OriginPolicy.fromEnv());
     }
 
     WebChatServer(MessageGuard guard, LinkPreviews linkPreviews) {
-        this(guard, linkPreviews, TrustedProxy.disabled());
+        this(guard, linkPreviews, TrustedProxy.disabled(), OriginPolicy.fromEnv());
     }
 
     WebChatServer(MessageGuard guard, LinkPreviews linkPreviews, TrustedProxy trustedProxy) {
-        this(guard, linkPreviews, trustedProxy, RoomManager.DEFAULT_MAX_ROOMS, Room.DEFAULT_IDLE_EMPTY_MS);
+        this(guard, linkPreviews, trustedProxy, OriginPolicy.fromEnv(),
+                RoomManager.DEFAULT_MAX_ROOMS, Room.DEFAULT_IDLE_EMPTY_MS);
     }
 
     WebChatServer(MessageGuard guard, LinkPreviews linkPreviews, TrustedProxy trustedProxy,
                   int maxRooms, long idleEmptyMs) {
+        this(guard, linkPreviews, trustedProxy, OriginPolicy.fromEnv(), maxRooms, idleEmptyMs);
+    }
+
+    WebChatServer(MessageGuard guard, LinkPreviews linkPreviews, TrustedProxy trustedProxy, OriginPolicy originPolicy) {
+        this(guard, linkPreviews, trustedProxy, originPolicy,
+                RoomManager.DEFAULT_MAX_ROOMS, Room.DEFAULT_IDLE_EMPTY_MS);
+    }
+
+    WebChatServer(MessageGuard guard, LinkPreviews linkPreviews, TrustedProxy trustedProxy,
+                  OriginPolicy originPolicy, int maxRooms, long idleEmptyMs) {
         this.guard = guard;
         this.linkPreviews = linkPreviews;
         this.trustedProxy = trustedProxy != null ? trustedProxy : TrustedProxy.disabled();
+        this.originPolicy = originPolicy != null ? originPolicy : OriginPolicy.fromEnv();
         this.roomManager = new RoomManager(roomTimers, this::onRoomsChanged, maxRooms, idleEmptyMs);
     }
 
@@ -104,7 +119,14 @@ public final class WebChatServer {
     void start(int port) {
         Javalin server = Javalin.create(config -> {
             config.staticFiles.add("/public", Location.CLASSPATH);
-            config.bundledPlugins.enableCors(cors -> cors.addRule(rule -> rule.anyHost()));
+            if (originPolicy.allowsAnyOrigin()) {
+                config.bundledPlugins.enableCors(cors -> cors.addRule(rule -> rule.anyHost()));
+            } else if (!originPolicy.allowedOrigins().isEmpty()) {
+                List<String> origins = originPolicy.allowedOrigins();
+                String first = origins.get(0);
+                String[] rest = origins.subList(1, origins.size()).toArray(String[]::new);
+                config.bundledPlugins.enableCors(cors -> cors.addRule(rule -> rule.allowHost(first, rest)));
+            }
         });
 
         server.get("/room", ctx -> {
@@ -134,6 +156,13 @@ public final class WebChatServer {
             String room = ctx.pathParam("room");
             String normalized = Room.normalize(room);
             ctx.redirect("/#" + (normalized != null ? normalized : Room.DEFAULT_ROOM));
+        });
+
+        server.wsBeforeUpgrade("/ws", ctx -> {
+            if (!isAllowedWsOrigin(ctx)) {
+                ctx.skipRemainingHandlers();
+                throw new ForbiddenResponse("Origin not allowed");
+            }
         });
 
         server.ws("/ws", ws -> {
@@ -1295,6 +1324,13 @@ public final class WebChatServer {
 
     static Protocol.NoticePayload system(String text) {
         return Protocol.NoticePayload.system(text);
+    }
+
+    private boolean isAllowedWsOrigin(Context ctx) {
+        InetAddress direct = TrustedProxy.parseIpLiteral(ctx.req().getRemoteAddr());
+        String requestOrigin = OriginPolicy.effectiveRequestOrigin(
+                ctx.scheme(), ctx.host(), direct, trustedProxy, ctx::header);
+        return originPolicy.isAllowedWebSocketOrigin(ctx.header("Origin"), requestOrigin);
     }
 
     private String clientAddress(WsContext ctx) {
