@@ -201,9 +201,15 @@ public final class WebChatServer {
         linkPreviews.close();
     }
 
-    private void handleMessage(WsContext ctx, String raw) {
+    void handleMessage(WsContext ctx, String raw) {
         if (guard.tooLargeFrame(raw)) {
             send(ctx, error("Message is too large."));
+            return;
+        }
+        Session session = sessions.get(ctx);
+        Object controlKey = session != null ? Username.key(session.username()) : ctx;
+        if (guard.controlTooFast(controlKey)) {
+            send(ctx, error("You're sending too fast. Wait a moment."));
             return;
         }
         Protocol.IncomingMessage incoming;
@@ -219,7 +225,6 @@ public final class WebChatServer {
         }
 
         String type = incoming.type() != null ? incoming.type() : "";
-        Session session = sessions.get(ctx);
 
         if ("ping".equals(type)) {
             send(ctx, new Protocol.PongPayload("pong"));
@@ -256,21 +261,51 @@ public final class WebChatServer {
             case "edit" -> editMessage(ctx, room, username, nonNull(incoming.id()), nonNull(incoming.text()));
             case "delete" -> deleteMessage(ctx, room, username, nonNull(incoming.id()));
             case "react" -> react(ctx, room, username, nonNull(incoming.id()), nonNull(incoming.emoji()));
-            case "kick" -> kickUser(ctx, room, username, nonNull(incoming.to()));
-            case "mute" -> setUserMuted(ctx, room, username, nonNull(incoming.to()), true);
-            case "unmute" -> setUserMuted(ctx, room, username, nonNull(incoming.to()), false);
-            case "promote" -> changeModerator(ctx, room, username, nonNull(incoming.to()), true);
-            case "demote" -> changeModerator(ctx, room, username, nonNull(incoming.to()), false);
-            case "transfer" -> transferOwnership(ctx, room, username, nonNull(incoming.to()));
-            case "privacy" -> configurePrivacy(ctx, room, username, incoming);
-            case "create-invite" -> createInvite(ctx, room, username);
-            case "list-invites" -> listInvites(ctx, room, username);
-            case "revoke-invite" -> revokeInvite(ctx, room, username, nonNull(incoming.invite()));
-            case "end-room" -> endRoomNow(ctx, room, username);
+            case "kick" -> {
+                if (withinRateLimit(ctx, Username.key(username))) kickUser(ctx, room, username, nonNull(incoming.to()));
+            }
+            case "mute" -> {
+                if (withinRateLimit(ctx, Username.key(username))) setUserMuted(ctx, room, username, nonNull(incoming.to()), true);
+            }
+            case "unmute" -> {
+                if (withinRateLimit(ctx, Username.key(username))) setUserMuted(ctx, room, username, nonNull(incoming.to()), false);
+            }
+            case "promote" -> {
+                if (withinRateLimit(ctx, Username.key(username))) changeModerator(ctx, room, username, nonNull(incoming.to()), true);
+            }
+            case "demote" -> {
+                if (withinRateLimit(ctx, Username.key(username))) changeModerator(ctx, room, username, nonNull(incoming.to()), false);
+            }
+            case "transfer" -> {
+                if (withinRateLimit(ctx, Username.key(username))) transferOwnership(ctx, room, username, nonNull(incoming.to()));
+            }
+            case "privacy" -> {
+                if (withinRateLimit(ctx, Username.key(username))) configurePrivacy(ctx, room, username, incoming);
+            }
+            case "create-invite" -> {
+                if (withinRateLimit(ctx, Username.key(username))) createInvite(ctx, room, username);
+            }
+            case "list-invites" -> {
+                if (withinRateLimit(ctx, Username.key(username))) listInvites(ctx, room, username);
+            }
+            case "revoke-invite" -> {
+                if (withinRateLimit(ctx, Username.key(username))) revokeInvite(ctx, room, username, nonNull(incoming.invite()));
+            }
+            case "end-room" -> {
+                if (withinRateLimit(ctx, Username.key(username))) endRoomNow(ctx, room, username);
+            }
             case "users" -> send(ctx, room.usersPayload());
             case "leave" -> departNow(ctx);
             default -> send(ctx, error("Unknown message type."));
         }
+    }
+
+    private boolean withinRateLimit(WsContext ctx, Object key) {
+        if (guard.tooFast(key)) {
+            send(ctx, error("You're sending too fast. Wait a moment."));
+            return false;
+        }
+        return true;
     }
 
     private void dispatchJoin(WsContext ctx, Protocol.IncomingMessage incoming, boolean unjoined) {
@@ -643,8 +678,7 @@ public final class WebChatServer {
             send(ctx, error("Messages can be at most " + MessageGuard.MAX_TEXT + " characters."));
             return null;
         }
-        if (guard.tooFast(Username.key(from))) {
-            send(ctx, error("You're sending too fast. Wait a moment."));
+        if (!withinRateLimit(ctx, Username.key(from))) {
             return null;
         }
         return message;
@@ -666,10 +700,10 @@ public final class WebChatServer {
     }
 
     private void showTyping(Room room, String username, String to) {
-        if (room.isMuted(username)) {
+        if (guard.typingTooSoon(Username.key(username) + ":typing")) {
             return;
         }
-        if (guard.typingTooSoon(Username.key(username) + ":typing")) {
+        if (room.isMuted(username)) {
             return;
         }
         if (Username.isValid(to)) {
@@ -718,8 +752,7 @@ public final class WebChatServer {
     }
 
     private void deleteMessage(WsContext ctx, Room room, String username, String id) {
-        if (guard.tooFast(Username.key(username))) {
-            send(ctx, error("You're sending too fast. Wait a moment."));
+        if (!withinRateLimit(ctx, Username.key(username))) {
             return;
         }
         Protocol.MessagePayload updated = room.history().delete(id, username);
@@ -934,8 +967,7 @@ public final class WebChatServer {
             send(ctx, error("You are muted in this room."));
             return;
         }
-        if (guard.tooFast(Username.key(username))) {
-            send(ctx, error("You're sending too fast. Wait a moment."));
+        if (!withinRateLimit(ctx, Username.key(username))) {
             return;
         }
         Protocol.MessagePayload updated = room.history().react(id, username, emoji);

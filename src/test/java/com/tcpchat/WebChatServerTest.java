@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -145,6 +146,55 @@ class WebChatServerTest {
             failing.completeNextFailure(new IllegalStateException("broken pipe"));
             assertFalse(failing.open.get());
             assertEquals(1011, failing.closeCode);
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void controlFramesAreThrottledAndTypingDebouncesEvenWhenMuted() {
+        AtomicLong now = new AtomicLong(10_000L);
+        MessageGuard guard = new MessageGuard(now::get);
+        WebChatServer server = new WebChatServer(guard, new LinkPreviews());
+        try {
+            FakeEndpoint pingClient = new FakeEndpoint("pinger");
+            for (int i = 0; i < MessageGuard.CONTROL_RATE_COUNT; i++) {
+                server.handleMessage(pingClient.ctx, "{\"type\":\"ping\"}");
+            }
+            assertEquals(MessageGuard.CONTROL_RATE_COUNT, pingClient.sent.size());
+            assertTrue(pingClient.sent.stream().allMatch(s -> s.contains("\"pong\"")));
+
+            server.handleMessage(pingClient.ctx, "{\"type\":\"ping\"}");
+            assertEquals(MessageGuard.CONTROL_RATE_COUNT + 1, pingClient.sent.size());
+            assertTrue(pingClient.sent.get(pingClient.sent.size() - 1).contains("You're sending too fast"));
+
+            // Joined user control frames (users, seen, muted typing, leave) share control rate limit
+            FakeEndpoint alice = new FakeEndpoint("alice");
+            FakeEndpoint bob = new FakeEndpoint("bob");
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"alice\",\"token\":\"token-alice-1234\"}");
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"bob\",\"token\":\"token-bob-1234\"}");
+            server.handleMessage(alice.ctx, "{\"type\":\"mute\",\"to\":\"bob\"}");
+
+            // Even though bob is muted, typingTooSoon still engages before control limit trips
+            bob.sent.clear();
+            alice.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"typing\"}");
+            assertTrue(guard.typingTooSoon("bob:typing"), "Typing debounce should still engage while muted");
+            assertFalse(alice.sent.stream().anyMatch(s -> s.contains("\"typing\"")));
+
+            // Advance past typing debounce and exhaust control rate bucket with seen/users/leave frames
+            now.addAndGet(5_001L);
+            for (int i = 0; i < MessageGuard.CONTROL_RATE_COUNT; i++) {
+                server.handleMessage(bob.ctx, i % 2 == 0
+                        ? "{\"type\":\"users\"}"
+                        : "{\"type\":\"seen\",\"ids\":[\"m1\"]}");
+            }
+            int beforeLimit = bob.sent.size();
+            server.handleMessage(bob.ctx, "{\"type\":\"leave\"}");
+            assertEquals(beforeLimit + 1, bob.sent.size());
+            assertTrue(bob.sent.get(bob.sent.size() - 1).contains("You're sending too fast"));
         } finally {
             server.stop();
         }

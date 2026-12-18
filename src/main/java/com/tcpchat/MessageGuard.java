@@ -11,6 +11,8 @@ final class MessageGuard {
     static final int HISTORY_LIMIT = 200;
     private static final int RATE_COUNT = 8;
     private static final long RATE_WINDOW_MS = 5_000;
+    static final int CONTROL_RATE_COUNT = 25;
+    private static final long CONTROL_RATE_WINDOW_MS = 5_000;
     private static final int JOIN_RATE_COUNT = 15;
     private static final long JOIN_RATE_WINDOW_MS = 10_000;
     private static final int ROOM_CREATE_COUNT = 5;
@@ -29,6 +31,7 @@ final class MessageGuard {
 
     private final LongSupplier clock;
     private final ConcurrentHashMap<Object, Deque<Long>> hits = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Object, Deque<Long>> controlHits = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Object, Deque<Long>> joinHits = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Object, Deque<Long>> roomCreateHits = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Object, Long> typing = new ConcurrentHashMap<>();
@@ -52,6 +55,10 @@ final class MessageGuard {
 
     boolean tooFast(Object key) {
         return rateLimited(hits, key, RATE_COUNT, RATE_WINDOW_MS, true);
+    }
+
+    boolean controlTooFast(Object key) {
+        return rateLimited(controlHits, key, CONTROL_RATE_COUNT, CONTROL_RATE_WINDOW_MS, true);
     }
 
     boolean joinTooFast(String clientIp) {
@@ -186,6 +193,7 @@ final class MessageGuard {
     void forget(Object key) {
         if (key != null) {
             hits.remove(key);
+            controlHits.remove(key);
             typing.remove(key);
         }
     }

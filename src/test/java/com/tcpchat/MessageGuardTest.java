@@ -76,6 +76,13 @@ class MessageGuardTest {
 
         now.addAndGet(5_001L);
         assertFalse(guard.tooFast("alice"));
+
+        for (int i = 0; i < MessageGuard.CONTROL_RATE_COUNT; i++) {
+            assertFalse(guard.controlTooFast("ctx-1"));
+        }
+        assertTrue(guard.controlTooFast("ctx-1"));
+        guard.forget("ctx-1");
+        assertFalse(guard.controlTooFast("ctx-1"));
     }
 
     @Test
