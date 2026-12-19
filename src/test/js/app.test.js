@@ -840,3 +840,96 @@ test("lists /revokeinvite in owner slash menu and dispatches revoke-invite", asy
     env.cleanup();
   }
 });
+
+test("renders keyboard-accessible room buttons and keeps focus across unread updates", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async (url) => {
+      const name = new URL(url, "http://localhost").searchParams.get("name");
+      return { ok: true, json: async () => ({ room: name, open: true, private: false }) };
+    }
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "owner",
+      open: true,
+      messageSeq: 1,
+      users: ["alice"],
+      roles: { alice: "owner" },
+      history: []
+    });
+    ws._receive({
+      type: "rooms",
+      rooms: [
+        { room: "general", open: true, users: 1, private: false, messageSeq: 1 },
+        { room: "engineering", open: true, users: 2, private: false, messageSeq: 4 }
+      ]
+    });
+
+    const list = env.doc.getElementById("active-rooms");
+    const buttons = list.querySelectorAll("li > button.room-item");
+    assert.equal(buttons.length, 2);
+    const [generalBtn, engBtn] = buttons;
+    assert.equal(generalBtn.getAttribute("type"), "button");
+    assert.equal(generalBtn.getAttribute("aria-current"), "true");
+    assert.equal(engBtn.getAttribute("type"), "button");
+    assert.equal(engBtn.getAttribute("aria-current"), null);
+
+    // Focus #engineering and ensure unread updates reuse the same button and keep focus
+    engBtn.focus();
+    assert.equal(env.doc.activeElement, engBtn);
+
+    ws._receive({ type: "room-seq", room: "engineering", messageSeq: 6 });
+    assert.equal(env.doc.activeElement, engBtn);
+    assert.equal(engBtn.querySelector(".room-unread-badge").textContent, "2");
+    assert.equal(engBtn.querySelector(".room-unread-badge").getAttribute("aria-label"), "2 unread messages");
+
+    ws._receive({ type: "room-seq", room: "engineering", messageSeq: 7 });
+    assert.equal(env.doc.activeElement, engBtn);
+    assert.equal(engBtn.querySelector(".room-unread-badge").textContent, "3");
+
+    // Full room list refresh with a new room inserted and updated order preserves focus
+    ws._receive({
+      type: "rooms",
+      rooms: [
+        { room: "design", open: true, users: 1, private: false, messageSeq: 1 },
+        { room: "engineering", open: true, users: 3, private: false, messageSeq: 8 },
+        { room: "general", open: true, users: 1, private: false, messageSeq: 1 }
+      ]
+    });
+    assert.equal(env.doc.activeElement, engBtn);
+    assert.equal(engBtn.querySelector(".room-unread-badge").textContent, "4");
+    assert.equal(engBtn.querySelector(".room-user-badge").textContent, "3");
+    assert.equal(list.querySelectorAll("li > button.room-item")[1], engBtn);
+
+    // Clicking the native button switches to #engineering and updates aria-current
+    ws.sent.length = 0;
+    engBtn.click();
+    await new Promise((r) => setImmediate(r));
+    const joinEng = ws.sent.find((m) => m.type === "join" && m.room === "engineering");
+    assert.ok(joinEng);
+
+    ws._receive({
+      type: "welcome",
+      room: "engineering",
+      username: "alice",
+      role: "member",
+      open: true,
+      messageSeq: 8,
+      users: ["alice", "bob"],
+      roles: { alice: "member", bob: "owner" },
+      history: []
+    });
+    assert.equal(engBtn.getAttribute("aria-current"), "true");
+    assert.equal(generalBtn.getAttribute("aria-current"), null);
+    assert.equal(engBtn.querySelector(".room-unread-badge"), null);
+  } finally {
+    env.cleanup();
+  }
+});

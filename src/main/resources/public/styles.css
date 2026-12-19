@@ -604,6 +604,15 @@ aside {
 }
 
 .active-rooms li {
+  margin: 0;
+  padding: 0;
+}
+
+.active-rooms .room-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: left;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -616,18 +625,24 @@ aside {
   transition: background 0.15s, color 0.15s;
 }
 
-.active-rooms li:hover {
+.active-rooms .room-item:hover {
   background: var(--surface-hover);
   color: var(--ink);
+  filter: none;
 }
 
-.active-rooms li.active {
+.active-rooms .room-item:focus-visible {
+  outline: 2px solid var(--accent-2);
+  outline-offset: -2px;
+}
+
+.active-rooms li.active .room-item {
   background: var(--mine-solid);
   color: var(--accent-2);
   font-weight: 600;
 }
 
-.active-rooms li.has-unread {
+.active-rooms li.has-unread .room-item {
   color: var(--ink);
   font-weight: 600;
 }

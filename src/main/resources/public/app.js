@@ -1828,7 +1828,6 @@ function renderActiveRooms(list) {
   latestRooms = Array.isArray(list) ? list : [];
   renderJoinActiveRooms(latestRooms);
   if (!activeRoomsList) return;
-  activeRoomsList.replaceChildren();
   const openSet = new Set(latestRooms.filter((r) => r.open).map((r) => r.room));
   for (const knownRoom of roomSeenSeq.keys()) {
     if (knownRoom !== currentRoom && !openSet.has(knownRoom)) {
@@ -1839,44 +1838,108 @@ function renderActiveRooms(list) {
   if (joined && !rooms.some((r) => r.room === currentRoom)) {
     rooms.unshift({ room: currentRoom, users: onlineUsers.length, open: true, messageSeq: roomSeenSeq.get(currentRoom) || 0 });
   }
-  for (const r of rooms) {
-    const seq = Number(r.messageSeq || 0);
-    if (r.room === currentRoom) {
-      roomSeenSeq.set(r.room, Math.max(roomSeenSeq.get(r.room) || 0, seq));
-    } else if (!roomSeenSeq.has(r.room)) {
-      roomSeenSeq.set(r.room, seq);
-    }
-    const unread = r.room === currentRoom ? 0 : Math.max(0, seq - (roomSeenSeq.get(r.room) || 0));
 
-    const li = document.createElement("li");
-    if (r.room === currentRoom) {
-      li.className = "active";
-    } else if (unread > 0) {
-      li.className = "has-unread";
+  const existingByRoom = new Map();
+  for (const child of activeRoomsList.children) {
+    const roomName = child.dataset?.room;
+    if (roomName) existingByRoom.set(roomName, child);
+  }
+  const activeEl = document.activeElement;
+  const focusedRoom = activeEl?.classList?.contains("room-item") && activeEl.dataset?.room
+    ? activeEl.dataset.room
+    : null;
+  const focusedOriginalBtn = focusedRoom
+    && existingByRoom.get(focusedRoom)?.querySelector("button.room-item") === activeEl
+    ? activeEl
+    : null;
+  const keptRooms = new Set();
+
+  for (let i = 0; i < rooms.length; i += 1) {
+    const r = rooms[i];
+    const roomName = r.room;
+    const seq = Number(r.messageSeq || 0);
+    if (roomName === currentRoom) {
+      roomSeenSeq.set(roomName, Math.max(roomSeenSeq.get(roomName) || 0, seq));
+    } else if (!roomSeenSeq.has(roomName)) {
+      roomSeenSeq.set(roomName, seq);
     }
-    const nameSpan = document.createElement("span");
-    nameSpan.textContent = `#${r.room}`;
-    const badges = document.createElement("span");
-    badges.className = "room-badges";
-    if (unread > 0) {
-      const unreadBadge = document.createElement("span");
-      unreadBadge.className = "room-unread-badge";
-      unreadBadge.textContent = unread > 99 ? "99+" : String(unread);
-      unreadBadge.title = unread === 1 ? "1 unread message" : `${unread} unread messages`;
-      unreadBadge.setAttribute("aria-label", unreadBadge.title);
-      badges.append(unreadBadge);
+    const unread = roomName === currentRoom ? 0 : Math.max(0, seq - (roomSeenSeq.get(roomName) || 0));
+    keptRooms.add(roomName);
+
+    let li = existingByRoom.get(roomName);
+    if (!li) {
+      li = document.createElement("li");
+      li.dataset.room = roomName;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "room-item";
+      btn.dataset.room = roomName;
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "room-name";
+      nameSpan.textContent = `#${roomName}`;
+      const badges = document.createElement("span");
+      badges.className = "room-badges";
+      const userBadge = document.createElement("span");
+      userBadge.className = "room-user-badge";
+      badges.append(userBadge);
+      btn.append(nameSpan, badges);
+      btn.addEventListener("click", () => {
+        if (roomName !== currentRoom) {
+          switchRoom(roomName);
+        }
+      });
+      li.append(btn);
     }
-    const badge = document.createElement("span");
-    badge.className = "room-user-badge";
-    badge.textContent = `${r.users || 0}`;
-    badges.append(badge);
-    li.append(nameSpan, badges);
-    li.addEventListener("click", () => {
-      if (r.room !== currentRoom) {
-        switchRoom(r.room);
+
+    const isCurrent = roomName === currentRoom;
+    li.className = isCurrent ? "active" : (unread > 0 ? "has-unread" : "");
+    const btn = li.querySelector("button.room-item");
+    if (btn) {
+      if (isCurrent) {
+        btn.setAttribute("aria-current", "true");
+      } else {
+        btn.removeAttribute("aria-current");
       }
-    });
-    activeRoomsList.append(li);
+    }
+
+    const badges = li.querySelector(".room-badges");
+    const userBadge = li.querySelector(".room-user-badge");
+    let unreadBadge = li.querySelector(".room-unread-badge");
+    if (unread > 0) {
+      if (!unreadBadge) {
+        unreadBadge = document.createElement("span");
+        unreadBadge.className = "room-unread-badge";
+        badges.insertBefore(unreadBadge, userBadge);
+      }
+      const nextText = unread > 99 ? "99+" : String(unread);
+      const nextTitle = unread === 1 ? "1 unread message" : `${unread} unread messages`;
+      if (unreadBadge.textContent !== nextText) unreadBadge.textContent = nextText;
+      if (unreadBadge.title !== nextTitle) {
+        unreadBadge.title = nextTitle;
+        unreadBadge.setAttribute("aria-label", nextTitle);
+      }
+    } else if (unreadBadge) {
+      unreadBadge.remove();
+    }
+
+    const nextUsers = `${r.users || 0}`;
+    if (userBadge && userBadge.textContent !== nextUsers) {
+      userBadge.textContent = nextUsers;
+    }
+
+    if (activeRoomsList.children[i] !== li) {
+      activeRoomsList.insertBefore(li, activeRoomsList.children[i] || null);
+    }
+  }
+
+  for (const [roomName, li] of existingByRoom.entries()) {
+    if (!keptRooms.has(roomName)) {
+      li.remove();
+    }
+  }
+
+  if (focusedOriginalBtn && keptRooms.has(focusedRoom) && document.activeElement !== focusedOriginalBtn) {
+    focusedOriginalBtn.focus();
   }
 }
 
