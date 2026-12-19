@@ -86,7 +86,6 @@ const soundToggle = document.getElementById("sound-toggle");
 const notifyToggle = document.getElementById("notify-toggle");
 const headerMuteBtn = document.getElementById("header-mute-btn");
 
-const HEARTBEAT_MS = 2000;
 const NAME_KEY = "wisp.username";
 const TOKEN_KEY = "wisp.token";
 const SOUND_MUTED_KEY = "wisp.soundMuted";
@@ -105,7 +104,6 @@ const EXTRA_REACTIONS = [
 const GROUP_WINDOW_MS = 2 * 60 * 1000;
 const URL_PATTERN = /https?:\/\/[^\s<]+/gi;
 
-let socket;
 let me = "";
 let myRole = "member";
 let userRoles = {};
@@ -116,9 +114,6 @@ let pendingUsername = "";
 let onlineUsers = [];
 let stayInRoom = false;
 let joined = false;
-let heartbeatTimer;
-let reconnectTimer;
-let reconnectAttempt = 0;
 let lastSystem = "";
 let replyTo = null;
 let editingId = null;
@@ -234,73 +229,26 @@ function joinPayload(room, username) {
   return payload;
 }
 
-function startHeartbeat() {
-  stopHeartbeat();
-  heartbeatTimer = setInterval(() => {
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      send({ type: "ping" });
-    }
-  }, HEARTBEAT_MS);
-}
-
-function stopHeartbeat() {
-  clearInterval(heartbeatTimer);
-  heartbeatTimer = undefined;
-}
-
-function connect() {
-  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
-    return;
-  }
-  socket = new WebSocket(wsUrl());
-  socket.addEventListener("open", () => {
-    reconnectAttempt = 0;
-    startHeartbeat();
+const connection = createChatConnection({
+  url: wsUrl(),
+  onOpen() {
     const name = lockedName() || me || pendingUsername;
     if (name && (stayInRoom || joinOnOpen)) {
       joinOnOpen = false;
       send(joinPayload(currentRoom, name));
     }
-  });
-  socket.addEventListener("message", (event) => {
-    let payload;
-    try {
-      payload = JSON.parse(event.data);
-    } catch {
-      return;
-    }
-    if (payload && typeof payload === "object") {
-      handle(payload);
-    }
-  });
-  socket.addEventListener("close", () => {
-    stopHeartbeat();
+  },
+  onMessage: handle,
+  onClose() {
     pendingSwitchRoom = null;
     if (joined && location.hash !== `#${currentRoom}`) {
       location.hash = currentRoom;
     }
-    if (stayInRoom) {
-      scheduleReconnect();
-    }
-  });
-}
-
-function scheduleReconnect() {
-  if (reconnectTimer) return;
-  reconnectAttempt += 1;
-  const delay = Math.min(400 * reconnectAttempt, 4000);
-  addSystem("Connection lost. Reconnecting…");
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connect();
-  }, delay);
-}
-
-function send(payload) {
-  if (socket && socket.readyState === WebSocket.OPEN) {
-    socket.send(JSON.stringify(payload));
-  }
-}
+  },
+  shouldReconnect: () => stayInRoom,
+  onReconnectScheduled: () => addSystem("Connection lost. Reconnecting…")
+});
+const { send } = connection;
 
 function showJoinError(text) {
   joinError.hidden = false;
@@ -443,9 +391,7 @@ function handle(data) {
     case "replaced":
       if (data.room && data.room !== currentRoom) break;
       resetToJoinScreen(true);
-      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
-        socket.close();
-      }
+      connection.close();
       showJoinScreen();
       updateDocumentTitle();
       showJoinError(data.text || "You connected from another tab or window.");
@@ -722,7 +668,7 @@ async function switchRoom(rawTarget, switchOptions = "") {
     pendingRoomPassword = "";
     joinPasswordInput.value = "";
     refreshRoomOffer();
-    if (socket && socket.readyState === WebSocket.OPEN) {
+    if (connection.isOpen()) {
       renderActiveRooms(latestRooms);
     } else {
       refreshActiveRooms();
@@ -730,7 +676,7 @@ async function switchRoom(rawTarget, switchOptions = "") {
     return;
   }
 
-  if (!socket || socket.readyState !== WebSocket.OPEN) {
+  if (!connection.isOpen()) {
     showToast("Connection lost. Reconnecting…", "error");
     if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
     return;
@@ -1707,7 +1653,7 @@ function showJoinScreen() {
     resumeCopy.hidden = true;
   }
   refreshRoomOffer();
-  if (!socket || socket.readyState !== WebSocket.OPEN) {
+  if (!connection.isOpen()) {
     refreshActiveRooms();
   }
   startRoomOffer();
@@ -1729,7 +1675,7 @@ function startRoomOffer() {
       return;
     }
     refreshRoomOffer();
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
+    if (!connection.isOpen()) {
       refreshActiveRooms();
     }
   }, 5000);
@@ -1997,8 +1943,7 @@ function resetToJoinScreen(clearText = false) {
   closeSlashMenu();
   closePeople();
   stopClock();
-  clearTimeout(reconnectTimer);
-  reconnectTimer = null;
+  connection.stopTimers();
   resetSeenTracking();
   typingUntil.clear();
   renderTyping();
@@ -2007,16 +1952,15 @@ function resetToJoinScreen(clearText = false) {
     textInput.value = "";
     resizeComposer();
   }
-  stopHeartbeat();
   whisperTo = null;
   messages.replaceChildren();
 }
 
 async function exitRoom() {
   resetToJoinScreen(true);
-  if (socket && socket.readyState === WebSocket.OPEN) {
+  if (connection.isOpen()) {
     send({ type: "leave" });
-    socket.close();
+    connection.close();
   }
   showJoinScreen();
   updateDocumentTitle();
@@ -2518,10 +2462,10 @@ joinForm.addEventListener("submit", (event) => {
   joinOnOpen = true;
   me = pendingUsername;
   joinError.hidden = true;
-  if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
-    connect();
-  } else if (socket.readyState === WebSocket.OPEN) {
+  if (connection.isOpen()) {
     send(joinPayload(currentRoom, pendingUsername));
+  } else {
+    connection.connect();
   }
 });
 
@@ -2722,7 +2666,7 @@ composer.addEventListener("submit", async (event) => {
   event.preventDefault();
   const raw = textInput.value;
   const text = raw.trim();
-  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  if (!connection.isOpen()) return;
   if (editingId && !text) {
     composeLabel.textContent = "Type the new text, then press Save. Delete removes the message.";
     return;
@@ -2793,7 +2737,7 @@ textInput.addEventListener("keydown", (event) => {
 textInput.addEventListener("input", () => {
   resizeComposer();
   updateSlashMenu();
-  if (editingId || !socket || socket.readyState !== WebSocket.OPEN) return;
+  if (editingId || !connection.isOpen()) return;
   if (textInput.value.trimStart().startsWith("/")) return;
   const now = Date.now();
   if (now - lastTypingSent < 1500) return;
@@ -2869,14 +2813,14 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
     unreadTabCount = 0;
     updateDocumentTitle();
-    if (stayInRoom && (!socket || socket.readyState === WebSocket.CLOSED)) {
-      connect();
+    if (stayInRoom && connection.isClosed()) {
+      connection.connect();
     }
     if (joined) {
       scanVisibleSeen();
     } else {
       refreshRoomOffer();
-      if (!socket || socket.readyState !== WebSocket.OPEN) {
+      if (!connection.isOpen()) {
         refreshActiveRooms();
       }
       startRoomOffer();
@@ -3159,14 +3103,14 @@ async function boot() {
     stayInRoom = true;
     joinScreen.hidden = true;
     chatScreen.hidden = false;
-    connect();
+    connection.connect();
     return;
   }
   showJoinScreen();
   if (!parsedRoom) {
     showJoinError("Room names must be 1–30 letters, digits, dashes, or underscores.");
   }
-  connect();
+  connection.connect();
 }
 
 boot();

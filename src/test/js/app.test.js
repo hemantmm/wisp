@@ -5,9 +5,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const crypto = require("node:crypto");
 
-const APP_JS_PATH = path.resolve(__dirname, "../../main/resources/public/app.js");
 const INDEX_HTML_PATH = path.resolve(__dirname, "../../main/resources/public/index.html");
-const APP_SOURCE = fs.readFileSync(APP_JS_PATH, "utf8");
 const INDEX_HTML = fs.readFileSync(INDEX_HTML_PATH, "utf8");
 
 function toAttrName(prop) {
@@ -536,7 +534,10 @@ function createHarness(options = {}) {
   sandbox.globalThis = sandbox;
 
   vm.createContext(sandbox);
-  vm.runInContext(APP_SOURCE, sandbox, { filename: "app.js" });
+  for (const [, src] of INDEX_HTML.matchAll(/<script src="\/([^"]+)"[^>]*>/g)) {
+    const script = fs.readFileSync(path.join(path.dirname(INDEX_HTML_PATH), src), "utf8");
+    vm.runInContext(script, sandbox, { filename: src });
+  }
 
   return {
     sandbox,
@@ -552,6 +553,41 @@ function createHarness(options = {}) {
     }
   };
 }
+
+test("reconnects to the current room and ignores events from the previous socket", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true }) })
+  });
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    const first = env.sockets[0];
+    first._open();
+    const originalJoin = first.sent.find((message) => message.type === "join");
+    assert.equal(originalJoin.room, "general");
+
+    let retry;
+    const schedule = env.sandbox.setTimeout;
+    env.sandbox.setTimeout = (callback, delay) => {
+      if (delay !== 400) return schedule(callback, delay);
+      retry = callback;
+      return 1;
+    };
+    first.close();
+    assert.equal(typeof retry, "function");
+    retry();
+    const second = env.sockets[1];
+    second._open();
+    assert.deepEqual(second.sent, [originalJoin]);
+
+    first._receive({ type: "replaced", room: "general" });
+    assert.equal(second.readyState, env.sandbox.WebSocket.OPEN);
+    second._receive({ type: "replaced", room: "general" });
+    assert.equal(second.readyState, env.sandbox.WebSocket.CLOSED);
+  } finally {
+    env.cleanup();
+  }
+});
 
 test("renders markdown, escapes raw HTML, trims URLs, and handles @mentions", async () => {
   const env = createHarness({
