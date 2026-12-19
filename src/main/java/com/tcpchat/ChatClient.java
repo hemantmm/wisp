@@ -158,13 +158,21 @@ public final class ChatClient implements WebSocket.Listener {
     }
 
     ChatClient(CliOptions options, HttpClient httpClient, Function<URI, CompletableFuture<WebSocket>> connector) {
+        this(options, httpClient, connector, System::getenv);
+    }
+
+    ChatClient(
+            CliOptions options,
+            HttpClient httpClient,
+            Function<URI, CompletableFuture<WebSocket>> connector,
+            Function<String, String> envLookup) {
         this.currentRoom = options.room() != null ? options.room() : Room.DEFAULT_ROOM;
         this.serverUri = options.serverUri() != null
                 ? options.serverUri()
                 : URI.create("ws://localhost:" + WebChatServer.DEFAULT_PORT + "/ws");
         this.httpClient = httpClient != null ? httpClient : defaultHttpClient();
         this.connector = connector != null ? connector : this::defaultConnect;
-        String noColorEnv = System.getenv("NO_COLOR");
+        String noColorEnv = envLookup != null ? envLookup.apply("NO_COLOR") : null;
         this.colorEnabled = !options.noColor() && (noColorEnv == null || noColorEnv.isEmpty());
         this.pendingUsername = options.username() != null ? options.username() : "";
         this.requestedLifetime = options.lifetime() != null ? options.lifetime() : "";

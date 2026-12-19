@@ -278,39 +278,59 @@ class ChatClientTest {
             ByteArrayOutputStream coloredBuf = new ByteArrayOutputStream();
             System.setOut(new PrintStream(coloredBuf, true, StandardCharsets.UTF_8));
             ChatClient colored = new ChatClient(
-                    ChatClient.parseArgs(new String[]{"general"}), null, null);
-            colored.setWebSocketForTest(new RecordingWebSocket());
-            colored.handle(MAPPER.writeValueAsString(Map.of(
-                    "type", "welcome", "room", "general", "username", "alice", "role", "owner", "users", List.of("alice"))));
-            colored.handle(MAPPER.writeValueAsString(Map.of(
-                    "type", "chat", "id", "c1", "from", "bob", "text", "hello")));
-            colored.handle(MAPPER.writeValueAsString(Map.of(
-                    "type", "pm", "id", "p1", "from", "bob", "to", "alice", "text", "psst")));
-            colored.handle(MAPPER.writeValueAsString(Map.of(
-                    "type", "system", "text", "bob joined")));
+                    ChatClient.parseArgs(new String[]{"general"}), null, null, key -> null);
+            emitSampleMessages(colored);
             String coloredOut = coloredBuf.toString(StandardCharsets.UTF_8);
             assertTrue(coloredOut.contains("\u001B["), "Expected ANSI escapes when color is enabled");
+
+            ByteArrayOutputStream emptyEnvBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(emptyEnvBuf, true, StandardCharsets.UTF_8));
+            ChatClient emptyNoColor = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"general"}),
+                    null,
+                    null,
+                    key -> "NO_COLOR".equals(key) ? "" : null);
+            emitSampleMessages(emptyNoColor);
+            assertTrue(emptyEnvBuf.toString(StandardCharsets.UTF_8).contains("\u001B["),
+                    "Expected ANSI escapes when NO_COLOR is empty");
 
             ByteArrayOutputStream plainBuf = new ByteArrayOutputStream();
             System.setOut(new PrintStream(plainBuf, true, StandardCharsets.UTF_8));
             ChatClient plain = new ChatClient(
-                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null);
-            plain.setWebSocketForTest(new RecordingWebSocket());
-            plain.handle(MAPPER.writeValueAsString(Map.of(
-                    "type", "welcome", "room", "general", "username", "alice", "role", "owner", "users", List.of("alice"))));
-            plain.handle(MAPPER.writeValueAsString(Map.of(
-                    "type", "chat", "id", "c1", "from", "bob", "text", "hello")));
-            plain.handle(MAPPER.writeValueAsString(Map.of(
-                    "type", "pm", "id", "p1", "from", "bob", "to", "alice", "text", "psst")));
-            plain.handle(MAPPER.writeValueAsString(Map.of(
-                    "type", "system", "text", "bob joined")));
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null, key -> null);
+            emitSampleMessages(plain);
             String plainOut = plainBuf.toString(StandardCharsets.UTF_8);
             assertFalse(plainOut.contains("\u001B["), "Expected no ANSI escapes with --no-color");
             assertTrue(plainOut.contains("[PM from bob] psst"));
             assertTrue(plainOut.contains("* bob joined"));
+
+            ByteArrayOutputStream envPlainBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(envPlainBuf, true, StandardCharsets.UTF_8));
+            ChatClient envPlain = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"general"}),
+                    null,
+                    null,
+                    key -> "NO_COLOR".equals(key) ? "1" : null);
+            emitSampleMessages(envPlain);
+            String envPlainOut = envPlainBuf.toString(StandardCharsets.UTF_8);
+            assertFalse(envPlainOut.contains("\u001B["), "Expected no ANSI escapes with NO_COLOR=1");
+            assertTrue(envPlainOut.contains("[PM from bob] psst"));
+            assertTrue(envPlainOut.contains("* bob joined"));
         } finally {
             System.setOut(origOut);
         }
+    }
+
+    private static void emitSampleMessages(ChatClient client) throws Exception {
+        client.setWebSocketForTest(new RecordingWebSocket());
+        client.handle(MAPPER.writeValueAsString(Map.of(
+                "type", "welcome", "room", "general", "username", "alice", "role", "owner", "users", List.of("alice"))));
+        client.handle(MAPPER.writeValueAsString(Map.of(
+                "type", "chat", "id", "c1", "from", "bob", "text", "hello")));
+        client.handle(MAPPER.writeValueAsString(Map.of(
+                "type", "pm", "id", "p1", "from", "bob", "to", "alice", "text", "psst")));
+        client.handle(MAPPER.writeValueAsString(Map.of(
+                "type", "system", "text", "bob joined")));
     }
 
     @Test
