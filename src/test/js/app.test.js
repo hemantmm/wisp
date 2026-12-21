@@ -935,12 +935,26 @@ test("renders keyboard-accessible room buttons and keeps focus across unread upd
   }
 });
 
+test("defaults rendered message window to 400 rows matching server history", () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true, private: false }) })
+  });
+  try {
+    assert.equal(vm.runInContext("MAX_RENDERED_MESSAGES", env.sandbox), 400);
+    assert.equal(vm.runInContext("maxRenderedMessages", env.sandbox), 400);
+  } finally {
+    env.cleanup();
+  }
+});
+
 test("bounds rendered message DOM rows and prunes read-receipt tracking on eviction", async () => {
   const env = createHarness({
     storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
     fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true, private: false }) })
   });
   try {
+    vm.runInContext("maxRenderedMessages = 8", env.sandbox);
     await new Promise((r) => setImmediate(r));
     const ws = env.sockets[0];
     ws._open();
@@ -959,7 +973,7 @@ test("bounds rendered message DOM rows and prunes read-receipt tracking on evict
     const observer = env.observers[0];
 
     // Add initial messages from bob within the same grouping window
-    for (let i = 1; i <= 10; i++) {
+    for (let i = 1; i <= 7; i++) {
       ws._receive({
         type: "chat",
         room: "general",
@@ -988,8 +1002,8 @@ test("bounds rendered message DOM rows and prunes read-receipt tracking on evict
     assert.equal(vm.runInContext("sentSeenIds.has('m-3')", env.sandbox), true);
     assert.equal(vm.runInContext("visibleMessageEls.size", env.sandbox), 1);
 
-    // Push past the 400-row rendered window (welcome system + 405 chat = 406 inserted)
-    for (let i = 11; i <= 405; i++) {
+    // Push past the 8-row test window (welcome system + 13 chat = 14 inserted)
+    for (let i = 8; i <= 13; i++) {
       ws._receive({
         type: "chat",
         room: "general",
@@ -1000,7 +1014,7 @@ test("bounds rendered message DOM rows and prunes read-receipt tracking on evict
       });
     }
 
-    assert.equal(messagesEl.children.length, 400);
+    assert.equal(messagesEl.children.length, 8);
     assert.equal(messagesEl.querySelector('[data-id="m-1"]'), null);
     assert.equal(messagesEl.querySelector('[data-id="m-2"]'), null);
     assert.equal(messagesEl.querySelector('[data-id="m-3"]'), null);
@@ -1022,9 +1036,9 @@ test("bounds rendered message DOM rows and prunes read-receipt tracking on evict
     await new Promise((r) => setTimeout(r, 450));
     assert.equal(ws.sent.some((m) => m.type === "seen" && m.ids.includes("m-1")), false);
 
-    // System notices also stay bounded within the 400-row window
+    // System notices also stay bounded within the window
     ws._receive({ type: "system", room: "general", text: "bob updated topic" });
-    assert.equal(messagesEl.children.length, 400);
+    assert.equal(messagesEl.children.length, 8);
     assert.equal(messagesEl.querySelector('[data-id="m-6"]'), null);
     assert.equal(observer.observed.has(newFirst), false);
     assert.equal(messagesEl.firstElementChild.dataset.id, "m-7");

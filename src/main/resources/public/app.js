@@ -96,6 +96,7 @@ const USERNAME_PATTERN = /^[A-Za-z0-9_]{1,20}$/;
 const ROOM_PATTERN = /^[A-Za-z0-9_-]{1,30}$/;
 const MAX_TEXT = 2000;
 const MAX_RENDERED_MESSAGES = 400; // Matches RoomHistory limit (200 public + 200 private)
+let maxRenderedMessages = MAX_RENDERED_MESSAGES;
 const REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
 const EXTRA_REACTIONS = [
   "🔥", "👏", "🙌", "💯", "🚀", "✨",
@@ -1541,7 +1542,7 @@ function pruneMessageElementTracking(el) {
 }
 
 function trimRenderedMessages(preserveScroll = false) {
-  const excess = messages.children.length - MAX_RENDERED_MESSAGES;
+  const excess = messages.children.length - maxRenderedMessages;
   if (excess <= 0) return;
   const beforeHeight = preserveScroll ? messages.scrollHeight : 0;
   for (let i = 0; i < excess; i += 1) {
