@@ -8,7 +8,13 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -22,7 +28,7 @@ class WebChatServerTest {
 
     private static final class FakeEndpoint {
         final AtomicBoolean open = new AtomicBoolean(true);
-        final List<String> sent = new ArrayList<>();
+        final List<String> sent = Collections.synchronizedList(new ArrayList<>());
         final List<WriteCallback> pendingCallbacks = new ArrayList<>();
         final AtomicInteger inFlight = new AtomicInteger(0);
         boolean autoCompleteSync = true;
@@ -196,6 +202,75 @@ class WebChatServerTest {
             assertEquals(beforeLimit + 1, bob.sent.size());
             assertTrue(bob.sent.get(bob.sent.size() - 1).contains("You're sending too fast"));
         } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void concurrentOppositeRoomSwitchesDoNotDeadlock() throws Exception {
+        AtomicLong now = new AtomicLong(10_000L);
+        MessageGuard guard = new MessageGuard(now::get);
+        WebChatServer server = new WebChatServer(guard, new LinkPreviews());
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            FakeEndpoint anchorA = new FakeEndpoint("anchorA");
+            FakeEndpoint anchorB = new FakeEndpoint("anchorB");
+            FakeEndpoint alice = new FakeEndpoint("alice");
+            FakeEndpoint bob = new FakeEndpoint("bob");
+
+            server.handleMessage(anchorA.ctx,
+                    "{\"type\":\"join\",\"room\":\"room-a\",\"username\":\"anchorA\",\"token\":\"token-anchora-1\",\"lifetime\":\"1h\"}");
+            server.handleMessage(anchorB.ctx,
+                    "{\"type\":\"join\",\"room\":\"room-b\",\"username\":\"anchorB\",\"token\":\"token-anchorb-1\",\"lifetime\":\"1h\"}");
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"room-a\",\"username\":\"alice\",\"token\":\"token-alice-1234\"}");
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"room-b\",\"username\":\"bob\",\"token\":\"token-bob-123456\"}");
+
+            for (int round = 0; round < 50; round++) {
+                now.addAndGet(11_000L);
+                String aliceTarget = round % 2 == 0 ? "room-b" : "room-a";
+                String bobTarget = round % 2 == 0 ? "room-a" : "room-b";
+                alice.sent.clear();
+                bob.sent.clear();
+
+                CountDownLatch ready = new CountDownLatch(2);
+                CountDownLatch start = new CountDownLatch(1);
+                Future<?> f1 = workers.submit(() -> {
+                    ready.countDown();
+                    try {
+                        assertTrue(start.await(2, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
+                    }
+                    server.handleMessage(alice.ctx,
+                            "{\"type\":\"join\",\"room\":\"" + aliceTarget + "\",\"username\":\"alice\",\"token\":\"token-alice-1234\"}");
+                });
+                Future<?> f2 = workers.submit(() -> {
+                    ready.countDown();
+                    try {
+                        assertTrue(start.await(2, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
+                    }
+                    server.handleMessage(bob.ctx,
+                            "{\"type\":\"join\",\"room\":\"" + bobTarget + "\",\"username\":\"bob\",\"token\":\"token-bob-123456\"}");
+                });
+
+                assertTrue(ready.await(2, TimeUnit.SECONDS));
+                start.countDown();
+                f1.get(3, TimeUnit.SECONDS);
+                f2.get(3, TimeUnit.SECONDS);
+
+                assertTrue(alice.sent.stream().anyMatch(s ->
+                        s.contains("\"type\":\"welcome\"") && s.contains("\"room\":\"" + aliceTarget + "\"")));
+                assertTrue(bob.sent.stream().anyMatch(s ->
+                        s.contains("\"type\":\"welcome\"") && s.contains("\"room\":\"" + bobTarget + "\"")));
+            }
+        } finally {
+            workers.shutdownNow();
             server.stop();
         }
     }

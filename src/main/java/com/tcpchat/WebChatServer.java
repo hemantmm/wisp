@@ -522,14 +522,12 @@ public final class WebChatServer {
 
         Session existingSession = sessions.get(ctx);
         Session departedOtherRoomSession = null;
-        boolean leftPublicRoom = false;
         if (existingSession != null) {
             if (existingSession.room() == targetRoom) {
                 if (!Username.same(existingSession.username(), displayName)) {
                     targetRoom.leaveNow(existingSession.username(), existingSession.connection());
                 }
             } else {
-                leftPublicRoom = !existingSession.room().isPrivate();
                 departedOtherRoomSession = existingSession;
             }
         }
@@ -563,7 +561,6 @@ public final class WebChatServer {
                 displayName,
                 reconnect,
                 targetRoom.isPrivate(),
-                leftPublicRoom,
                 departedOtherRoomSession,
                 replaced,
                 welcome,
@@ -571,8 +568,10 @@ public final class WebChatServer {
     }
 
     private void finishJoin(WsContext ctx, JoinOutcome outcome) {
+        boolean leftPublicRoom = false;
         if (outcome.departedOtherRoomSession() != null) {
             Session prior = outcome.departedOtherRoomSession();
+            leftPublicRoom = !prior.room().isPrivate();
             prior.room().leaveNow(prior.username(), prior.connection());
         }
         for (WsContext oldCtx : outcome.replaced()) {
@@ -583,7 +582,7 @@ public final class WebChatServer {
             outcome.room().registry().broadcast(system(outcome.displayName() + " joined #" + outcome.room().name()));
         }
         outcome.room().registry().broadcast(outcome.usersPayload());
-        if (!outcome.privateRoom() || outcome.leftPublicRoom()) {
+        if (!outcome.privateRoom() || leftPublicRoom) {
             scheduleRoomsBroadcast();
         }
     }
@@ -1150,7 +1149,6 @@ public final class WebChatServer {
             String displayName,
             boolean reconnected,
             boolean privateRoom,
-            boolean leftPublicRoom,
             Session departedOtherRoomSession,
             List<WsContext> replaced,
             Protocol.WelcomePayload welcome,
