@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.PrintStream;
 import java.net.URI;
 import java.net.http.WebSocket;
@@ -457,6 +458,158 @@ class ChatClientTest {
         } finally {
             System.setOut(origOut);
         }
+    }
+
+    @Test
+    void sendsFramesInOrderAndReportsAsyncSendFailures() throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            ManualWebSocket ws = new ManualWebSocket();
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null);
+            client.setWebSocketForTest(ws);
+
+            List<Map<String, Object>> history = new ArrayList<>();
+            for (int i = 1; i <= 65; i++) {
+                history.add(Map.of("id", "m" + i, "type", "chat", "from", "bob", "text", "hi " + i));
+            }
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome",
+                    "room", "general",
+                    "username", "alice",
+                    "role", "member",
+                    "users", List.of("alice", "bob"),
+                    "history", history
+            )));
+
+            // Only the first seen batch (30 IDs) is in flight until its future completes
+            assertEquals(1, ws.sent.size());
+            assertEquals(1, ws.maxInFlight);
+            assertEquals("seen", ws.sent.get(0).get("type"));
+            assertEquals(30, ((List<?>) ws.sent.get(0).get("ids")).size());
+            assertEquals("m1", ((List<?>) ws.sent.get(0).get("ids")).get(0));
+
+            // Failing the first send reports the error and advances to batch 2 in order
+            ws.futures.get(0).completeExceptionally(new IOException("write boom"));
+            assertEquals(2, ws.sent.size());
+            assertEquals(1, ws.maxInFlight);
+            assertEquals(30, ((List<?>) ws.sent.get(1).get("ids")).size());
+            assertEquals("m31", ((List<?>) ws.sent.get(1).get("ids")).get(0));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("Failed to send message: write boom"));
+
+            ws.futures.get(1).complete(ws);
+            assertEquals(3, ws.sent.size());
+            assertEquals(1, ws.maxInFlight);
+            assertEquals(5, ((List<?>) ws.sent.get(2).get("ids")).size());
+            assertEquals("m61", ((List<?>) ws.sent.get(2).get("ids")).get(0));
+
+            ws.futures.get(2).complete(ws);
+            assertEquals(0, ws.activeFutures());
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
+    @Test
+    void reportsSyncSendFailureAndIgnoresStaleSocketFailure() throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            ManualWebSocket ws1 = new ManualWebSocket();
+            ws1.failNextSync = new IllegalStateException("broken pipe");
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null);
+            client.setWebSocketForTest(ws1);
+
+            assertFalse(client.handleCommand("first"));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("Failed to send message: broken pipe"));
+
+            // Next send still succeeds after synchronous failure
+            assertFalse(client.handleCommand("second"));
+            assertEquals(1, ws1.sent.size());
+            assertEquals("second", ws1.sent.get(0).get("text"));
+
+            // Replacing the socket suppresses late failure notifications from the old socket
+            ManualWebSocket ws2 = new ManualWebSocket();
+            client.onOpen(ws2);
+            ws1.futures.get(0).completeExceptionally(new IOException("stale socket error"));
+            assertFalse(outBuf.toString(StandardCharsets.UTF_8).contains("stale socket error"));
+
+            assertFalse(client.handleCommand("third"));
+            assertEquals(1, ws2.sent.size());
+            assertEquals("third", ws2.sent.get(0).get("text"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
+    private static final class ManualWebSocket implements WebSocket {
+        private final List<Map<String, Object>> sent = new ArrayList<>();
+        private final List<CompletableFuture<WebSocket>> futures = new ArrayList<>();
+        private int maxInFlight;
+        private RuntimeException failNextSync;
+
+        int activeFutures() {
+            return (int) futures.stream().filter(f -> !f.isDone()).count();
+        }
+
+        @Override
+        public CompletableFuture<WebSocket> sendText(CharSequence data, boolean last) {
+            if (failNextSync != null) {
+                RuntimeException err = failNextSync;
+                failNextSync = null;
+                throw err;
+            }
+            maxInFlight = Math.max(maxInFlight, activeFutures() + 1);
+            try {
+                sent.add(MAPPER.readValue(data.toString(), MAP_TYPE));
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+            CompletableFuture<WebSocket> future = new CompletableFuture<>();
+            futures.add(future);
+            return future;
+        }
+
+        @Override
+        public CompletableFuture<WebSocket> sendBinary(ByteBuffer data, boolean last) {
+            return CompletableFuture.completedFuture(this);
+        }
+
+        @Override
+        public CompletableFuture<WebSocket> sendPing(ByteBuffer message) {
+            return CompletableFuture.completedFuture(this);
+        }
+
+        @Override
+        public CompletableFuture<WebSocket> sendPong(ByteBuffer message) {
+            return CompletableFuture.completedFuture(this);
+        }
+
+        @Override
+        public CompletableFuture<WebSocket> sendClose(int statusCode, String reason) {
+            return CompletableFuture.completedFuture(this);
+        }
+
+        @Override
+        public void request(long n) {}
+
+        @Override
+        public String getSubprotocol() { return ""; }
+
+        @Override
+        public boolean isOutputClosed() { return false; }
+
+        @Override
+        public boolean isInputClosed() { return false; }
+
+        @Override
+        public void abort() {}
     }
 
     private static final class RecordingWebSocket implements WebSocket {

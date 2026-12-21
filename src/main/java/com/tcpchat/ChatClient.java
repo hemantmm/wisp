@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -36,6 +37,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -119,6 +121,11 @@ public final class ChatClient implements WebSocket.Listener {
         return thread;
     });
     private final Object reconnectLock = new Object();
+    private final Object sendLock = new Object();
+    private final ArrayDeque<String> sendQueue = new ArrayDeque<>();
+    private boolean sendInFlight;
+    private boolean sendDraining;
+    private boolean sendRerunNeeded;
     private final Function<URI, CompletableFuture<WebSocket>> connector;
     private final boolean colorEnabled;
     private volatile WebSocket webSocket;
@@ -432,7 +439,7 @@ public final class ChatClient implements WebSocket.Listener {
 
     @Override
     public void onOpen(WebSocket webSocket) {
-        this.webSocket = webSocket;
+        resetSendQueue(webSocket);
         synchronized (fragmentsLock) {
             fragments.setLength(0);
             discardingOversizedMessage = false;
@@ -499,6 +506,7 @@ public final class ChatClient implements WebSocket.Listener {
             fragments.setLength(0);
             discardingOversizedMessage = false;
         }
+        clearSendQueueIfCurrent(webSocket);
         handleDisconnect("Disconnected.");
         return null;
     }
@@ -512,6 +520,7 @@ public final class ChatClient implements WebSocket.Listener {
             fragments.setLength(0);
             discardingOversizedMessage = false;
         }
+        clearSendQueueIfCurrent(webSocket);
         handleDisconnect("Connection error: " + error.getMessage());
     }
 
@@ -771,7 +780,7 @@ public final class ChatClient implements WebSocket.Listener {
         return text.isEmpty() ? "" : text;
     }
 
-    private static String errorDetail(Exception e) {
+    private static String errorDetail(Throwable e) {
         String message = e.getMessage();
         return (message != null && !message.isBlank()) ? message : e.getClass().getSimpleName();
     }
@@ -1144,7 +1153,7 @@ public final class ChatClient implements WebSocket.Listener {
     }
 
     void setWebSocketForTest(WebSocket webSocket) {
-        this.webSocket = webSocket;
+        resetSendQueue(webSocket);
     }
 
     boolean isJoined() {
@@ -1160,7 +1169,121 @@ public final class ChatClient implements WebSocket.Listener {
     }
 
     private void send(Object payload) throws Exception {
-        webSocket.sendText(mapper.writeValueAsString(payload), true);
+        String json = mapper.writeValueAsString(payload);
+        WebSocket ws;
+        boolean shouldPump = false;
+        synchronized (sendLock) {
+            ws = this.webSocket;
+            if (ws == null) {
+                throw new IOException("Not connected.");
+            }
+            sendQueue.addLast(json);
+            if (!sendInFlight && !sendDraining) {
+                shouldPump = true;
+            }
+        }
+        if (shouldPump) {
+            pumpSendQueue(ws);
+        }
+    }
+
+    private void pumpSendQueue(WebSocket ws) {
+        while (true) {
+            String nextFrame;
+            synchronized (sendLock) {
+                if (sendDraining) {
+                    sendRerunNeeded = true;
+                    return;
+                }
+                if (ws != this.webSocket || sendInFlight) {
+                    return;
+                }
+                nextFrame = sendQueue.pollFirst();
+                if (nextFrame == null) {
+                    return;
+                }
+                sendDraining = true;
+                sendRerunNeeded = false;
+                sendInFlight = true;
+            }
+
+            Throwable syncFailure = null;
+            CompletableFuture<WebSocket> future = null;
+            try {
+                future = ws.sendText(nextFrame, true);
+                if (future == null) {
+                    future = CompletableFuture.completedFuture(ws);
+                }
+            } catch (Throwable err) {
+                syncFailure = err;
+            }
+
+            if (syncFailure != null) {
+                finishSend(ws, syncFailure);
+            } else {
+                future.whenComplete((ignored, err) -> finishSend(ws, err));
+            }
+
+            synchronized (sendLock) {
+                sendDraining = false;
+                if (!sendRerunNeeded) {
+                    return;
+                }
+                sendRerunNeeded = false;
+            }
+        }
+    }
+
+    private void finishSend(WebSocket ws, Throwable err) {
+        if (err != null) {
+            reportSendFailure(ws, err);
+        }
+        boolean reenter = false;
+        synchronized (sendLock) {
+            if (ws != this.webSocket) {
+                return;
+            }
+            sendInFlight = false;
+            if (sendDraining) {
+                sendRerunNeeded = true;
+            } else if (!sendQueue.isEmpty()) {
+                reenter = true;
+            }
+        }
+        if (reenter) {
+            pumpSendQueue(ws);
+        }
+    }
+
+    private void resetSendQueue(WebSocket nextSocket) {
+        synchronized (sendLock) {
+            this.webSocket = nextSocket;
+            sendQueue.clear();
+            sendInFlight = false;
+            sendDraining = false;
+            sendRerunNeeded = false;
+        }
+    }
+
+    private void clearSendQueueIfCurrent(WebSocket ws) {
+        synchronized (sendLock) {
+            if (ws == this.webSocket) {
+                sendQueue.clear();
+                sendInFlight = false;
+                sendRerunNeeded = false;
+            }
+        }
+    }
+
+    private void reportSendFailure(WebSocket ws, Throwable err) {
+        boolean isCurrent;
+        synchronized (sendLock) {
+            isCurrent = (ws == this.webSocket);
+        }
+        if (isCurrent) {
+            Throwable cause = err instanceof CompletionException && err.getCause() != null ? err.getCause() : err;
+            printError("Failed to send message: " + errorDetail(cause));
+        }
     }
 
     Protocol.JoinRequest joinPayload(String room, String username, String credential) {
