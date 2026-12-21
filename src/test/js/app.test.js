@@ -496,6 +496,7 @@ function createHarness(options = {}) {
     JSON,
     URL,
     URLSearchParams,
+    AbortController,
     document: doc,
     localStorage,
     location: locationObj,
@@ -1028,6 +1029,130 @@ test("bounds rendered message DOM rows and prunes read-receipt tracking on evict
     assert.equal(observer.observed.has(newFirst), false);
     assert.equal(messagesEl.firstElementChild.dataset.id, "m-7");
     assert.equal(messagesEl.firstElementChild.classList.contains("grouped"), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("ignores superseded room lookups when responses arrive out of order", async () => {
+  const deferreds = new Map();
+  const signals = new Map();
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: (url, init) => {
+      const name = new URL(url, "http://localhost").searchParams.get("name");
+      if (name === "general") {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ room: "general", open: true, private: false })
+        });
+      }
+      if (init && init.signal) signals.set(name, init.signal);
+      let resolve;
+      let reject;
+      const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      deferreds.set(name, { resolve, reject });
+      return promise;
+    }
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "owner",
+      open: true,
+      users: ["alice"],
+      roles: { alice: "owner" },
+      history: []
+    });
+
+    // Overlap two room switches: alpha (slow) then beta (fast)
+    ws.sent.length = 0;
+    const alphaPromise = env.sandbox.switchRoom("alpha");
+    const alphaSignal = signals.get("alpha");
+    assert.ok(alphaSignal);
+    assert.equal(alphaSignal.aborted, false);
+
+    const betaPromise = env.sandbox.switchRoom("beta");
+    assert.equal(alphaSignal.aborted, true);
+
+    // Beta resolves first and user enters #beta
+    deferreds.get("beta").resolve({
+      ok: true,
+      json: async () => ({ room: "beta", open: true, private: false })
+    });
+    await betaPromise;
+    const joinsAfterBeta = ws.sent.filter((m) => m.type === "join");
+    assert.equal(joinsAfterBeta.length, 1);
+    assert.equal(joinsAfterBeta[0].room, "beta");
+
+    ws._receive({
+      type: "welcome",
+      room: "beta",
+      username: "alice",
+      role: "member",
+      open: true,
+      users: ["alice"],
+      roles: { alice: "member" },
+      history: []
+    });
+
+    // Stale alpha response arrives after entering #beta (even if fetch ignored abort)
+    env.doc.getElementById("modal-backdrop").hidden = true;
+    deferreds.get("alpha").resolve({
+      ok: true,
+      json: async () => ({ room: "alpha", open: true, private: true, hasPassword: true })
+    });
+    await alphaPromise;
+
+    const joinsAfterAlpha = ws.sent.filter((m) => m.type === "join");
+    assert.equal(joinsAfterAlpha.length, 1);
+    assert.equal(joinsAfterAlpha[0].room, "beta");
+    assert.equal(env.doc.getElementById("sidebar-room-name").textContent, "beta");
+    assert.equal(env.location.hash, "#beta");
+    assert.equal(env.doc.getElementById("modal-backdrop").hidden, true);
+
+    // Selecting the current room cancels an in-flight switch and suppresses stale failures
+    const gammaPromise = env.sandbox.switchRoom("gamma");
+    const gammaSignal = signals.get("gamma");
+    assert.equal(gammaSignal.aborted, false);
+    await env.sandbox.switchRoom("beta");
+    assert.equal(gammaSignal.aborted, true);
+    deferreds.get("gamma").reject(new Error("aborted"));
+    await gammaPromise;
+
+    assert.equal(env.doc.getElementById("toast-region").children.length, 0);
+    assert.equal(env.location.hash, "#beta");
+
+    // Pre-join room offer lookups also let the latest selection win
+    env.sandbox.resetToJoinScreen(true);
+    await env.sandbox.switchRoom("room-one");
+    const roomOneOffer = deferreds.get("room-one");
+    const roomOneSignal = signals.get("room-one");
+    await env.sandbox.switchRoom("room-two");
+    const roomTwoOffer = deferreds.get("room-two");
+    assert.equal(roomOneSignal.aborted, true);
+
+    roomTwoOffer.resolve({
+      ok: true,
+      json: async () => ({ room: "room-two", open: true, private: false, lifetime: "last" })
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.ok(env.doc.getElementById("room-status").textContent.includes("#room-two"));
+
+    roomOneOffer.resolve({
+      ok: true,
+      json: async () => ({ room: "room-one", open: true, private: false, lifetime: "last" })
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.ok(env.doc.getElementById("room-status").textContent.includes("#room-two"));
   } finally {
     env.cleanup();
   }

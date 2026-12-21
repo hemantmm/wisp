@@ -148,6 +148,10 @@ let pendingPrivateRoom = false;
 let pendingRoomPassword = "";
 let clockTimer;
 let roomOfferTimer;
+let roomOfferSeq = 0;
+let roomOfferController = null;
+let roomSwitchSeq = 0;
+let roomSwitchController = null;
 let pendingSwitchRoom = null;
 let unreadTabCount = 0;
 let unreadBelowCount = 0;
@@ -241,6 +245,7 @@ const connection = createChatConnection({
   },
   onMessage: handle,
   onClose() {
+    cancelPendingRoomSwitch();
     pendingSwitchRoom = null;
     if (joined && location.hash !== `#${currentRoom}`) {
       location.hash = currentRoom;
@@ -286,6 +291,7 @@ function handle(data) {
       break;
     case "welcome":
       joined = true;
+      cancelPendingRoomSwitch();
       pendingSwitchRoom = null;
       me = data.username;
       myRole = data.role || "member";
@@ -641,6 +647,15 @@ function extractInviteToken(raw) {
   return trimmed;
 }
 
+function cancelPendingRoomSwitch() {
+  roomSwitchSeq += 1;
+  if (roomSwitchController) {
+    const controller = roomSwitchController;
+    roomSwitchController = null;
+    controller.abort();
+  }
+}
+
 async function switchRoom(rawTarget, switchOptions = "") {
   const opts = typeof switchOptions === "string"
     ? { access: switchOptions }
@@ -655,9 +670,13 @@ async function switchRoom(rawTarget, switchOptions = "") {
     }
     return;
   }
-  if (joined && target === currentRoom) return;
+  if (joined && target === currentRoom) {
+    cancelPendingRoomSwitch();
+    return;
+  }
 
   if (!joined) {
+    cancelPendingRoomSwitch();
     currentRoom = target;
     location.hash = currentRoom;
     joinError.hidden = true;
@@ -678,25 +697,41 @@ async function switchRoom(rawTarget, switchOptions = "") {
   }
 
   if (!connection.isOpen()) {
+    cancelPendingRoomSwitch();
     showToast("Connection lost. Reconnecting…", "error");
     if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
     return;
   }
 
+  cancelPendingRoomSwitch();
+  const seq = roomSwitchSeq;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  roomSwitchController = controller;
   let roomInfo = null;
   try {
-    const resp = await fetch(`/room?name=${encodeURIComponent(target)}`);
+    const resp = await fetch(
+      `/room?name=${encodeURIComponent(target)}`,
+      controller ? { signal: controller.signal } : undefined
+    );
+    if (seq !== roomSwitchSeq || !joined || !connection.isOpen()) return;
     if (!resp.ok) {
       showToast("Could not check room status. Try again.", "error");
       if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
       return;
     }
     roomInfo = await resp.json();
+    if (seq !== roomSwitchSeq || !joined || !connection.isOpen()) return;
   } catch {
+    if (seq !== roomSwitchSeq || !joined || !connection.isOpen()) return;
     showToast("Could not check room status. Try again.", "error");
     if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
     return;
+  } finally {
+    if (roomSwitchController === controller) {
+      roomSwitchController = null;
+    }
   }
+  if (target === currentRoom) return;
 
   let password = "";
   let invite = "";
@@ -715,6 +750,7 @@ async function switchRoom(rawTarget, switchOptions = "") {
         confirmLabel: "Join room",
         validate: (value) => (value ? "" : "Enter the room password.")
       });
+      if (seq !== roomSwitchSeq || !joined || !connection.isOpen() || target === currentRoom) return;
       if (entered === null) {
         if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
         return;
@@ -730,6 +766,7 @@ async function switchRoom(rawTarget, switchOptions = "") {
         confirmLabel: "Join room",
         validate: (value) => (extractInviteToken(value) ? "" : "Enter an invite link or token.")
       });
+      if (seq !== roomSwitchSeq || !joined || !connection.isOpen() || target === currentRoom) return;
       if (entered === null) {
         if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
         return;
@@ -744,6 +781,7 @@ async function switchRoom(rawTarget, switchOptions = "") {
     }
   }
 
+  if (seq !== roomSwitchSeq || !joined || !connection.isOpen() || target === currentRoom) return;
   pendingSwitchRoom = target;
   const payload = {
     type: "join",
@@ -1728,16 +1766,39 @@ function startRoomOffer() {
 function stopRoomOffer() {
   clearInterval(roomOfferTimer);
   roomOfferTimer = undefined;
+  roomOfferSeq += 1;
+  if (roomOfferController) {
+    const controller = roomOfferController;
+    roomOfferController = null;
+    controller.abort();
+  }
 }
 
 async function refreshRoomOffer() {
+  roomOfferSeq += 1;
+  const seq = roomOfferSeq;
+  const targetRoom = currentRoom;
+  if (roomOfferController) {
+    roomOfferController.abort();
+  }
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  roomOfferController = controller;
   let room;
   try {
-    room = await (await fetch(`/room?name=${encodeURIComponent(currentRoom)}`)).json();
+    const resp = await fetch(
+      `/room?name=${encodeURIComponent(targetRoom)}`,
+      controller ? { signal: controller.signal } : undefined
+    );
+    if (!resp.ok || seq !== roomOfferSeq || joined || targetRoom !== currentRoom) return;
+    room = await resp.json();
   } catch (error) {
     return;
+  } finally {
+    if (roomOfferController === controller) {
+      roomOfferController = null;
+    }
   }
-  if (joined) {
+  if (seq !== roomOfferSeq || joined || targetRoom !== currentRoom) {
     return;
   }
   if (joinEyebrow) {
@@ -2041,6 +2102,7 @@ function formatRemaining(ms) {
 function resetToJoinScreen(clearText = false) {
   joined = false;
   stayInRoom = false;
+  cancelPendingRoomSwitch();
   pendingSwitchRoom = null;
   unreadTabCount = 0;
   unreadBelowCount = 0;
