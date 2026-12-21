@@ -95,6 +95,7 @@ const THEMES = ["midnight", "aurora", "ember", "daylight"];
 const USERNAME_PATTERN = /^[A-Za-z0-9_]{1,20}$/;
 const ROOM_PATTERN = /^[A-Za-z0-9_-]{1,30}$/;
 const MAX_TEXT = 2000;
+const MAX_RENDERED_MESSAGES = 400; // Matches RoomHistory limit (200 public + 200 private)
 const REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
 const EXTRA_REACTIONS = [
   "🔥", "👏", "🙌", "💯", "🚀", "✨",
@@ -773,6 +774,7 @@ function addSystem(text) {
   item.className = "system";
   item.textContent = text;
   messages.append(item);
+  trimRenderedMessages(!shouldScroll);
   if (shouldScroll) scrollToBottom();
 }
 
@@ -1004,7 +1006,10 @@ function renderMessage(data) {
   }
 
   const shouldScroll = created && (replayingHistory || isMine || isNearBottom());
-  if (created) messages.append(item);
+  if (created) {
+    messages.append(item);
+    trimRenderedMessages(!shouldScroll);
+  }
   refreshGroupingAround(item);
   if (created) {
     if (!replayingHistory && kind === "chat") {
@@ -1480,6 +1485,45 @@ function applySeenEvent(user, ids) {
       if (seenObserver) {
         seenObserver.unobserve(item);
       }
+    }
+  }
+}
+
+function pruneMessageElementTracking(el) {
+  if (!el) return;
+  visibleMessageEls.delete(el);
+  if (seenObserver) {
+    seenObserver.unobserve(el);
+  }
+  const id = el.dataset?.id;
+  if (id) {
+    pendingSeen.delete(id);
+    sentSeenIds.delete(id);
+  }
+}
+
+function trimRenderedMessages(preserveScroll = false) {
+  const excess = messages.children.length - MAX_RENDERED_MESSAGES;
+  if (excess <= 0) return;
+  const beforeHeight = preserveScroll ? messages.scrollHeight : 0;
+  for (let i = 0; i < excess; i += 1) {
+    const oldest = messages.firstElementChild;
+    if (!oldest) break;
+    pruneMessageElementTracking(oldest);
+    oldest.remove();
+  }
+  if (!pendingSeen.size && seenTimer) {
+    clearTimeout(seenTimer);
+    seenTimer = undefined;
+  }
+  const first = messages.firstElementChild;
+  if (first) {
+    refreshGroupingAround(first);
+  }
+  if (preserveScroll && Number.isFinite(beforeHeight) && Number.isFinite(messages.scrollHeight)) {
+    const removedHeight = Math.max(0, beforeHeight - messages.scrollHeight);
+    if (removedHeight > 0) {
+      messages.scrollTop = Math.max(0, messages.scrollTop - removedHeight);
     }
   }
 }

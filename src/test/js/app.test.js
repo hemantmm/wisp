@@ -933,3 +933,102 @@ test("renders keyboard-accessible room buttons and keeps focus across unread upd
     env.cleanup();
   }
 });
+
+test("bounds rendered message DOM rows and prunes read-receipt tracking on eviction", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true, private: false }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "member",
+      open: true,
+      users: ["alice", "bob"],
+      roles: { alice: "member", bob: "owner" },
+      history: []
+    });
+
+    const messagesEl = env.doc.getElementById("messages");
+    const observer = env.observers[0];
+
+    // Add initial messages from bob within the same grouping window
+    for (let i = 1; i <= 10; i++) {
+      ws._receive({
+        type: "chat",
+        room: "general",
+        id: `m-${i}`,
+        from: "bob",
+        text: `message ${i}`,
+        time: "2026-12-21T12:00:00Z"
+      });
+    }
+
+    const m1 = messagesEl.querySelector('[data-id="m-1"]');
+    const m2 = messagesEl.querySelector('[data-id="m-2"]');
+    const m3 = messagesEl.querySelector('[data-id="m-3"]');
+    const m4 = messagesEl.querySelector('[data-id="m-4"]');
+    assert.ok(m1 && m2 && m3 && m4);
+
+    // m-1 enters pendingSeen (before debounce flush), m-2 stays observed/unseen,
+    // m-3 enters sentSeenIds, m-4 stays in visibleMessageEls while tab is hidden
+    observer.trigger([m1]);
+    env.doc.hidden = true;
+    observer.trigger([m4]);
+    env.doc.hidden = false;
+    ws._receive({ type: "seen", room: "general", user: "alice", ids: ["m-3"] });
+    assert.equal(observer.observed.has(m2), true);
+    assert.equal(vm.runInContext("pendingSeen.has('m-1')", env.sandbox), true);
+    assert.equal(vm.runInContext("sentSeenIds.has('m-3')", env.sandbox), true);
+    assert.equal(vm.runInContext("visibleMessageEls.size", env.sandbox), 1);
+
+    // Push past the 400-row rendered window (welcome system + 405 chat = 406 inserted)
+    for (let i = 11; i <= 405; i++) {
+      ws._receive({
+        type: "chat",
+        room: "general",
+        id: `m-${i}`,
+        from: "bob",
+        text: `message ${i}`,
+        time: "2026-12-21T12:00:00Z"
+      });
+    }
+
+    assert.equal(messagesEl.children.length, 400);
+    assert.equal(messagesEl.querySelector('[data-id="m-1"]'), null);
+    assert.equal(messagesEl.querySelector('[data-id="m-2"]'), null);
+    assert.equal(messagesEl.querySelector('[data-id="m-3"]'), null);
+    assert.equal(messagesEl.querySelector('[data-id="m-4"]'), null);
+    assert.equal(messagesEl.querySelector('[data-id="m-5"]'), null);
+    const newFirst = messagesEl.firstElementChild;
+    assert.equal(newFirst.dataset.id, "m-6");
+    assert.equal(newFirst.classList.contains("grouped"), false);
+
+    // Read-receipt tracking for evicted rows must be pruned
+    assert.equal(observer.observed.has(m2), false);
+    assert.equal(observer.observed.has(m4), false);
+    assert.equal(vm.runInContext("pendingSeen.has('m-1')", env.sandbox), false);
+    assert.equal(vm.runInContext("sentSeenIds.has('m-3')", env.sandbox), false);
+    assert.equal(vm.runInContext("visibleMessageEls.size", env.sandbox), 0);
+
+    // Evicted m-1 must not be emitted in a later seen flush
+    ws.sent.length = 0;
+    await new Promise((r) => setTimeout(r, 450));
+    assert.equal(ws.sent.some((m) => m.type === "seen" && m.ids.includes("m-1")), false);
+
+    // System notices also stay bounded within the 400-row window
+    ws._receive({ type: "system", room: "general", text: "bob updated topic" });
+    assert.equal(messagesEl.children.length, 400);
+    assert.equal(messagesEl.querySelector('[data-id="m-6"]'), null);
+    assert.equal(observer.observed.has(newFirst), false);
+    assert.equal(messagesEl.firstElementChild.dataset.id, "m-7");
+    assert.equal(messagesEl.firstElementChild.classList.contains("grouped"), false);
+  } finally {
+    env.cleanup();
+  }
+});
