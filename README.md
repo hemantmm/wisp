@@ -24,7 +24,7 @@ https://github.com/user-attachments/assets/043593fe-f134-4a96-a733-5575784bb8b8
 - **Private conversations:** Direct whispers (`pm`), quoted reply snapshots, message editing, and live emoji reactions.
 - **Room privacy:** Create invite-only rooms with optional passwords and revocable invite links.
 - **Moderation:** Owner and moderator permissions to kick, mute/unmute, promote/demote, and delete public messages.
-- **Configurable room lifetimes:** Rooms can expire after 1 hour, 24 hours, or automatically when the last person leaves.
+- **Configurable room lifetimes:** Rooms can expire after 1 hour, 24 hours, or automatically when the last person leaves. Timed rooms (1h / 24h) also close and wipe history if left empty for 15 minutes (or immediately when ended by the owner), and because history is stored in memory, a server restart clears all rooms and messages.
 - **Reconnect handling:** Gracefully buffers transient disconnects so page refreshes don't drop active sessions.
 
 ## Tech Stack
