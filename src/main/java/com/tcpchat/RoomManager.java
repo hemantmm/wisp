@@ -9,6 +9,7 @@ public final class RoomManager {
     static final int DEFAULT_MAX_ROOMS = 256;
 
     private final ConcurrentHashMap<String, Room> rooms = new ConcurrentHashMap<>();
+    private final Object capacityLock = new Object();
     private final ScheduledExecutorService departures;
     private final Runnable onRoomsChanged;
     private final int maxRooms;
@@ -38,15 +39,18 @@ public final class RoomManager {
         if (existing != null) {
             return existing;
         }
-        if (rooms.size() >= maxRooms) {
-            return null;
-        }
-        return rooms.computeIfAbsent(name, key -> {
+        synchronized (capacityLock) {
+            existing = rooms.get(name);
+            if (existing != null) {
+                return existing;
+            }
             if (rooms.size() >= maxRooms) {
                 return null;
             }
-            return new Room(key, departures, this::onRoomClosed, idleEmptyMs);
-        });
+            Room created = new Room(name, departures, this::onRoomClosed, idleEmptyMs);
+            rooms.put(name, created);
+            return created;
+        }
     }
 
     void removeIfUnopened(Room room) {
@@ -55,7 +59,9 @@ public final class RoomManager {
         }
         synchronized (room.lock()) {
             if (!room.isOpen() && !room.isClosed() && room.registry().usernames().isEmpty()) {
-                rooms.remove(room.name(), room);
+                synchronized (capacityLock) {
+                    rooms.remove(room.name(), room);
+                }
             }
         }
     }
@@ -69,7 +75,11 @@ public final class RoomManager {
     }
 
     private void onRoomClosed(Room room) {
-        if (rooms.remove(room.name(), room) && onRoomsChanged != null) {
+        boolean removed;
+        synchronized (capacityLock) {
+            removed = rooms.remove(room.name(), room);
+        }
+        if (removed && onRoomsChanged != null) {
             onRoomsChanged.run();
         }
     }

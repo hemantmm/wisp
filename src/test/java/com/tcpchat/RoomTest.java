@@ -748,6 +748,58 @@ class RoomTest {
     }
 
     @Test
+    void roomManagerEnforcesOneRoomLimitUnderConcurrentCreation() throws Exception {
+        int threads = 16;
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        ExecutorService workers = Executors.newFixedThreadPool(threads);
+        try {
+            RoomManager manager = new RoomManager(scheduler, null, 1, Room.DEFAULT_IDLE_EMPTY_MS);
+            for (int round = 0; round < 20; round++) {
+                CountDownLatch ready = new CountDownLatch(threads);
+                CountDownLatch start = new CountDownLatch(1);
+                List<Future<Room>> futures = new ArrayList<>();
+                List<String> names = new ArrayList<>();
+                for (int i = 0; i < threads; i++) {
+                    String roomName = "race-" + round + "-" + i;
+                    names.add(roomName);
+                    futures.add(workers.submit(() -> {
+                        ready.countDown();
+                        assertTrue(start.await(2, TimeUnit.SECONDS));
+                        return manager.getOrCreate(roomName);
+                    }));
+                }
+                assertTrue(ready.await(2, TimeUnit.SECONDS));
+                start.countDown();
+
+                Room winner = null;
+                int createdCount = 0;
+                for (Future<Room> future : futures) {
+                    Room result = future.get(2, TimeUnit.SECONDS);
+                    if (result != null) {
+                        winner = result;
+                        createdCount += 1;
+                    }
+                }
+
+                assertEquals(1, createdCount);
+                assertNotNull(winner);
+                assertEquals(winner, manager.getOrCreate(winner.name()));
+                for (String name : names) {
+                    if (name.equals(winner.name())) {
+                        assertEquals(winner, manager.get(name));
+                    } else {
+                        assertNull(manager.get(name));
+                    }
+                }
+                manager.removeIfUnopened(winner);
+            }
+        } finally {
+            workers.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
     void idleEmptyTimedRoomClosesAfterTtlUnlessReoccupied() throws Exception {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
         try {
