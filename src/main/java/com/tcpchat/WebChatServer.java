@@ -250,15 +250,16 @@ public final class WebChatServer {
 
         Room room = session.room();
         String username = session.username();
+        String participantId = session.participantId();
 
         switch (type) {
-            case "chat" -> broadcastChat(ctx, room, username, nonNull(incoming.text()), nonNull(incoming.replyTo()));
-            case "pm" -> sendPrivate(ctx, room, username, nonNull(incoming.to()), nonNull(incoming.text()), nonNull(incoming.replyTo()));
+            case "chat" -> broadcastChat(ctx, room, username, participantId, nonNull(incoming.text()), nonNull(incoming.replyTo()));
+            case "pm" -> sendPrivate(ctx, room, username, participantId, nonNull(incoming.to()), nonNull(incoming.text()), nonNull(incoming.replyTo()));
             case "typing" -> showTyping(room, username, nonNull(incoming.to()));
-            case "seen" -> markSeen(room, username, incoming.ids());
-            case "edit" -> editMessage(ctx, room, username, nonNull(incoming.id()), nonNull(incoming.text()));
-            case "delete" -> deleteMessage(ctx, room, username, nonNull(incoming.id()));
-            case "react" -> react(ctx, room, username, nonNull(incoming.id()), nonNull(incoming.emoji()));
+            case "seen" -> markSeen(room, username, participantId, incoming.ids());
+            case "edit" -> editMessage(ctx, room, username, participantId, nonNull(incoming.id()), nonNull(incoming.text()));
+            case "delete" -> deleteMessage(ctx, room, username, participantId, nonNull(incoming.id()));
+            case "react" -> react(ctx, room, username, participantId, nonNull(incoming.id()), nonNull(incoming.emoji()));
             case "kick" -> {
                 if (withinRateLimit(ctx, Username.key(username))) kickUser(ctx, room, username, nonNull(incoming.to()));
             }
@@ -510,6 +511,7 @@ public final class WebChatServer {
 
         boolean reconnect = claim == ClientRegistry.Claim.RECLAIM;
         String displayName = targetRoom.registry().displayName(username);
+        String participantId = targetRoom.registry().participantIdOf(displayName);
 
         if (!targetRoom.openWithCredentials(displayName, requestedLifetime, privateRoom, password, precomputed)) {
             targetRoom.registry().release(displayName, connection);
@@ -544,14 +546,14 @@ public final class WebChatServer {
             return sameUser;
         });
 
-        sessions.put(ctx, new Session(targetRoom, displayName, connection));
+        sessions.put(ctx, new Session(targetRoom, displayName, participantId, connection));
 
         Protocol.UsersPayload usersPayload = targetRoom.usersPayload();
         Protocol.WelcomePayload welcome = Protocol.WelcomePayload.of(
                 targetRoom.name(),
                 displayName,
                 reconnect,
-                targetRoom.history().forUser(displayName),
+                targetRoom.history().forUser(participantId, displayName),
                 targetRoom.roomFields(),
                 usersPayload,
                 targetRoom.roleOf(displayName));
@@ -591,7 +593,7 @@ public final class WebChatServer {
         return value != null && !value.isEmpty();
     }
 
-    private void broadcastChat(WsContext ctx, Room room, String from, String text, String replyTo) {
+    private void broadcastChat(WsContext ctx, Room room, String from, String fromId, String text, String replyTo) {
         if (room.isMuted(from)) {
             send(ctx, error("You are muted in this room."));
             return;
@@ -600,7 +602,7 @@ public final class WebChatServer {
         if (message == null) {
             return;
         }
-        if (room.history().isPrivateReplyOutsideConversation(replyTo, from, null)) {
+        if (room.history().isPrivateReplyOutsideConversation(replyTo, fromId, from, null, null)) {
             send(ctx, error("Replies to private messages must stay in that conversation."));
             return;
         }
@@ -611,9 +613,9 @@ public final class WebChatServer {
                 room.roleOf(from),
                 message,
                 Instant.now().toString(),
-                room.history().replySnapshot(replyTo, from, null),
+                room.history().replySnapshot(replyTo, fromId, from, null, null),
                 linkPreviews.cachedForText(message));
-        if (!room.remember(payload)) {
+        if (!room.remember(payload, fromId, null)) {
             send(ctx, error("This room has ended."));
             return;
         }
@@ -626,7 +628,7 @@ public final class WebChatServer {
         }
     }
 
-    private void sendPrivate(WsContext ctx, Room room, String from, String to, String text, String replyTo) {
+    private void sendPrivate(WsContext ctx, Room room, String from, String fromId, String to, String text, String replyTo) {
         if (room.isMuted(from)) {
             send(ctx, error("You are muted in this room."));
             return;
@@ -645,12 +647,13 @@ public final class WebChatServer {
             return;
         }
         String canonicalTo = room.registry().displayName(target);
-        boolean online = room.registry().usernames().stream().anyMatch(name -> Username.same(name, target));
+        String toId = room.registry().participantIdOf(canonicalTo);
+        boolean online = toId != null && room.registry().usernames().stream().anyMatch(name -> Username.same(name, target));
         if (!online) {
             send(ctx, error("User not found in this room: " + target));
             return;
         }
-        if (room.history().isPrivateReplyOutsideConversation(replyTo, from, canonicalTo)) {
+        if (room.history().isPrivateReplyOutsideConversation(replyTo, fromId, from, toId, canonicalTo)) {
             send(ctx, error("Replies to private messages must stay in that conversation."));
             return;
         }
@@ -662,9 +665,9 @@ public final class WebChatServer {
                 canonicalTo,
                 message,
                 Instant.now().toString(),
-                room.history().replySnapshot(replyTo, from, canonicalTo),
+                room.history().replySnapshot(replyTo, fromId, from, toId, canonicalTo),
                 linkPreviews.cachedForText(message));
-        if (!room.remember(payload)) {
+        if (!room.remember(payload, fromId, toId)) {
             send(ctx, error("This room has ended."));
             return;
         }
@@ -720,13 +723,18 @@ public final class WebChatServer {
         room.registry().broadcastExcept(username, new Protocol.TypingPayload("typing", room.name(), username, null));
     }
 
-    private void markSeen(Room room, String username, List<String> ids) {
+    private void markSeen(Room room, String username, String participantId, List<String> ids) {
         if (ids == null || ids.isEmpty()) {
             return;
         }
-        RoomHistory.SeenBatch batch = room.history().markSeen(ids, username);
+        RoomHistory.SeenBatch batch = room.history().markSeen(ids, participantId, username);
         if (!batch.publicIds().isEmpty()) {
             room.registry().broadcast(new Protocol.SeenPayload("seen", room.name(), username, batch.publicIds()));
+        }
+        for (Map.Entry<String, List<String>> entry : batch.pmIdsByPeerId().entrySet()) {
+            Protocol.SeenPayload payload = new Protocol.SeenPayload("seen", room.name(), username, entry.getValue());
+            room.registry().sendToParticipant(entry.getKey(), payload);
+            room.registry().sendToParticipant(participantId, payload);
         }
         for (Map.Entry<String, List<String>> entry : batch.pmIdsByPeer().entrySet()) {
             Protocol.SeenPayload payload = new Protocol.SeenPayload("seen", room.name(), username, entry.getValue());
@@ -735,7 +743,7 @@ public final class WebChatServer {
         }
     }
 
-    private void editMessage(WsContext ctx, Room room, String username, String id, String text) {
+    private void editMessage(WsContext ctx, Room room, String username, String participantId, String id, String text) {
         if (room.isMuted(username)) {
             send(ctx, error("You are muted in this room."));
             return;
@@ -745,7 +753,7 @@ public final class WebChatServer {
             return;
         }
         Protocol.LinkPreview cachedPreview = linkPreviews.cachedForText(message);
-        Protocol.MessagePayload updated = room.history().edit(id, username, message, cachedPreview);
+        Protocol.MessagePayload updated = room.history().edit(id, participantId, username, message, cachedPreview);
         if (updated == null) {
             send(ctx, error("You can only edit your own messages."));
             return;
@@ -756,13 +764,13 @@ public final class WebChatServer {
         }
     }
 
-    private void deleteMessage(WsContext ctx, Room room, String username, String id) {
+    private void deleteMessage(WsContext ctx, Room room, String username, String participantId, String id) {
         if (!withinRateLimit(ctx, Username.key(username))) {
             return;
         }
-        Protocol.MessagePayload updated = room.history().delete(id, username);
+        Protocol.MessagePayload updated = room.history().delete(id, participantId, username);
         if (updated == null) {
-            Protocol.MessagePayload target = room.history().messageForUser(id, username);
+            Protocol.MessagePayload target = room.history().messageForUser(id, participantId, username);
             if (target == null || !"chat".equals(target.type())
                     || !room.canModerateUser(username, target.from())) {
                 send(ctx, error("You can only delete your own messages or messages from users you moderate."));
@@ -967,7 +975,7 @@ public final class WebChatServer {
         room.registry().broadcast(system("An invite link was revoked by " + username + "."));
     }
 
-    private void react(WsContext ctx, Room room, String username, String id, String emoji) {
+    private void react(WsContext ctx, Room room, String username, String participantId, String id, String emoji) {
         if (room.isMuted(username)) {
             send(ctx, error("You are muted in this room."));
             return;
@@ -975,7 +983,7 @@ public final class WebChatServer {
         if (!withinRateLimit(ctx, Username.key(username))) {
             return;
         }
-        Protocol.MessagePayload updated = room.history().react(id, username, emoji);
+        Protocol.MessagePayload updated = room.history().react(id, participantId, username, emoji);
         if (updated == null) {
             send(ctx, error("Could not add that reaction."));
             return;
@@ -986,8 +994,14 @@ public final class WebChatServer {
     private void deliver(Room room, Protocol.MessagePayload message, boolean mutation) {
         Protocol.MessagePayload payload = mutation ? message.asUpdate(room.name()) : message;
         if ("pm".equals(message.type())) {
-            room.registry().sendTo(message.from(), payload);
-            room.registry().sendTo(message.to(), payload);
+            RoomHistory.Participants participants = room.history().participantsOf(message.id());
+            if (participants != null && participants.fromId() != null) {
+                room.registry().sendToParticipant(participants.fromId(), payload);
+                room.registry().sendToParticipant(participants.toId(), payload);
+            } else {
+                room.registry().sendTo(message.from(), payload);
+                room.registry().sendTo(message.to(), payload);
+            }
             return;
         }
         room.registry().broadcast(payload);
@@ -1150,7 +1164,7 @@ public final class WebChatServer {
         }
     }
 
-    private record Session(Room room, String username, ChatConnection connection) {}
+    private record Session(Room room, String username, String participantId, ChatConnection connection) {}
 
     private record JoinOutcome(
             Room room,

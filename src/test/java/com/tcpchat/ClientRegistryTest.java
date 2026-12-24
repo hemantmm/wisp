@@ -8,6 +8,8 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -121,5 +123,42 @@ class ClientRegistryTest {
 
         registry.release("bob", connB);
         assertEquals("amy", registry.longestStandingOnline());
+    }
+
+    @Test
+    void participantIdSurvivesReconnectButChangesAfterRelease() {
+        ClientRegistry registry = new ClientRegistry();
+        List<Object> oldInbox = new ArrayList<>();
+        List<Object> newInbox = new ArrayList<>();
+        ChatConnection conn1 = oldInbox::add;
+        ChatConnection conn2 = oldInbox::add;
+        ChatConnection conn3 = newInbox::add;
+
+        assertEquals(ClientRegistry.Claim.NEW, registry.claim("alice", "token-alice-123", conn1));
+        String originalId = registry.participantIdOf("alice");
+        assertNotNull(originalId);
+
+        assertTrue(registry.disconnect("alice", conn1));
+        assertEquals(originalId, registry.participantIdOf("ALICE"));
+
+        // Legitimate reclaim keeps the exact same participant ID
+        assertEquals(ClientRegistry.Claim.RECLAIM, registry.claim("alice", "token-alice-123", conn2));
+        assertEquals(originalId, registry.participantIdOf("alice"));
+        assertTrue(registry.sendToParticipant(originalId, "ok"));
+        assertEquals(List.of("ok"), oldInbox);
+
+        // After release, a new user claiming the same name gets a new participant ID
+        assertTrue(registry.release("alice", conn2));
+        assertNull(registry.participantIdOf("alice"));
+        assertFalse(registry.sendToParticipant(originalId, "stale"));
+
+        assertEquals(ClientRegistry.Claim.NEW, registry.claim("alice", "token-other-999", conn3));
+        String newId = registry.participantIdOf("alice");
+        assertNotNull(newId);
+        assertNotEquals(originalId, newId);
+        assertFalse(registry.sendToParticipant(originalId, "must-not-deliver"));
+        assertTrue(newInbox.isEmpty());
+        assertTrue(registry.sendToParticipant(newId, "new-ok"));
+        assertEquals(List.of("new-ok"), newInbox);
     }
 }

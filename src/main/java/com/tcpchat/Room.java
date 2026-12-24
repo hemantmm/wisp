@@ -446,11 +446,15 @@ public final class Room {
     }
 
     public boolean remember(Protocol.MessagePayload payload) {
+        return remember(payload, null, null);
+    }
+
+    boolean remember(Protocol.MessagePayload payload, String fromId, String toId) {
         synchronized (lock) {
             if (lifetime == null) {
                 return false;
             }
-            history.add(payload);
+            history.add(payload, fromId, toId);
             return true;
         }
     }

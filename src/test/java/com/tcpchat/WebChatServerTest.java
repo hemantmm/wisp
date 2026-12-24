@@ -338,4 +338,98 @@ class WebChatServerTest {
             server.stop();
         }
     }
+
+    @Test
+    void reusedUsernameCannotReadPreviousWhispersOrModifyPreviousMessages() throws Exception {
+        AtomicLong now = new AtomicLong(10_000L);
+        WebChatServer server = new WebChatServer(new MessageGuard(now::get), new LinkPreviews());
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        try {
+            FakeEndpoint alice1 = new FakeEndpoint("alice1");
+            FakeEndpoint aliceReconnect = new FakeEndpoint("aliceReconnect");
+            FakeEndpoint aliceNewcomer = new FakeEndpoint("aliceNewcomer");
+            FakeEndpoint bob = new FakeEndpoint("bob");
+
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"bob\",\"token\":\"token-bob-123456\",\"lifetime\":\"1h\"}");
+            server.handleMessage(alice1.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"alice\",\"token\":\"token-alice-1234\"}");
+
+            alice1.sent.clear();
+            bob.sent.clear();
+
+            // Original Alice sends a public message and a private whisper to Bob
+            server.handleMessage(alice1.ctx, "{\"type\":\"chat\",\"text\":\"alice original public\"}");
+            String pubFrame = alice1.sent.stream().filter(s -> s.contains("\"type\":\"chat\"")).findFirst().orElseThrow();
+            String pubId = mapper.readTree(pubFrame).get("id").asText();
+
+            server.handleMessage(alice1.ctx, "{\"type\":\"pm\",\"to\":\"bob\",\"text\":\"alice original secret\"}");
+            String pmFrame = bob.sent.stream().filter(s -> s.contains("\"type\":\"pm\"")).findFirst().orElseThrow();
+            String pmId = mapper.readTree(pmFrame).get("id").asText();
+
+            // Legitimate reconnect with same token keeps whisper history and edit ownership
+            server.handleMessage(aliceReconnect.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"alice\",\"token\":\"token-alice-1234\"}");
+            String reconnectWelcome = aliceReconnect.sent.stream()
+                    .filter(s -> s.contains("\"type\":\"welcome\"")).findFirst().orElseThrow();
+            assertTrue(reconnectWelcome.contains("alice original secret"));
+
+            aliceReconnect.sent.clear();
+            server.handleMessage(aliceReconnect.ctx,
+                    "{\"type\":\"edit\",\"id\":\"" + pubId + "\",\"text\":\"alice legitimate edit\"}");
+            assertTrue(aliceReconnect.sent.stream().anyMatch(s -> s.contains("alice legitimate edit")));
+
+            // Original Alice explicitly leaves, freeing the username
+            server.handleMessage(aliceReconnect.ctx, "{\"type\":\"leave\"}");
+
+            // A different person joins with the same username "alice"
+            server.handleMessage(aliceNewcomer.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"alice\",\"token\":\"token-newcomer-99\"}");
+            String newcomerWelcome = aliceNewcomer.sent.stream()
+                    .filter(s -> s.contains("\"type\":\"welcome\"")).findFirst().orElseThrow();
+            assertTrue(newcomerWelcome.contains("alice legitimate edit"));
+            assertFalse(newcomerWelcome.contains("alice original secret"));
+
+            // Newcomer cannot edit/delete original Alice's public or private messages
+            aliceNewcomer.sent.clear();
+            server.handleMessage(aliceNewcomer.ctx,
+                    "{\"type\":\"edit\",\"id\":\"" + pubId + "\",\"text\":\"hijacked\"}");
+            assertTrue(aliceNewcomer.sent.stream().anyMatch(s -> s.contains("You can only edit your own messages.")));
+
+            aliceNewcomer.sent.clear();
+            server.handleMessage(aliceNewcomer.ctx,
+                    "{\"type\":\"delete\",\"id\":\"" + pubId + "\"}");
+            assertTrue(aliceNewcomer.sent.stream().anyMatch(s -> s.contains("You can only delete your own messages")));
+
+            aliceNewcomer.sent.clear();
+            server.handleMessage(aliceNewcomer.ctx,
+                    "{\"type\":\"edit\",\"id\":\"" + pmId + "\",\"text\":\"hijacked pm\"}");
+            assertTrue(aliceNewcomer.sent.stream().anyMatch(s -> s.contains("You can only edit your own messages.")));
+
+            aliceNewcomer.sent.clear();
+            server.handleMessage(aliceNewcomer.ctx,
+                    "{\"type\":\"delete\",\"id\":\"" + pmId + "\"}");
+            assertTrue(aliceNewcomer.sent.stream().anyMatch(s -> s.contains("You can only delete your own messages")));
+
+            aliceNewcomer.sent.clear();
+            server.handleMessage(aliceNewcomer.ctx,
+                    "{\"type\":\"react\",\"id\":\"" + pmId + "\",\"emoji\":\"👍\"}");
+            assertTrue(aliceNewcomer.sent.stream().anyMatch(s -> s.contains("Could not add that reaction.")));
+
+            // Bob marking old Alice's whisper seen must not deliver a receipt to newcomer Alice
+            aliceNewcomer.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"seen\",\"ids\":[\"" + pmId + "\"]}");
+            assertTrue(aliceNewcomer.sent.isEmpty());
+
+            // Newcomer probing old Alice's whisper ID in a reply does not leak the quote
+            now.addAndGet(5_001L);
+            bob.sent.clear();
+            aliceNewcomer.sent.clear();
+            server.handleMessage(aliceNewcomer.ctx,
+                    "{\"type\":\"chat\",\"text\":\"probe\",\"replyTo\":\"" + pmId + "\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"text\":\"probe\"") && !s.contains("alice original secret")));
+        } finally {
+            server.stop();
+        }
+    }
 }
