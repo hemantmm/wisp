@@ -831,4 +831,34 @@ class RoomTest {
             scheduler.shutdownNow();
         }
     }
+
+    @Test
+    void replySnapshotKeepsWhisperQuotesWithinOriginalConversation() {
+        RoomHistory history = new RoomHistory();
+        history.add(Protocol.MessagePayload.chat("general", "pub-1", "alice", "member", "public note", null, null, null));
+        history.add(Protocol.MessagePayload.pm("general", "pm-1", "alice", "member", "bob", "secret note", null, null, null));
+
+        // Public messages can be quoted publicly or privately
+        assertNotNull(history.replySnapshot("pub-1", "bob", null));
+        assertNotNull(history.replySnapshot("pub-1", "bob", "carol"));
+        assertFalse(history.isPrivateReplyOutsideConversation("pub-1", "bob", null));
+
+        // Whisper quotes are allowed only between the two participants
+        Protocol.ReplySnapshot validReply = history.replySnapshot("pm-1", "bob", "alice");
+        assertNotNull(validReply);
+        assertEquals("secret note", validReply.text());
+        assertFalse(history.isPrivateReplyOutsideConversation("pm-1", "bob", "alice"));
+        assertNotNull(history.replySnapshot("pm-1", "alice", "bob"));
+        assertFalse(history.isPrivateReplyOutsideConversation("pm-1", "alice", "bob"));
+
+        // Public or third-party destinations drop the quote and are flagged for participants
+        assertNull(history.replySnapshot("pm-1", "bob", null));
+        assertTrue(history.isPrivateReplyOutsideConversation("pm-1", "bob", null));
+        assertNull(history.replySnapshot("pm-1", "alice", "carol"));
+        assertTrue(history.isPrivateReplyOutsideConversation("pm-1", "alice", "carol"));
+
+        // Non-participants get null without revealing PM existence
+        assertNull(history.replySnapshot("pm-1", "carol", "alice"));
+        assertFalse(history.isPrivateReplyOutsideConversation("pm-1", "carol", "alice"));
+    }
 }

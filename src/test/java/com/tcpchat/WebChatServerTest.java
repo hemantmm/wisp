@@ -274,4 +274,68 @@ class WebChatServerTest {
             server.stop();
         }
     }
+
+    @Test
+    void serverRejectsWhisperQuotesAddressedOutsideConversation() throws Exception {
+        WebChatServer server = new WebChatServer();
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        try {
+            FakeEndpoint alice = new FakeEndpoint("alice");
+            FakeEndpoint bob = new FakeEndpoint("bob");
+            FakeEndpoint carol = new FakeEndpoint("carol");
+
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"alice\",\"token\":\"token-alice-1234\"}");
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"bob\",\"token\":\"token-bob-123456\"}");
+            server.handleMessage(carol.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"carol\",\"token\":\"token-carol-1234\"}");
+
+            alice.sent.clear();
+            bob.sent.clear();
+            carol.sent.clear();
+
+            server.handleMessage(alice.ctx, "{\"type\":\"pm\",\"to\":\"bob\",\"text\":\"top secret\"}");
+            String pmFrame = bob.sent.stream().filter(s -> s.contains("\"type\":\"pm\"")).findFirst().orElseThrow();
+            String pmId = mapper.readTree(pmFrame).get("id").asText();
+            assertTrue(carol.sent.isEmpty());
+
+            alice.sent.clear();
+            bob.sent.clear();
+            carol.sent.clear();
+
+            // Bob replying publicly with Alice's whisper quote must be rejected
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"chat\",\"text\":\"leaked reply\",\"replyTo\":\"" + pmId + "\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("Replies to private messages must stay in that conversation.")));
+            assertTrue(alice.sent.isEmpty());
+            assertTrue(carol.sent.isEmpty());
+
+            // Bob quoting Alice's whisper in a PM to Carol must be rejected
+            bob.sent.clear();
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"pm\",\"to\":\"carol\",\"text\":\"telling carol\",\"replyTo\":\"" + pmId + "\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("Replies to private messages must stay in that conversation.")));
+            assertTrue(carol.sent.isEmpty());
+
+            // Bob replying directly to Alice succeeds and keeps the quote snapshot
+            bob.sent.clear();
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"pm\",\"to\":\"alice\",\"text\":\"got it\",\"replyTo\":\"" + pmId + "\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"pm\"") && s.contains("top secret") && s.contains("got it")));
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"type\":\"pm\"") && s.contains("top secret") && s.contains("got it")));
+            assertTrue(carol.sent.isEmpty());
+
+            // Non-participant probing the PM ID does not learn that it exists or receive its text
+            alice.sent.clear();
+            bob.sent.clear();
+            carol.sent.clear();
+            server.handleMessage(carol.ctx,
+                    "{\"type\":\"chat\",\"text\":\"probe\",\"replyTo\":\"" + pmId + "\"}");
+            assertFalse(carol.sent.stream().anyMatch(s -> s.contains("private messages")));
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"text\":\"probe\"") && !s.contains("top secret")));
+        } finally {
+            server.stop();
+        }
+    }
 }

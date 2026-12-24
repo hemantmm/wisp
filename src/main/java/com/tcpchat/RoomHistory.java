@@ -126,8 +126,15 @@ final class RoomHistory {
     }
 
     synchronized Protocol.ReplySnapshot replySnapshot(String id, String viewer) {
+        return replySnapshot(id, viewer, null);
+    }
+
+    synchronized Protocol.ReplySnapshot replySnapshot(String id, String viewer, String recipient) {
         Entry message = messages.get(id);
         if (message == null || !visible(message, viewer) || message.deleted) {
+            return null;
+        }
+        if ("pm".equals(message.type) && (recipient == null || recipient.isBlank() || !visible(message, recipient))) {
             return null;
         }
         String text = message.text == null ? "" : message.text;
@@ -135,6 +142,20 @@ final class RoomHistory {
             text = text.substring(0, 140);
         }
         return new Protocol.ReplySnapshot(id, message.from, text);
+    }
+
+    synchronized boolean isPrivateReplyOutsideConversation(String id, String viewer, String recipient) {
+        if (id == null || id.isBlank()) {
+            return false;
+        }
+        Entry message = messages.get(id);
+        if (message == null || message.deleted || !"pm".equals(message.type)) {
+            return false;
+        }
+        if (!visible(message, viewer)) {
+            return false;
+        }
+        return recipient == null || recipient.isBlank() || !visible(message, recipient);
     }
 
     synchronized Protocol.MessagePayload edit(String id, String username, String text, Protocol.LinkPreview preview) {

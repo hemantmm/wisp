@@ -600,6 +600,10 @@ public final class WebChatServer {
         if (message == null) {
             return;
         }
+        if (room.history().isPrivateReplyOutsideConversation(replyTo, from, null)) {
+            send(ctx, error("Replies to private messages must stay in that conversation."));
+            return;
+        }
         Protocol.MessagePayload payload = Protocol.MessagePayload.chat(
                 room.name(),
                 UUID.randomUUID().toString(),
@@ -607,7 +611,7 @@ public final class WebChatServer {
                 room.roleOf(from),
                 message,
                 Instant.now().toString(),
-                room.history().replySnapshot(replyTo, from),
+                room.history().replySnapshot(replyTo, from, null),
                 linkPreviews.cachedForText(message));
         if (!room.remember(payload)) {
             send(ctx, error("This room has ended."));
@@ -646,6 +650,10 @@ public final class WebChatServer {
             send(ctx, error("User not found in this room: " + target));
             return;
         }
+        if (room.history().isPrivateReplyOutsideConversation(replyTo, from, canonicalTo)) {
+            send(ctx, error("Replies to private messages must stay in that conversation."));
+            return;
+        }
         Protocol.MessagePayload payload = Protocol.MessagePayload.pm(
                 room.name(),
                 UUID.randomUUID().toString(),
@@ -654,7 +662,7 @@ public final class WebChatServer {
                 canonicalTo,
                 message,
                 Instant.now().toString(),
-                room.history().replySnapshot(replyTo, from),
+                room.history().replySnapshot(replyTo, from, canonicalTo),
                 linkPreviews.cachedForText(message));
         if (!room.remember(payload)) {
             send(ctx, error("This room has ended."));

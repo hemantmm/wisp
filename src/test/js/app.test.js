@@ -1171,3 +1171,104 @@ test("ignores superseded room lookups when responses arrive out of order", async
     env.cleanup();
   }
 });
+
+test("keeps whisper replies in the original conversation and clears quote on recipient change", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true, private: false }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "member",
+      open: true,
+      users: ["alice", "bob", "carol"],
+      roles: { alice: "member", bob: "member", carol: "member" },
+      history: []
+    });
+
+    ws._receive({
+      type: "pm",
+      room: "general",
+      id: "pm-in",
+      from: "bob",
+      to: "alice",
+      text: "secret from bob",
+      time: "2026-12-24T12:00:00Z"
+    });
+    ws._receive({
+      type: "pm",
+      room: "general",
+      id: "pm-out",
+      from: "alice",
+      to: "bob",
+      text: "my secret to bob",
+      time: "2026-12-24T12:01:00Z"
+    });
+
+    const messagesEl = env.doc.getElementById("messages");
+    const composer = env.doc.getElementById("composer");
+    const textInput = env.doc.getElementById("text");
+    const sendBtn = composer.querySelector("button[type=submit]");
+    const whisperBanner = env.doc.getElementById("whisper-banner");
+    const whisperLabel = env.doc.getElementById("whisper-chip-label");
+    const composeLabel = env.doc.getElementById("compose-label");
+    const composeContext = env.doc.getElementById("compose-context");
+
+    // Replying to Bob's incoming whisper switches composer from public mode to @bob
+    const incomingReplyBtn = messagesEl.querySelector('[data-id="pm-in"] .msg-toolbar button.toolbar-btn');
+    const buttonsIn = messagesEl.querySelectorAll('[data-id="pm-in"] .msg-toolbar button');
+    const replyInBtn = buttonsIn.find((b) => b.textContent === "Reply");
+    assert.ok(incomingReplyBtn && replyInBtn);
+    replyInBtn.click();
+
+    assert.equal(composer.classList.contains("whispering"), true);
+    assert.equal(whisperBanner.hidden, false);
+    assert.equal(whisperLabel.textContent, "Whispering to @bob");
+    assert.equal(composeContext.hidden, false);
+    assert.equal(composeLabel.textContent, "Replying privately to @bob");
+    assert.equal(sendBtn.textContent, "Whisper");
+
+    ws.sent.length = 0;
+    textInput.value = "private answer";
+    composer.requestSubmit();
+    assert.deepEqual(ws.sent, [
+      { type: "pm", to: "bob", text: "private answer", replyTo: "pm-in" }
+    ]);
+
+    // Switching recipient to Carol then replying to own whisper to Bob targets @bob
+    env.sandbox.setTarget("carol");
+    const replyOutBtn = messagesEl.querySelectorAll('[data-id="pm-out"] .msg-toolbar button')
+      .find((b) => b.textContent === "Reply");
+    assert.ok(replyOutBtn);
+    replyOutBtn.click();
+    assert.equal(whisperLabel.textContent, "Whispering to @bob");
+    assert.equal(composeLabel.textContent, "Replying privately to @bob");
+
+    // Clearing whisper mode clears the private reply quote so public chat cannot leak it
+    env.doc.getElementById("whisper-clear").click();
+    assert.equal(composer.classList.contains("whispering"), false);
+    assert.equal(composeContext.hidden, true);
+    ws.sent.length = 0;
+    textInput.value = "public message";
+    composer.requestSubmit();
+    assert.deepEqual(ws.sent, [{ type: "chat", text: "public message" }]);
+
+    // Switching to another whisper recipient also clears the pending private reply quote
+    replyOutBtn.click();
+    assert.equal(composeContext.hidden, false);
+    env.sandbox.setTarget("carol");
+    assert.equal(composeContext.hidden, true);
+    ws.sent.length = 0;
+    textInput.value = "hi carol";
+    composer.requestSubmit();
+    assert.deepEqual(ws.sent, [{ type: "pm", to: "carol", text: "hi carol" }]);
+  } finally {
+    env.cleanup();
+  }
+});

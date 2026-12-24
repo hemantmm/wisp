@@ -607,6 +607,9 @@ function addModerationControls(item, name, userRole, isMuted) {
 }
 
 function setTarget(name) {
+  if (replyTo && replyTo.kind === "pm" && (!name || !sameName(replyTo.peer, name))) {
+    clearComposeContext();
+  }
   whisperTo = name;
   if (composer) {
     composer.classList.toggle("whispering", Boolean(name));
@@ -1452,10 +1455,26 @@ function messageToolbar(data, item) {
 }
 
 function startReply(data) {
+  const kind = messageKind(data);
+  let peer = null;
+  if (kind === "pm") {
+    const rawPeer = sameName(data.from, me) ? data.to : data.from;
+    if (!rawPeer) {
+      showToast("Could not determine the recipient for this whisper.", "error");
+      return;
+    }
+    peer = onlineUsers.find((name) => sameName(name, rawPeer)) || rawPeer;
+    setTarget(peer);
+  }
   editingId = null;
-  replyTo = { id: data.id, from: data.from, text: data.text || "" };
+  replyTo = { id: data.id, from: data.from, text: data.text || "", kind, peer };
   composeContext.hidden = false;
-  composeLabel.textContent = `Replying to ${data.from}`;
+  composeLabel.textContent = kind === "pm"
+    ? `Replying privately to @${peer}`
+    : `Replying to ${data.from}`;
+  if (sendButton) {
+    sendButton.textContent = (whisperTo || kind === "pm") ? "Whisper" : "Send";
+  }
   textInput.focus();
 }
 
@@ -2858,6 +2877,13 @@ composer.addEventListener("submit", async (event) => {
   }
   if (editingId) {
     send({ type: "edit", id: editingId, text });
+  } else if (replyTo && replyTo.kind === "pm") {
+    const target = replyTo.peer || whisperTo;
+    if (!target) {
+      showToast("Replies to private messages must stay in that conversation.", "error");
+      return;
+    }
+    send({ type: "pm", to: target, text, replyTo: replyTo.id });
   } else if (whisperTo) {
     const payload = { type: "pm", to: whisperTo, text };
     if (replyTo) payload.replyTo = replyTo.id;
