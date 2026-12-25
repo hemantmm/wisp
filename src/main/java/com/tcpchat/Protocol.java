@@ -27,7 +27,8 @@ public final class Protocol {
             String to,
             String id,
             String emoji,
-            List<String> ids) {}
+            List<String> ids,
+            Boolean resume) {}
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     record JoinRequest(

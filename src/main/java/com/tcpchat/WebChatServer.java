@@ -320,19 +320,20 @@ public final class WebChatServer {
         String token = nonNull(incoming.token());
         String lifetime = nonNull(incoming.lifetime());
         boolean privateRoom = Boolean.TRUE.equals(incoming.privateRoom());
+        boolean resumeOnly = Boolean.TRUE.equals(incoming.resume());
         String password = nonNull(incoming.password());
         String invite = nonNull(incoming.invite());
         String access = nonNull(incoming.access());
         if (hasText(password) || hasText(access)) {
             submitAuthTask(ctx, () -> join(ctx, rawRoom, username, token, lifetime,
-                    privateRoom, password, invite, access));
+                    privateRoom, resumeOnly, password, invite, access));
             return;
         }
         if (pendingAuth.contains(ctx)) {
             send(ctx, error("Authentication already in progress."));
             return;
         }
-        join(ctx, rawRoom, username, token, lifetime, privateRoom, password, invite, access);
+        join(ctx, rawRoom, username, token, lifetime, privateRoom, resumeOnly, password, invite, access);
     }
 
     private void submitAuthTask(WsContext ctx, Runnable task) {
@@ -357,7 +358,7 @@ public final class WebChatServer {
     }
 
     private void join(WsContext ctx, String rawRoom, String name, String token, String requestedLifetime,
-                      boolean privateRoom, String password, String invite, String access) {
+                      boolean privateRoom, boolean resumeOnly, String password, String invite, String access) {
         String username = name == null ? "" : name.trim();
         if (!Username.isValid(username)) {
             send(ctx, error("Use 1–20 letters, digits, or underscores."));
@@ -381,6 +382,13 @@ public final class WebChatServer {
         boolean hasPassword = hasText(password);
         boolean hasInvite = hasText(invite);
         boolean hasAccess = hasText(access);
+        if (resumeOnly) {
+            Room existing = roomManager.get(normalizedRoom);
+            if (existing == null || !existing.isOpen() || existing.isClosed()) {
+                send(ctx, new Protocol.NoticePayload("ended", normalizedRoom, "This room has ended."));
+                return;
+            }
+        }
         if (!hasPassword && (hasInvite || hasAccess) && roomManager.get(normalizedRoom) == null) {
             send(ctx, error("This invite link is no longer valid."));
             return;
@@ -388,14 +396,23 @@ public final class WebChatServer {
 
         String clientIp = clientAddress(ctx);
         while (true) {
-            Room targetRoom = roomManager.getOrCreate(normalizedRoom);
+            Room targetRoom = resumeOnly ? roomManager.get(normalizedRoom) : roomManager.getOrCreate(normalizedRoom);
             if (targetRoom == null) {
-                send(ctx, error("Too many active rooms right now. Try again later."));
+                if (resumeOnly) {
+                    send(ctx, new Protocol.NoticePayload("ended", normalizedRoom, "This room has ended."));
+                } else {
+                    send(ctx, error("Too many active rooms right now. Try again later."));
+                }
                 return;
             }
             Room.AuthSnapshot authState = targetRoom.authSnapshot();
             if (authState.closed() || roomManager.get(normalizedRoom) != targetRoom) {
                 continue;
+            }
+            if (resumeOnly && !authState.open()) {
+                roomManager.removeIfUnopened(targetRoom);
+                send(ctx, new Protocol.NoticePayload("ended", normalizedRoom, "This room has ended."));
+                return;
             }
             if (!authState.open() && !hasPassword && (hasInvite || hasAccess)) {
                 roomManager.removeIfUnopened(targetRoom);
@@ -456,6 +473,11 @@ public final class WebChatServer {
                 }
                 if (!targetRoom.matchesAuthSnapshot(authState)) {
                     continue;
+                }
+                if (resumeOnly && !targetRoom.isOpen()) {
+                    roomManager.removeIfUnopened(targetRoom);
+                    send(ctx, new Protocol.NoticePayload("ended", normalizedRoom, "This room has ended."));
+                    return;
                 }
                 if (!ctx.session.isOpen()) {
                     roomManager.removeIfUnopened(targetRoom);

@@ -566,6 +566,8 @@ test("reconnects to the current room and ignores events from the previous socket
     first._open();
     const originalJoin = first.sent.find((message) => message.type === "join");
     assert.equal(originalJoin.room, "general");
+    assert.equal(originalJoin.resume, true);
+    assert.equal("lifetime" in originalJoin, false);
 
     let retry;
     const schedule = env.sandbox.setTimeout;
@@ -1268,6 +1270,81 @@ test("keeps whisper replies in the original conversation and clears quote on rec
     textInput.value = "hi carol";
     composer.requestSubmit();
     assert.deepEqual(ws.sent, [{ type: "pm", to: "carol", text: "hi carol" }]);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("reconnect sends resume-only join and keeps ended notice visible when room is gone", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    location: "http://localhost/#vault",
+    fetch: async () => ({ ok: true, json: async () => ({ room: "vault", open: false }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const first = env.sockets[0];
+    first._open();
+
+    // User intentionally starts a new private room from the join form (not resume-only)
+    env.doc.getElementById("room-input").value = "vault";
+    env.doc.getElementById("lifetime").hidden = false;
+    env.doc.getElementById("make-private").checked = true;
+    env.doc.getElementById("join-password-wrap").hidden = false;
+    env.doc.getElementById("join-password").value = "supersecret99";
+    env.doc.getElementById("join-form").requestSubmit();
+    await new Promise((r) => setImmediate(r));
+
+    const initialJoin = first.sent.find((m) => m.type === "join");
+    assert.ok(initialJoin);
+    assert.equal(initialJoin.room, "vault");
+    assert.equal(initialJoin.privateRoom, true);
+    assert.equal(initialJoin.password, "supersecret99");
+    assert.equal("resume" in initialJoin, false);
+
+    first._receive({
+      type: "welcome",
+      room: "vault",
+      username: "alice",
+      role: "owner",
+      open: true,
+      private: true,
+      hasPassword: true,
+      users: ["alice"],
+      roles: { alice: "owner" },
+      history: []
+    });
+
+    // Drop socket and trigger automatic reconnect
+    let retry;
+    const schedule = env.sandbox.setTimeout;
+    env.sandbox.setTimeout = (callback, delay) => {
+      if (delay !== 400) return schedule(callback, delay);
+      retry = callback;
+      return 1;
+    };
+    first.close();
+    assert.equal(typeof retry, "function");
+    retry();
+    const second = env.sockets[1];
+    second._open();
+
+    assert.equal(second.sent.length, 1);
+    assert.equal(second.sent[0].type, "join");
+    assert.equal(second.sent[0].room, "vault");
+    assert.equal(second.sent[0].resume, true);
+    assert.equal("lifetime" in second.sent[0], false);
+    assert.equal("privateRoom" in second.sent[0], false);
+    assert.equal("password" in second.sent[0], false);
+
+    // Server reports room ended; notice stays visible even after refreshRoomOffer runs
+    second._receive({ type: "ended", room: "vault", text: "This room has ended." });
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(env.doc.getElementById("join-screen").hidden, false);
+    assert.equal(env.doc.getElementById("chat-screen").hidden, true);
+    assert.equal(env.doc.getElementById("room-status").hidden, false);
+    assert.equal(env.doc.getElementById("room-status").textContent, "This room has ended.");
   } finally {
     env.cleanup();
   }

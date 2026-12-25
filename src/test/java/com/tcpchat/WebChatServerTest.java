@@ -432,4 +432,43 @@ class WebChatServerTest {
             server.stop();
         }
     }
+
+    @Test
+    void resumeJoinDoesNotRecreateExpiredPrivateRoom() {
+        WebChatServer server = new WebChatServer();
+        try {
+            FakeEndpoint alice = new FakeEndpoint("alice");
+            FakeEndpoint aliceRejoin = new FakeEndpoint("aliceRejoin");
+            FakeEndpoint bob = new FakeEndpoint("bob");
+
+            // Create a private room and verify a resume-only reconnect works while it is still open
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"vault\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"lifetime\":\"1h\",\"privateRoom\":true}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"welcome\"") && s.contains("\"room\":\"vault\"")));
+
+            server.handleMessage(aliceRejoin.ctx,
+                    "{\"type\":\"join\",\"room\":\"vault\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"resume\":true}");
+            assertTrue(aliceRejoin.sent.stream().anyMatch(s -> s.contains("\"type\":\"welcome\"") && s.contains("\"reconnected\":true")));
+
+            // End the private room so it is no longer present
+            server.handleMessage(aliceRejoin.ctx, "{\"type\":\"end-room\"}");
+            assertTrue(aliceRejoin.sent.stream().anyMatch(s -> s.contains("\"type\":\"ended\"")));
+
+            // Resume-only reconnect must report "This room has ended." instead of creating a new public room
+            FakeEndpoint aliceLate = new FakeEndpoint("aliceLate");
+            server.handleMessage(aliceLate.ctx,
+                    "{\"type\":\"join\",\"room\":\"vault\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"lifetime\":\"1h\",\"resume\":true}");
+            assertEquals(1, aliceLate.sent.size());
+            assertTrue(aliceLate.sent.get(0).contains("\"type\":\"ended\""));
+            assertTrue(aliceLate.sent.get(0).contains("This room has ended."));
+
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"vault\",\"username\":\"bob\",\"token\":\"token-bob-123456\",\"resume\":true}");
+            assertEquals(1, bob.sent.size());
+            assertTrue(bob.sent.get(0).contains("\"type\":\"ended\""));
+            assertTrue(bob.sent.get(0).contains("This room has ended."));
+        } finally {
+            server.stop();
+        }
+    }
 }

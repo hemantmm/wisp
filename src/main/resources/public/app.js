@@ -220,15 +220,20 @@ function wsUrl() {
   return `${proto}://${location.host}/ws`;
 }
 
-function joinPayload(room, username) {
+function joinPayload(room, username, options = {}) {
   const payload = {
     type: "join",
     room,
     username,
-    token: deviceToken(),
-    lifetime: pendingLifetime
+    token: deviceToken()
   };
   const invite = new URLSearchParams(location.search).get("invite");
+  if (options.resume) {
+    payload.resume = true;
+    if (invite && !pendingRoomPassword) payload.invite = invite;
+    return payload;
+  }
+  payload.lifetime = pendingLifetime;
   if (invite && !pendingRoomPassword) payload.invite = invite;
   if (pendingRoomPassword) payload.password = pendingRoomPassword;
   if (pendingPrivateRoom) payload.privateRoom = true;
@@ -240,8 +245,9 @@ const connection = createChatConnection({
   onOpen() {
     const name = lockedName() || me || pendingUsername;
     if (name && (stayInRoom || joinOnOpen)) {
+      const isResume = !joinOnOpen && stayInRoom;
       joinOnOpen = false;
-      send(joinPayload(currentRoom, name));
+      send(joinPayload(currentRoom, name, { resume: isResume }));
     }
   },
   onMessage: handle,
@@ -292,6 +298,7 @@ function handle(data) {
       break;
     case "welcome":
       joined = true;
+      joinOnOpen = false;
       cancelPendingRoomSwitch();
       pendingSwitchRoom = null;
       me = data.username;
@@ -691,6 +698,11 @@ async function switchRoom(rawTarget, switchOptions = "") {
     pendingPrivateRoom = false;
     pendingRoomPassword = "";
     joinPasswordInput.value = "";
+    if (roomStatus && (roomStatus.textContent.startsWith("This room ended")
+        || roomStatus.textContent.startsWith("This room has ended"))) {
+      roomStatus.textContent = "";
+      roomStatus.hidden = true;
+    }
     refreshRoomOffer();
     if (connection.isOpen()) {
       renderActiveRooms(latestRooms);
@@ -1861,7 +1873,8 @@ async function refreshRoomOffer() {
     if (invitePresent) {
       roomStatus.hidden = false;
       roomStatus.textContent = "This invite link is invalid or the room has ended.";
-    } else if (!roomStatus.textContent.startsWith("This room ended")) {
+    } else if (!roomStatus.textContent.startsWith("This room ended")
+        && !roomStatus.textContent.startsWith("This room has ended")) {
       roomStatus.hidden = true;
     }
     joinSubmit.textContent = saved ? `Start #${currentRoom} as ${saved}` : `Start #${currentRoom}`;
@@ -2121,6 +2134,7 @@ function formatRemaining(ms) {
 
 function resetToJoinScreen(clearText = false) {
   joined = false;
+  joinOnOpen = false;
   stayInRoom = false;
   cancelPendingRoomSwitch();
   pendingSwitchRoom = null;
@@ -2648,12 +2662,13 @@ joinForm.addEventListener("submit", (event) => {
   pendingLifetime = selectedLifetime();
   pendingPrivateRoom = !lifetimePicker.hidden && makePrivateInput.checked;
   pendingRoomPassword = joinPasswordWrap.hidden ? "" : joinPasswordInput.value;
-  joinOnOpen = true;
   me = pendingUsername;
   joinError.hidden = true;
   if (connection.isOpen()) {
+    joinOnOpen = false;
     send(joinPayload(currentRoom, pendingUsername));
   } else {
+    joinOnOpen = true;
     connection.connect();
   }
 });
