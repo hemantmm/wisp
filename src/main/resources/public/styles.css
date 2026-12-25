@@ -1485,6 +1485,20 @@ main {
   background: color-mix(in srgb, var(--pm-solid) 62%, var(--panel));
 }
 
+#composer.whisper-offline {
+  border-top-color: var(--mention-accent);
+}
+
+#composer.whisper-offline .whisper-chip {
+  border-color: var(--mention-accent);
+}
+
+#composer.whisper-offline .compose-row button:disabled {
+  background: var(--surface-active);
+  color: var(--muted);
+  box-shadow: none;
+}
+
 .whisper-banner {
   display: flex;
   align-items: center;

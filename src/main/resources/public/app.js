@@ -112,6 +112,7 @@ let userRoles = {};
 let mutedUsers = new Set();
 let currentRoom = "general";
 let whisperTo = null;
+let whisperRecipientOffline = false;
 let pendingUsername = "";
 let onlineUsers = [];
 let stayInRoom = false;
@@ -491,9 +492,22 @@ function renderUsers(users, roles = {}, muted = []) {
   mutedUsers = new Set((muted || []).map((name) => String(name).toLowerCase()));
   myRole = roleFor(me);
   if (whisperTo && !safeUsers.some((name) => sameName(name, whisperTo))) {
-    const leftUser = whisperTo;
-    setTarget(null);
-    showToast(`${leftUser} is no longer in #${currentRoom}. Switched to room chat.`, "info");
+    const hasDraft = Boolean(textInput && textInput.value.trim()) || Boolean(replyTo && replyTo.kind === "pm");
+    if (hasDraft) {
+      const wasOnline = !whisperRecipientOffline;
+      whisperRecipientOffline = true;
+      syncComposerTarget();
+      if (wasOnline) {
+        showToast(`${whisperTo} left #${currentRoom}. Your draft is still private — choose a new audience to send.`, "info");
+      }
+    } else {
+      const leftUser = whisperTo;
+      setTarget(null);
+      showToast(`${leftUser} is no longer in #${currentRoom}. Switched to room chat.`, "info");
+    }
+  } else if (whisperTo && whisperRecipientOffline) {
+    whisperRecipientOffline = false;
+    syncComposerTarget();
   }
   onlineCount.textContent = String(safeUsers.length);
   userList.replaceChildren();
@@ -613,30 +627,50 @@ function addModerationControls(item, name, userRole, isMuted) {
   item.append(controls);
 }
 
-function setTarget(name) {
-  if (replyTo && replyTo.kind === "pm" && (!name || !sameName(replyTo.peer, name))) {
-    clearComposeContext();
-  }
-  whisperTo = name;
+function syncComposerTarget() {
+  const offline = Boolean(whisperTo && whisperRecipientOffline);
   if (composer) {
-    composer.classList.toggle("whispering", Boolean(name));
+    composer.classList.toggle("whispering", Boolean(whisperTo));
+    composer.classList.toggle("whisper-offline", offline);
   }
   if (whisperBanner && whisperChipLabel) {
-    whisperBanner.hidden = !name;
-    whisperChipLabel.textContent = name ? `Whispering to @${name}` : "";
+    whisperBanner.hidden = !whisperTo;
+    if (!whisperTo) {
+      whisperChipLabel.textContent = "";
+    } else if (offline) {
+      whisperChipLabel.textContent = `@${whisperTo} left — whisper paused`;
+    } else {
+      whisperChipLabel.textContent = `Whispering to @${whisperTo}`;
+    }
   }
-  if (name) {
-    roomTitle.textContent = name;
-    roomHint.textContent = `Private · only ${name} will see this.`;
-    textInput.placeholder = `Whisper to @${name}`;
+  if (whisperTo) {
+    roomTitle.textContent = whisperTo;
+    roomHint.textContent = offline
+      ? `${whisperTo} is no longer in #${currentRoom} · sending paused.`
+      : `Private · only ${whisperTo} will see this.`;
+    textInput.placeholder = offline
+      ? `${whisperTo} left — choose a new audience`
+      : `Whisper to @${whisperTo}`;
   } else {
     roomTitle.textContent = `#${currentRoom}`;
     roomHint.textContent = `Messages go to everyone in #${currentRoom}.`;
     textInput.placeholder = `Message #${currentRoom}`;
   }
   if (sendButton && !editingId) {
-    sendButton.textContent = name ? "Whisper" : "Send";
+    sendButton.textContent = whisperTo ? "Whisper" : "Send";
+    sendButton.disabled = offline;
   }
+}
+
+function setTarget(name) {
+  if (replyTo && replyTo.kind === "pm" && (!name || !sameName(replyTo.peer, name))) {
+    clearComposeContext();
+  }
+  whisperTo = name;
+  whisperRecipientOffline = Boolean(
+    name && joined && !onlineUsers.some((user) => sameName(user, name))
+  );
+  syncComposerTarget();
   for (const item of userList.children) {
     const target = item.dataset.target || "";
     item.classList.toggle("active", name ? sameName(target, name) : target === "");
@@ -1486,6 +1520,7 @@ function startReply(data) {
     : `Replying to ${data.from}`;
   if (sendButton) {
     sendButton.textContent = (whisperTo || kind === "pm") ? "Whisper" : "Send";
+    sendButton.disabled = Boolean(whisperTo && whisperRecipientOffline);
   }
   textInput.focus();
 }
@@ -1508,6 +1543,7 @@ function startEdit(data) {
   composeContext.hidden = false;
   composeLabel.textContent = "Editing your message. Change it, then press Save.";
   sendButton.textContent = "Save";
+  sendButton.disabled = false;
   textInput.focus();
   textInput.select();
   document.getElementById("composer").scrollIntoView({ block: "end" });
@@ -1518,7 +1554,10 @@ function clearComposeContext() {
   editingId = null;
   composeContext.hidden = true;
   composeLabel.textContent = "";
-  sendButton.textContent = whisperTo ? "Whisper" : "Send";
+  if (sendButton) {
+    sendButton.textContent = whisperTo ? "Whisper" : "Send";
+    sendButton.disabled = Boolean(whisperTo && whisperRecipientOffline);
+  }
 }
 
 function applySeenEvent(user, ids) {
@@ -2156,6 +2195,8 @@ function resetToJoinScreen(clearText = false) {
     resizeComposer();
   }
   whisperTo = null;
+  whisperRecipientOffline = false;
+  if (sendButton) sendButton.disabled = false;
   messages.replaceChildren();
 }
 
@@ -2890,6 +2931,10 @@ composer.addEventListener("submit", async (event) => {
     addSystem("Messages can be at most " + MAX_TEXT + " characters.");
     return;
   }
+  if (!editingId && whisperTo && whisperRecipientOffline) {
+    showToast(`${whisperTo} is no longer in #${currentRoom}. Choose a new audience to send.`, "info");
+    return;
+  }
   if (editingId) {
     send({ type: "edit", id: editingId, text });
   } else if (replyTo && replyTo.kind === "pm") {
@@ -2949,6 +2994,7 @@ textInput.addEventListener("input", () => {
   resizeComposer();
   updateSlashMenu();
   if (editingId || !connection.isOpen()) return;
+  if (whisperTo && whisperRecipientOffline) return;
   if (textInput.value.trimStart().startsWith("/")) return;
   const now = Date.now();
   if (now - lastTypingSent < 1500) return;

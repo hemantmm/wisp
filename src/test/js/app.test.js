@@ -1349,3 +1349,94 @@ test("reconnect sends resume-only join and keeps ended notice visible when room 
     env.cleanup();
   }
 });
+
+test("keeps unsent whisper draft private when recipient leaves until audience is changed", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true, private: false }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "member",
+      open: true,
+      users: ["alice", "bob", "carol"],
+      roles: { alice: "member", bob: "member", carol: "member" },
+      history: []
+    });
+
+    const composer = env.doc.getElementById("composer");
+    const textInput = env.doc.getElementById("text");
+    const sendBtn = composer.querySelector("button[type=submit]");
+    const whisperLabel = env.doc.getElementById("whisper-chip-label");
+
+    // Start drafting a private message to Bob
+    env.sandbox.setTarget("bob");
+    textInput.value = "private draft for bob";
+    assert.equal(sendBtn.disabled, false);
+
+    // Bob leaves: draft stays addressed to Bob, sending is disabled, Enter/submit sends nothing
+    ws._receive({
+      type: "users",
+      users: ["alice", "carol"],
+      roles: { alice: "member", carol: "member" }
+    });
+    assert.equal(composer.classList.contains("whispering"), true);
+    assert.equal(composer.classList.contains("whisper-offline"), true);
+    assert.equal(whisperLabel.textContent, "@bob left — whisper paused");
+    assert.equal(sendBtn.disabled, true);
+    assert.equal(textInput.value, "private draft for bob");
+
+    ws.sent.length = 0;
+    composer.requestSubmit();
+    textInput.dispatchEvent({ type: "input" });
+    assert.equal(ws.sent.length, 0);
+    assert.equal(textInput.value, "private draft for bob");
+
+    // Bob rejoins: whisper resumes and sending is re-enabled
+    ws._receive({
+      type: "users",
+      users: ["alice", "bob", "carol"],
+      roles: { alice: "member", bob: "member", carol: "member" }
+    });
+    assert.equal(composer.classList.contains("whisper-offline"), false);
+    assert.equal(whisperLabel.textContent, "Whispering to @bob");
+    assert.equal(sendBtn.disabled, false);
+
+    // Bob leaves again; user explicitly switches audience to Carol (draft stays preserved)
+    ws._receive({
+      type: "users",
+      users: ["alice", "carol"],
+      roles: { alice: "member", carol: "member" }
+    });
+    assert.equal(sendBtn.disabled, true);
+
+    env.sandbox.setTarget("carol");
+    assert.equal(composer.classList.contains("whisper-offline"), false);
+    assert.equal(whisperLabel.textContent, "Whispering to @carol");
+    assert.equal(sendBtn.disabled, false);
+    assert.equal(textInput.value, "private draft for bob");
+
+    ws.sent.length = 0;
+    composer.requestSubmit();
+    assert.deepEqual(ws.sent, [{ type: "pm", to: "carol", text: "private draft for bob" }]);
+
+    // Without a draft or pending private reply, departure still switches back to room chat
+    env.sandbox.setTarget("carol");
+    textInput.value = "";
+    ws._receive({
+      type: "users",
+      users: ["alice"],
+      roles: { alice: "member" }
+    });
+    assert.equal(composer.classList.contains("whispering"), false);
+    assert.equal(sendBtn.disabled, false);
+  } finally {
+    env.cleanup();
+  }
+});
