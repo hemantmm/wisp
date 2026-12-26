@@ -158,7 +158,7 @@
         <p id="typing" class="typing" hidden></p>
       </div>
       <form id="composer">
-        <ul id="slash-menu" class="slash-menu" role="listbox" hidden></ul>
+        <ul id="slash-menu" class="slash-menu" aria-label="Composer suggestions" role="listbox" hidden></ul>
         <div id="whisper-banner" class="whisper-banner" hidden>
           <span id="whisper-chip" class="whisper-chip">
             <span id="whisper-chip-label"></span>
@@ -170,7 +170,7 @@
           <button type="button" id="compose-cancel">Cancel</button>
         </div>
         <div class="compose-row">
-          <textarea id="text" rows="1" autocomplete="off" enterkeyhint="send" maxlength="2000" placeholder="Message #general"></textarea>
+          <textarea id="text" aria-autocomplete="list" aria-controls="slash-menu" rows="1" autocomplete="off" enterkeyhint="send" maxlength="2000" placeholder="Message #general"></textarea>
           <button type="submit">Send</button>
         </div>
       </form>

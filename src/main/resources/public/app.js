@@ -59,7 +59,7 @@ const emptyCopyLink = document.getElementById("empty-copy-link");
 const emptyCopyCli = document.getElementById("empty-copy-cli");
 const emptyCliCmd = document.getElementById("empty-cli-cmd");
 const newMessagesBtn = document.getElementById("new-messages-btn");
-const slashMenu = document.getElementById("slash-menu");
+const suggestionMenu = document.getElementById("slash-menu");
 const modalBackdrop = document.getElementById("modal-backdrop");
 const modalDialog = document.getElementById("modal-dialog");
 const modalTitle = document.getElementById("modal-title");
@@ -158,8 +158,9 @@ let pendingSwitchRoom = null;
 let unreadTabCount = 0;
 let unreadBelowCount = 0;
 let replayingHistory = false;
-let slashMatches = [];
-let slashIndex = 0;
+let highlightTimer;
+let suggestions = [];
+let suggestionIndex = 0;
 let soundMuted = localStorage.getItem(SOUND_MUTED_KEY) === "true";
 let notifyEnabled = localStorage.getItem(NOTIFY_KEY) === "true"
   && typeof Notification !== "undefined"
@@ -334,7 +335,7 @@ function handle(data) {
         resizeComposer();
       }
       clearComposeContext();
-      closeSlashMenu();
+      closeSuggestions();
       typingUntil.clear();
       renderTyping();
       resetSeenTracking();
@@ -488,6 +489,7 @@ function roleFor(name) {
 function renderUsers(users, roles = {}, muted = []) {
   const safeUsers = (users || []).filter((name) => USERNAME_PATTERN.test(name));
   onlineUsers = safeUsers;
+  if (!suggestionMenu.hidden && document.activeElement === textInput) updateSuggestions();
   userRoles = roles && typeof roles === "object" ? roles : {};
   mutedUsers = new Set((muted || []).map((name) => String(name).toLowerCase()));
   myRole = roleFor(me);
@@ -877,6 +879,21 @@ function formatTime(iso) {
   return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
+function jumpToMessage(id) {
+  const target = messages.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  if (!target) {
+    showToast("The original message is no longer in the displayed history.", "info");
+    return;
+  }
+  clearTimeout(highlightTimer);
+  messages.querySelector(".reply-highlight")?.classList.remove("reply-highlight");
+  target.classList.add("reply-highlight");
+  target.tabIndex = -1;
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: "center" });
+  highlightTimer = setTimeout(() => target.classList.remove("reply-highlight"), 1800);
+}
+
 function messageKind(data) {
   return data.messageType || data.type;
 }
@@ -1003,10 +1020,14 @@ function renderMessage(data) {
   if (data.reply) {
     const quoteText = `${data.reply.from}: ${data.reply.text}`;
     if (!quote) {
-      quote = document.createElement("span");
+      quote = document.createElement("button");
+      quote.type = "button";
+      quote.addEventListener("click", () => jumpToMessage(item._msgData.reply.id));
       quote.className = "quote";
       meta.insertAdjacentElement("afterend", quote);
     }
+    quote.disabled = !data.reply.id;
+    quote.setAttribute("aria-label", `Jump to quoted message from ${data.reply.from}: ${data.reply.text}`);
     if (quote.textContent !== quoteText) quote.textContent = quoteText;
   } else if (quote) {
     quote.remove();
@@ -2200,7 +2221,7 @@ function resetToJoinScreen(clearText = false) {
   if (newMessagesBtn) newMessagesBtn.hidden = true;
   if (emptyRoomCard) emptyRoomCard.hidden = true;
   if (activeModalCleanup) activeModalCleanup(null);
-  closeSlashMenu();
+  closeSuggestions();
   closePeople();
   stopClock();
   connection.stopTimers();
@@ -2752,59 +2773,82 @@ const SLASH_COMMANDS = [
   { name: "/help", usage: "/help", desc: "List slash commands", roles: ["owner", "moderator", "member"] }
 ];
 
-function closeSlashMenu() {
-  slashMatches = [];
-  slashIndex = 0;
-  if (slashMenu) {
-    slashMenu.hidden = true;
-    slashMenu.replaceChildren();
+function closeSuggestions() {
+  suggestions = [];
+  suggestionIndex = 0;
+  if (suggestionMenu) {
+    textInput.removeAttribute("aria-activedescendant");
+    suggestionMenu.hidden = true;
+    suggestionMenu.replaceChildren();
   }
 }
 
-function updateSlashMenu() {
-  if (!slashMenu || editingId) {
-    closeSlashMenu();
-    return;
-  }
+function mentionAtCaret() {
   const value = textInput.value;
-  if (!value.startsWith("/") || /\s/.test(value)) {
-    closeSlashMenu();
-    return;
-  }
-  const prefix = value.toLowerCase();
-  slashMatches = SLASH_COMMANDS.filter((cmd) =>
-    cmd.roles.includes(myRole) && cmd.name.startsWith(prefix)
-  );
-  if (!slashMatches.length) {
-    closeSlashMenu();
-    return;
-  }
-  if (slashIndex >= slashMatches.length) slashIndex = 0;
-  slashMenu.replaceChildren();
-  slashMatches.forEach((cmd, index) => {
-    const li = document.createElement("li");
-    li.setAttribute("role", "option");
-    li.classList.toggle("active", index === slashIndex);
-    const strong = document.createElement("strong");
-    strong.textContent = cmd.usage;
-    const span = document.createElement("span");
-    span.textContent = cmd.desc;
-    li.append(strong, span);
-    li.addEventListener("mousedown", (event) => {
-      event.preventDefault();
-      applySlashSelection(cmd);
-    });
-    slashMenu.append(li);
-  });
-  slashMenu.hidden = false;
+  const caret = textInput.selectionStart;
+  if (caret !== textInput.selectionEnd || caret == null) return null;
+  const match = value.slice(0, caret).match(/(?:^|[^A-Za-z0-9_])@([A-Za-z0-9_]{0,20})$/);
+  if (!match) return null;
+  const suffix = value.slice(caret).match(/^[A-Za-z0-9_]*/)[0];
+  return { prefix: match[1].toLowerCase(), start: caret - match[1].length - 1, end: caret + suffix.length };
 }
 
-function applySlashSelection(cmd) {
-  if (!cmd) return;
-  const needsArg = cmd.usage.includes(" ");
-  textInput.value = needsArg ? `${cmd.name} ` : cmd.name;
+function updateSuggestions() {
+  const value = textInput.value;
+  if (!editingId && value.startsWith("/") && !/\s/.test(value)) {
+    suggestions = SLASH_COMMANDS.filter(cmd => cmd.roles.includes(myRole) && cmd.name.startsWith(value.toLowerCase()));
+  } else {
+    const mention = mentionAtCaret();
+    suggestions = mention ? onlineUsers
+      .filter(name => !sameName(name, me) && name.toLowerCase().startsWith(mention.prefix))
+      .map(name => ({ name: `@${name}` })) : [];
+  }
+  if (!suggestions.length) {
+    closeSuggestions();
+    return;
+  }
+  if (suggestionIndex >= suggestions.length) suggestionIndex = 0;
+  suggestionMenu.replaceChildren();
+  suggestions.forEach((option, index) => {
+    const li = document.createElement("li");
+    li.id = `composer-option-${index}`;
+    li.setAttribute("role", "option");
+    const active = index === suggestionIndex;
+    li.classList.toggle("active", active);
+    li.setAttribute("aria-selected", String(active));
+    if (active) textInput.setAttribute("aria-activedescendant", li.id);
+    const strong = document.createElement("strong");
+    strong.textContent = option.usage || option.name;
+    li.append(strong);
+    if (option.desc) {
+      const span = document.createElement("span");
+      span.textContent = option.desc;
+      li.append(span);
+    }
+    li.addEventListener("mousedown", event => event.preventDefault());
+    li.addEventListener("click", () => applySuggestion(option));
+    suggestionMenu.append(li);
+  });
+  suggestionMenu.hidden = false;
+}
+
+function applySuggestion(option) {
+  if (option.name.startsWith("@")) {
+    const mention = mentionAtCaret();
+    if (mention && option.name.slice(1).toLowerCase().startsWith(mention.prefix)) {
+      const suffix = textInput.value.slice(mention.end);
+      const insert = option.name + (suffix ? "" : " ");
+      if (textInput.value.length - (mention.end - mention.start) + insert.length <= MAX_TEXT) {
+        textInput.setRangeText(insert, mention.start, mention.end, "end");
+      } else {
+        showToast(`That mention would exceed the ${MAX_TEXT}-character message limit.`, "info");
+      }
+    }
+  } else {
+    textInput.value = option.usage.includes(" ") ? `${option.name} ` : option.name;
+  }
   resizeComposer();
-  closeSlashMenu();
+  closeSuggestions();
   textInput.focus();
 }
 
@@ -2936,7 +2980,7 @@ composer.addEventListener("submit", async (event) => {
   }
   if (!text) return;
   if (!editingId && text.startsWith("/")) {
-    closeSlashMenu();
+    closeSuggestions();
     const ok = await runSlashCommand(text);
     if (ok) {
       textInput.value = "";
@@ -2974,43 +3018,49 @@ composer.addEventListener("submit", async (event) => {
   textInput.value = "";
   resizeComposer();
   clearComposeContext();
-  closeSlashMenu();
+  closeSuggestions();
 });
 
 textInput.addEventListener("keydown", (event) => {
-  if (slashMenu && !slashMenu.hidden && slashMatches.length) {
-    if (event.key === "ArrowDown") {
+  if (event.isComposing) return;
+  if (!suggestionMenu.hidden && suggestions.length) {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      slashIndex = (slashIndex + 1) % slashMatches.length;
-      updateSlashMenu();
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      suggestionIndex = (suggestionIndex + step + suggestions.length) % suggestions.length;
+      updateSuggestions();
+      suggestionMenu.children[suggestionIndex]?.scrollIntoView({ block: "nearest" });
       return;
     }
-    if (event.key === "ArrowUp") {
+    const selected = suggestions[suggestionIndex];
+    const acceptMention = event.key === "Enter" && selected.name.startsWith("@");
+    if (!event.shiftKey && (event.key === "Tab" || acceptMention)) {
       event.preventDefault();
-      slashIndex = (slashIndex - 1 + slashMatches.length) % slashMatches.length;
-      updateSlashMenu();
-      return;
-    }
-    if (event.key === "Tab") {
-      event.preventDefault();
-      applySlashSelection(slashMatches[slashIndex]);
+      applySuggestion(selected);
       return;
     }
     if (event.key === "Escape") {
       event.preventDefault();
-      closeSlashMenu();
+      closeSuggestions();
       return;
     }
   }
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+  if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     composer.requestSubmit();
   }
 });
 
+textInput.addEventListener("click", updateSuggestions);
+textInput.addEventListener("blur", closeSuggestions);
+textInput.addEventListener("keyup", (event) => {
+  if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) updateSuggestions();
+});
+
 textInput.addEventListener("input", () => {
+  suggestionIndex = 0;
   resizeComposer();
-  updateSlashMenu();
+  updateSuggestions();
   if (editingId || !connection.isOpen()) return;
   if (whisperTo && whisperRecipientOffline) return;
   if (textInput.value.trimStart().startsWith("/")) return;
@@ -3026,7 +3076,7 @@ composeCancel.addEventListener("click", () => {
   textInput.value = "";
   resizeComposer();
   clearComposeContext();
-  closeSlashMenu();
+  closeSuggestions();
 });
 
 if (whisperClear) {
@@ -3169,7 +3219,7 @@ document.addEventListener("click", (event) => {
     closeMessageToolbars();
   }
   if (!event.target.closest("#composer")) {
-    closeSlashMenu();
+    closeSuggestions();
   }
 });
 

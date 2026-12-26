@@ -1189,7 +1189,15 @@ main {
   font-size: inherit;
 }
 #messages .deleted { font-style: italic; color: var(--muted); }
+#messages li.reply-highlight {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
 #messages .quote {
+  width: auto;
+  text-align: start;
+  cursor: pointer;
+  border: 0;
   display: block;
   margin: 0.2rem 0 0.4rem;
   padding: 0.35rem 0.5rem;

@@ -338,7 +338,11 @@ class MockElement extends MockNode {
   click() { this.dispatchEvent({ type: "click" }); }
   focus() { this.ownerDocument.activeElement = this; }
   select() {}
-  scrollIntoView() {}
+  scrollIntoView(options) { this.lastScrollOptions = options; }
+  setRangeText(text, start, end) {
+    this.value = this.value.slice(0, start) + text + this.value.slice(end);
+    this.selectionStart = this.selectionEnd = start + text.length;
+  }
   scrollTo() {}
   requestSubmit() { this.dispatchEvent({ type: "submit" }); }
   getBoundingClientRect() { return { top: 0, bottom: 100 }; }
@@ -824,7 +828,7 @@ test("lists /revokeinvite in owner slash menu and dispatches revoke-invite", asy
     const textInput = env.doc.getElementById("text");
     const slashMenu = env.doc.getElementById("slash-menu");
     textInput.value = "/rev";
-    env.sandbox.updateSlashMenu();
+    env.sandbox.updateSuggestions();
     assert.equal(slashMenu.hidden, false);
     assert.ok(slashMenu.textContent.includes("/revokeinvite"));
 
@@ -845,7 +849,7 @@ test("lists /revokeinvite in owner slash menu and dispatches revoke-invite", asy
       history: []
     });
     textInput.value = "/rev";
-    env.sandbox.updateSlashMenu();
+    env.sandbox.updateSuggestions();
     assert.equal(slashMenu.hidden, true);
   } finally {
     env.cleanup();
@@ -1497,6 +1501,76 @@ test("keeps unsent whisper draft private when recipient leaves until audience is
     });
     assert.equal(composer.classList.contains("whispering"), false);
     assert.equal(sendBtn.disabled, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("a quote focuses, scrolls to, and highlights its original row, including after history replay", async () => {
+  const env = createHarness();
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome", room: "general", username: "alice", users: ["alice", "Bob"],
+      history: [
+        { type: "chat", id: "original", from: "Bob", text: "First" },
+        { type: "chat", id: "reply", from: "alice", text: "Second",
+          reply: { id: "original", from: "Bob", text: "First" } }
+      ]
+    });
+    const messages = env.doc.getElementById("messages");
+    const original = messages.querySelector('[data-id="original"]');
+    const quote = messages.querySelector("button.quote");
+    quote.click();
+    assert.equal(original.lastScrollOptions.block, "center");
+    assert.equal(env.doc.activeElement, original);
+    assert.ok(original.classList.contains("reply-highlight"));
+
+    original.remove();
+    quote.click();
+    assert.match(env.doc.getElementById("toast-region").textContent, /no longer in the displayed history/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("completes room mentions at the caret by keyboard or click without sending the draft", async () => {
+  const env = createHarness();
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({ type: "welcome", room: "general", username: "alice", users: ["alice", "Bob", "Bobby", "Carol"] });
+    const input = env.doc.getElementById("text");
+    const menu = env.doc.getElementById("slash-menu");
+    function typeAt(value, caret = value.length) {
+      input.value = value;
+      input.selectionStart = input.selectionEnd = caret;
+      input.dispatchEvent({ type: "input" });
+    }
+    const key = key => input.dispatchEvent({ type: "keydown", key });
+    typeAt("Hello @bOxx, see you", 9);
+    assert.deepEqual(menu.children.map(row => row.textContent), ["@Bob", "@Bobby"]);
+    key("ArrowDown");
+    key("Enter");
+    assert.equal(input.value, "Hello @Bobby, see you");
+    assert.equal(input.selectionStart, "Hello @Bobby".length);
+    assert.equal(menu.hidden, true);
+    assert.equal(ws.sent.some(frame => frame.type === "chat"), false);
+
+    typeAt("@");
+    ws._receive({ type: "users", users: ["alice", "Carol"] });
+    assert.deepEqual(menu.children.map(row => row.textContent), ["@Carol"]);
+    menu.firstElementChild.click();
+    assert.equal(input.value, "@Carol ");
+    typeAt("hey @c");
+    key("Escape");
+    assert.equal(menu.hidden, true);
+    assert.equal(input.value, "hey @c");
+    typeAt("email@ca");
+    assert.equal(menu.hidden, true);
   } finally {
     env.cleanup();
   }
