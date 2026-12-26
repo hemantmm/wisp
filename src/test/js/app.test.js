@@ -1561,12 +1561,20 @@ test("completes room mentions at the caret by keyboard or click without sending 
     assert.equal(ws.sent.some(frame => frame.type === "chat"), false);
 
     typeAt("@");
+    assert.equal(menu.hidden, false);
+    assert.deepEqual(menu.children.map(row => row.textContent), ["@alice", "@Bob", "@Bobby", "@Carol"]);
+    ws._receive({ type: "users", users: ["alice"] });
+    assert.deepEqual(menu.children.map(row => row.textContent), ["@alice"]);
+    typeAt("hi @ca");
+    assert.equal(menu.hidden, true);
     ws._receive({ type: "users", users: ["alice", "Carol"] });
+    assert.equal(menu.hidden, false);
     assert.deepEqual(menu.children.map(row => row.textContent), ["@Carol"]);
     menu.firstElementChild.click();
-    assert.equal(input.value, "@Carol ");
+    assert.equal(input.value, "hi @Carol ");
     typeAt("hey @c");
     key("Escape");
+    ws._receive({ type: "users", users: ["alice", "Carol", "Cal"] });
     assert.equal(menu.hidden, true);
     assert.equal(input.value, "hey @c");
     typeAt("email@ca");

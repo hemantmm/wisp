@@ -161,6 +161,7 @@ let replayingHistory = false;
 let highlightTimer;
 let suggestions = [];
 let suggestionIndex = 0;
+let waitingForMentionMatch = false;
 let soundMuted = localStorage.getItem(SOUND_MUTED_KEY) === "true";
 let notifyEnabled = localStorage.getItem(NOTIFY_KEY) === "true"
   && typeof Notification !== "undefined"
@@ -489,7 +490,9 @@ function roleFor(name) {
 function renderUsers(users, roles = {}, muted = []) {
   const safeUsers = (users || []).filter((name) => USERNAME_PATTERN.test(name));
   onlineUsers = safeUsers;
-  if (!suggestionMenu.hidden && document.activeElement === textInput) updateSuggestions();
+  if (document.activeElement === textInput && (!suggestionMenu.hidden || waitingForMentionMatch)) {
+    updateSuggestions();
+  }
   userRoles = roles && typeof roles === "object" ? roles : {};
   mutedUsers = new Set((muted || []).map((name) => String(name).toLowerCase()));
   myRole = roleFor(me);
@@ -2776,6 +2779,7 @@ const SLASH_COMMANDS = [
 function closeSuggestions() {
   suggestions = [];
   suggestionIndex = 0;
+  waitingForMentionMatch = false;
   if (suggestionMenu) {
     textInput.removeAttribute("aria-activedescendant");
     suggestionMenu.hidden = true;
@@ -2799,15 +2803,25 @@ function updateSuggestions() {
     suggestions = SLASH_COMMANDS.filter(cmd => cmd.roles.includes(myRole) && cmd.name.startsWith(value.toLowerCase()));
   } else {
     const mention = mentionAtCaret();
-    suggestions = mention ? onlineUsers
-      .filter(name => !sameName(name, me) && name.toLowerCase().startsWith(mention.prefix))
-      .map(name => ({ name: `@${name}` })) : [];
+    if (!mention) {
+      closeSuggestions();
+      return;
+    }
+    suggestions = onlineUsers
+      .filter(name => name.toLowerCase().startsWith(mention.prefix))
+      .map(name => ({ name: `@${name}` }));
+    if (!suggestions.length) {
+      closeSuggestions();
+      waitingForMentionMatch = true;
+      return;
+    }
   }
   if (!suggestions.length) {
     closeSuggestions();
     return;
   }
   if (suggestionIndex >= suggestions.length) suggestionIndex = 0;
+  waitingForMentionMatch = false;
   suggestionMenu.replaceChildren();
   suggestions.forEach((option, index) => {
     const li = document.createElement("li");
@@ -3023,6 +3037,11 @@ composer.addEventListener("submit", async (event) => {
 
 textInput.addEventListener("keydown", (event) => {
   if (event.isComposing) return;
+  if (event.key === "Escape" && (waitingForMentionMatch || !suggestionMenu.hidden)) {
+    event.preventDefault();
+    closeSuggestions();
+    return;
+  }
   if (!suggestionMenu.hidden && suggestions.length) {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
@@ -3037,11 +3056,6 @@ textInput.addEventListener("keydown", (event) => {
     if (!event.shiftKey && (event.key === "Tab" || acceptMention)) {
       event.preventDefault();
       applySuggestion(selected);
-      return;
-    }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeSuggestions();
       return;
     }
   }
