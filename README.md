@@ -79,6 +79,7 @@ java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient localhost 8080 engineer
 - `/room` — view current room
 - `/rooms` — list active public rooms
 - `/msg <user> <text>` — send a private whisper
+- `/whisper <user|off>` — toggle sticky whisper mode in the CLI (auto-pauses if the recipient leaves)
 - `/reply <id> <text>` — reply to a recent message (replies to whispers stay private)
 - `/edit <id> <text>` — edit one of your messages
 - `/delete <id>` — delete your message or a public message you are allowed to moderate

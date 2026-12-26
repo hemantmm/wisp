@@ -690,6 +690,130 @@ class ChatClientTest {
         }
     }
 
+    @Test
+    void typingPayloadsPrintWithCooldownAndResetWhenMessageArrives() throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            long[] now = {1_000L};
+            RecordingWebSocket ws = new RecordingWebSocket();
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}),
+                    null, null, key -> null, () -> now[0]);
+            client.setWebSocketForTest(ws);
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome",
+                    "room", "general",
+                    "username", "alice",
+                    "users", List.of("alice", "bob", "carol"))));
+            outBuf.reset();
+
+            // Ignores own typing
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "typing", "room", "general", "from", "alice")));
+            assertEquals("", outBuf.toString(StandardCharsets.UTF_8));
+
+            // Prints public typing and suppresses duplicate within cooldown
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "typing", "room", "general", "from", "bob")));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("* bob is typing…"));
+            outBuf.reset();
+
+            now[0] += 2_000L;
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "typing", "room", "general", "from", "bob")));
+            assertEquals("", outBuf.toString(StandardCharsets.UTF_8));
+
+            // Message from bob clears cooldown; private whisper typing uses whisper phrasing
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "chat", "id", "m1", "from", "bob", "text", "hi")));
+            outBuf.reset();
+
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "typing", "room", "general", "from", "bob", "to", "alice")));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("* bob is typing a whisper to you…"));
+            outBuf.reset();
+
+            // In sticky whisper mode to bob, carol's public typing is suppressed
+            assertFalse(client.handleCommand("/whisper bob"));
+            outBuf.reset();
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "typing", "room", "general", "from", "carol")));
+            assertEquals("", outBuf.toString(StandardCharsets.UTF_8));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
+    @Test
+    void stickyWhisperModeRoutesPlainLinesPausesOnDepartureAndExitsCleanly() throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            RecordingWebSocket ws = new RecordingWebSocket();
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null);
+            client.setWebSocketForTest(ws);
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome",
+                    "room", "general",
+                    "username", "alice",
+                    "users", List.of("alice", "Bob"))));
+            ws.sent.clear();
+            outBuf.reset();
+
+            // Rejects self and unknown users
+            assertFalse(client.handleCommand("/whisper alice"));
+            assertFalse(client.handleCommand("/whisper nobody"));
+            assertEquals(0, ws.sent.size());
+            outBuf.reset();
+
+            // Resolves canonical name (Bob) and sends plain text as private message
+            assertFalse(client.handleCommand("/whisper bob"));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("@Bob"));
+            assertFalse(client.handleCommand("secret line"));
+            assertEquals(1, ws.sent.size());
+            assertEquals("pm", ws.sent.get(0).get("type"));
+            assertEquals("Bob", ws.sent.get(0).get("to"));
+            assertEquals("secret line", ws.sent.get(0).get("text"));
+
+            // When Bob leaves, whisper pauses and plain text does NOT leak to public chat
+            ws.sent.clear();
+            outBuf.reset();
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "users",
+                    "users", List.of("alice"))));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("whisper paused"));
+            assertFalse(client.handleCommand("should not leak"));
+            assertEquals(0, ws.sent.size());
+
+            // When Bob rejoins, whisper resumes
+            outBuf.reset();
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "users",
+                    "users", List.of("alice", "Bob"))));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("whisper resumed"));
+            assertFalse(client.handleCommand("back again"));
+            assertEquals(1, ws.sent.size());
+            assertEquals("pm", ws.sent.get(0).get("type"));
+            assertEquals("Bob", ws.sent.get(0).get("to"));
+
+            // /whisper off returns to public room chat
+            ws.sent.clear();
+            assertFalse(client.handleCommand("/whisper off"));
+            assertFalse(client.handleCommand("hello room"));
+            assertEquals(1, ws.sent.size());
+            assertEquals("chat", ws.sent.get(0).get("type"));
+            assertEquals("hello room", ws.sent.get(0).get("text"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
     private static final class ManualWebSocket implements WebSocket {
         private final List<Map<String, Object>> sent = new ArrayList<>();
         private final List<CompletableFuture<WebSocket>> futures = new ArrayList<>();

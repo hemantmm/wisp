@@ -39,12 +39,14 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -79,8 +81,9 @@ public final class ChatClient implements WebSocket.Listener {
               WISP_PASSWORD           room password fallback when no CLI password flag is set""";
     private static final String HELP_TEXT = """
             Commands:
-              <message>            broadcast to everyone in room
+              <message>            broadcast to everyone in room (or whisper target)
               /msg <user> <text>   private message
+              /whisper <user|off>  toggle sticky whisper mode to a user
               /reply <id> <text>   reply to a message (use #num or ID)
               /edit <id> <text>    edit one of your messages
               /delete <id>         delete your message or one you moderate
@@ -108,6 +111,7 @@ public final class ChatClient implements WebSocket.Listener {
               /help                show this help
               /quit                disconnect""";
 
+    private static final long TYPING_PRINT_COOLDOWN_MS = 5_000L;
     private static final Pattern HTTP_URL = Pattern.compile("https?://[^\\s<]+", Pattern.CASE_INSENSITIVE);
     private final ObjectMapper mapper = new ObjectMapper();
     private final StringBuilder fragments = new StringBuilder();
@@ -119,6 +123,8 @@ public final class ChatClient implements WebSocket.Listener {
     private final Map<Integer, String> shortToId = new LinkedHashMap<>();
     private int nextShortId = 1;
     private final Set<String> seenMessageIds = new LinkedHashSet<>();
+    private final ConcurrentHashMap<String, Long> lastTypingPrinted = new ConcurrentHashMap<>();
+    private final Object whisperLock = new Object();
     private final URI serverUri;
     private final HttpClient httpClient;
     private final ScheduledExecutorService reconnectScheduler = Executors.newSingleThreadScheduledExecutor(task -> {
@@ -133,12 +139,16 @@ public final class ChatClient implements WebSocket.Listener {
     private boolean sendDraining;
     private boolean sendRerunNeeded;
     private final Function<URI, CompletableFuture<WebSocket>> connector;
+    private final LongSupplier clock;
     private final boolean colorEnabled;
     private volatile WebSocket webSocket;
     private volatile boolean joined;
     private volatile String me = "";
     private volatile String role = "member";
     private volatile String currentRoom;
+    private volatile List<String> onlineUsers = List.of();
+    private volatile String whisperTo;
+    private volatile boolean whisperRecipientOffline;
     private final AtomicReference<String> pendingSwitchRoom = new AtomicReference<>();
     private volatile String pendingUsername = "";
     private volatile String privateAccess = "";
@@ -180,12 +190,22 @@ public final class ChatClient implements WebSocket.Listener {
             HttpClient httpClient,
             Function<URI, CompletableFuture<WebSocket>> connector,
             Function<String, String> envLookup) {
+        this(options, httpClient, connector, envLookup, System::currentTimeMillis);
+    }
+
+    ChatClient(
+            CliOptions options,
+            HttpClient httpClient,
+            Function<URI, CompletableFuture<WebSocket>> connector,
+            Function<String, String> envLookup,
+            LongSupplier clock) {
         this.currentRoom = options.room() != null ? options.room() : Room.DEFAULT_ROOM;
         this.serverUri = options.serverUri() != null
                 ? options.serverUri()
                 : URI.create("ws://localhost:" + WebChatServer.DEFAULT_PORT + "/ws");
         this.httpClient = httpClient != null ? httpClient : defaultHttpClient();
         this.connector = connector != null ? connector : this::defaultConnect;
+        this.clock = clock != null ? clock : System::currentTimeMillis;
         String noColorEnv = envLookup != null ? envLookup.apply("NO_COLOR") : null;
         this.colorEnabled = !options.noColor() && (noColorEnv == null || noColorEnv.isEmpty());
         this.pendingUsername = options.username() != null ? options.username() : "";
@@ -609,6 +629,7 @@ public final class ChatClient implements WebSocket.Listener {
                     createPrivate = false;
                     createPassword = "";
                     printSystem("Welcome, " + me + " to #" + currentRoom + " (" + role + "). Type /help for commands.");
+                    clearSessionTransientState();
                     synchronized (recentMessages) {
                         recentMessages.clear();
                         idToShort.clear();
@@ -662,6 +683,7 @@ public final class ChatClient implements WebSocket.Listener {
                     pendingSwitchRoom.set(null);
                     joined = false;
                     allowReconnect = false;
+                    clearSessionTransientState();
                     printSystem(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
                     if (!snapshotHistory().isEmpty()) {
                         printSystem("You can still run /export [md|json] [path] to save recent messages.");
@@ -671,11 +693,13 @@ public final class ChatClient implements WebSocket.Listener {
                     pendingSwitchRoom.set(null);
                     joined = false;
                     allowReconnect = false;
+                    clearSessionTransientState();
                     printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
                 }
                 case "kicked" -> {
                     pendingSwitchRoom.set(null);
                     joined = false;
+                    clearSessionTransientState();
                     printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
                     System.out.println("Enter username to rejoin:");
                 }
@@ -692,7 +716,8 @@ public final class ChatClient implements WebSocket.Listener {
                 }
                 case "invites" -> printInvites(mapper.treeToValue(root, Protocol.InvitesPayload.class).invites());
                 case "invite-revoked" -> printSystem("Invite link revoked.");
-                case "typing", "pong", "rooms", "room-seq" -> {
+                case "typing" -> handleTyping(mapper.treeToValue(root, Protocol.TypingPayload.class));
+                case "pong", "rooms", "room-seq" -> {
                 }
                 case "error" -> {
                     printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
@@ -731,6 +756,11 @@ public final class ChatClient implements WebSocket.Listener {
     private void printMessage(Protocol.MessagePayload data, String prefix, boolean record) {
         if (record) {
             remember(data);
+            if (data.from() != null && !data.from().isBlank()) {
+                String key = Username.key(data.from());
+                lastTypingPrinted.remove(key);
+                lastTypingPrinted.remove(key + ":pm");
+            }
         }
         String from = data.from() != null ? data.from() : "unknown";
         String fromRole = data.fromRole() != null ? data.fromRole() : "member";
@@ -974,8 +1004,52 @@ public final class ChatClient implements WebSocket.Listener {
         return seen != null && seen.stream().anyMatch(name -> Username.same(name, me));
     }
 
+    private void clearSessionTransientState() {
+        lastTypingPrinted.clear();
+        onlineUsers = List.of();
+        synchronized (whisperLock) {
+            whisperTo = null;
+            whisperRecipientOffline = false;
+        }
+    }
+
+    private void handleTyping(Protocol.TypingPayload payload) {
+        if (payload == null || payload.from() == null || payload.from().isBlank()) {
+            return;
+        }
+        String from = payload.from();
+        if (Username.same(from, me)) {
+            return;
+        }
+        if (payload.room() != null && !payload.room().isBlank() && !payload.room().equals(currentRoom)) {
+            return;
+        }
+        boolean isWhisper = payload.to() != null && !payload.to().isBlank();
+        if (isWhisper && !Username.same(payload.to(), me)) {
+            return;
+        }
+        String activeWhisper = whisperTo;
+        if (activeWhisper != null && !Username.same(from, activeWhisper)) {
+            return;
+        }
+        long now = clock.getAsLong();
+        if (lastTypingPrinted.size() > 128) {
+            lastTypingPrinted.entrySet().removeIf(entry -> now - entry.getValue() >= TYPING_PRINT_COOLDOWN_MS);
+        }
+        String key = Username.key(from) + (isWhisper ? ":pm" : "");
+        Long previous = lastTypingPrinted.get(key);
+        if (previous != null && now - previous < TYPING_PRINT_COOLDOWN_MS) {
+            return;
+        }
+        lastTypingPrinted.put(key, now);
+        System.out.println(colorize(ANSI_DIM, "* " + from
+                + (isWhisper ? " is typing a whisper to you…" : " is typing…")));
+    }
+
     private void printUsers(List<String> list, Map<String, String> rawRoles, List<String> rawMuted) {
         if (list != null) {
+            onlineUsers = List.copyOf(list);
+            updateStickyWhisperPresence(list);
             Map<String, String> roles = rawRoles != null ? rawRoles : Map.of();
             roles.entrySet().stream()
                     .filter(entry -> Username.same(entry.getKey(), me))
@@ -997,6 +1071,38 @@ public final class ChatClient implements WebSocket.Listener {
                 return colorUsername(name) + colorize(ANSI_DIM, status);
             }).toList());
             System.out.println(colorize(ANSI_SYSTEM, "Online in #" + currentRoom + ": ") + (names.isEmpty() ? "(none)" : names));
+        }
+    }
+
+    private void updateStickyWhisperPresence(List<String> users) {
+        String pausedTarget = null;
+        String resumedTarget = null;
+        synchronized (whisperLock) {
+            if (whisperTo == null) {
+                return;
+            }
+            String matched = users.stream()
+                    .filter(user -> Username.same(user, whisperTo))
+                    .findFirst()
+                    .orElse(null);
+            if (matched == null) {
+                if (!whisperRecipientOffline) {
+                    whisperRecipientOffline = true;
+                    pausedTarget = whisperTo;
+                }
+            } else {
+                whisperTo = matched;
+                if (whisperRecipientOffline) {
+                    whisperRecipientOffline = false;
+                    resumedTarget = matched;
+                }
+            }
+        }
+        if (pausedTarget != null) {
+            printSystem("@" + pausedTarget + " left #" + currentRoom
+                    + " — whisper paused. Type /whisper off to return to room chat.");
+        } else if (resumedTarget != null) {
+            printSystem("@" + resumedTarget + " is back in #" + currentRoom + " — whisper resumed.");
         }
     }
 
@@ -1082,6 +1188,21 @@ public final class ChatClient implements WebSocket.Listener {
                 System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
                 return false;
             }
+            String target;
+            boolean offline;
+            synchronized (whisperLock) {
+                target = whisperTo;
+                offline = whisperRecipientOffline;
+            }
+            if (target != null) {
+                if (offline) {
+                    printSystem("@" + target + " is no longer in #" + currentRoom
+                            + " — whisper paused. Type /whisper off to return to room chat.");
+                    return false;
+                }
+                send(new Protocol.PmRequest("pm", target, line, null));
+                return false;
+            }
             send(new Protocol.ChatRequest("chat", line, null));
             return false;
         }
@@ -1146,6 +1267,7 @@ public final class ChatClient implements WebSocket.Listener {
                     send(new Protocol.PmRequest("pm", parts[1], parts[2], null));
                 }
             }
+            case "/whisper" -> setStickyWhisper(parts.length > 1 ? line.substring(line.indexOf(' ') + 1).trim() : "");
             case "/reply" -> {
                 if (parts.length < 3 || parts[1].isBlank() || parts[2].isBlank()) {
                     System.out.println("Usage: /reply <#num|id> <text>");
@@ -1225,6 +1347,46 @@ public final class ChatClient implements WebSocket.Listener {
             default -> System.out.println("Unknown command. Type /help.");
         }
         return false;
+    }
+
+    private void setStickyWhisper(String rawArg) {
+        String arg = rawArg == null ? "" : rawArg.trim();
+        if (arg.isEmpty() || "off".equalsIgnoreCase(arg)) {
+            String previous;
+            synchronized (whisperLock) {
+                previous = whisperTo;
+                whisperTo = null;
+                whisperRecipientOffline = false;
+            }
+            if (previous == null) {
+                printSystem("Not currently in whisper mode.");
+            } else {
+                printSystem("Returned to #" + currentRoom + " room chat.");
+            }
+            return;
+        }
+        if (!Username.isValid(arg)) {
+            printError("Choose a valid username.");
+            return;
+        }
+        if (Username.same(arg, me)) {
+            printError("You cannot message yourself.");
+            return;
+        }
+        String canonical = onlineUsers.stream()
+                .filter(user -> Username.same(user, arg))
+                .findFirst()
+                .orElse(null);
+        if (canonical == null) {
+            printError("User not found in this room: " + arg);
+            return;
+        }
+        synchronized (whisperLock) {
+            whisperTo = canonical;
+            whisperRecipientOffline = false;
+        }
+        printSystem("Whisper mode: messages now go privately to @" + canonical
+                + ". Type /whisper off to return to #" + currentRoom + ".");
     }
 
     private List<Protocol.MessagePayload> snapshotHistory() {
