@@ -43,6 +43,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -133,6 +134,7 @@ public final class ChatClient implements WebSocket.Listener {
     private volatile String me = "";
     private volatile String role = "member";
     private volatile String currentRoom;
+    private final AtomicReference<String> pendingSwitchRoom = new AtomicReference<>();
     private volatile String pendingUsername = "";
     private volatile String privateAccess = "";
     private volatile String requestedLifetime = "";
@@ -439,6 +441,7 @@ public final class ChatClient implements WebSocket.Listener {
 
     @Override
     public void onOpen(WebSocket webSocket) {
+        pendingSwitchRoom.set(null);
         resetSendQueue(webSocket);
         synchronized (fragmentsLock) {
             fragments.setLength(0);
@@ -592,6 +595,8 @@ public final class ChatClient implements WebSocket.Listener {
                     allowReconnect = true;
                     me = welcome.username() != null ? welcome.username() : "";
                     currentRoom = welcome.room() != null && !welcome.room().isBlank() ? welcome.room() : currentRoom;
+                    // An earlier welcome can arrive after the user requested another switch.
+                    pendingSwitchRoom.updateAndGet(target -> currentRoom.equals(target) ? null : target);
                     role = welcome.role() != null && !welcome.role().isBlank() ? welcome.role() : "member";
                     privateRoom = welcome.isPrivate();
                     pendingUsername = me;
@@ -647,16 +652,19 @@ public final class ChatClient implements WebSocket.Listener {
                 }
                 case "seen" -> applySeen(mapper.treeToValue(root, Protocol.SeenPayload.class));
                 case "ended" -> {
+                    pendingSwitchRoom.set(null);
                     joined = false;
                     allowReconnect = false;
                     printSystem(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
                 }
                 case "replaced" -> {
+                    pendingSwitchRoom.set(null);
                     joined = false;
                     allowReconnect = false;
                     printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
                 }
                 case "kicked" -> {
+                    pendingSwitchRoom.set(null);
                     joined = false;
                     printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
                     System.out.println("Enter username to rejoin:");
@@ -1052,10 +1060,10 @@ public final class ChatClient implements WebSocket.Listener {
                     if (target == null) {
                         System.out.println("Invalid room name. Use 1–30 letters, digits, dashes, or underscores.");
                     } else {
-                        currentRoom = target;
-                        privateAccess = parts.length > 2 ? parts[2] : "";
-                        send(joinPayload(currentRoom, me, privateAccess));
-                        System.out.println("Switching to #" + currentRoom + "…");
+                        pendingSwitchRoom.set(target);
+                        String credential = parts.length > 2 ? parts[2] : "";
+                        send(joinPayload(target, me, credential));
+                        System.out.println("Switching to #" + target + "…");
                     }
                 }
             }
@@ -1063,8 +1071,9 @@ public final class ChatClient implements WebSocket.Listener {
                 if (parts.length < 2 || parts[1].isBlank()) {
                     System.out.println("Usage: /access <invite token or password>");
                 } else {
-                    privateAccess = line.substring(line.indexOf(' ') + 1).trim();
-                    send(joinPayload(currentRoom, me, privateAccess));
+                    String target = Objects.requireNonNullElse(pendingSwitchRoom.get(), currentRoom);
+                    String credential = line.substring(line.indexOf(' ') + 1).trim();
+                    send(joinPayload(target, me, credential));
                 }
             }
             case "/private" -> {

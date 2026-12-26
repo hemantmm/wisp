@@ -122,7 +122,7 @@ class ChatClientTest {
         assertEquals(Map.of("type", "delete", "id", "pub-1"), ws.sent.get(5));
 
         assertFalse(client.handleCommand("/join #design secretpass99"));
-        assertEquals("design", client.currentRoom());
+        assertEquals("general", client.currentRoom());
         assertEquals("join", ws.sent.get(6).get("type"));
         assertEquals("design", ws.sent.get(6).get("room"));
         assertEquals("secretpass99", ws.sent.get(6).get("access"));
@@ -131,6 +131,40 @@ class ChatClientTest {
         assertEquals(Map.of("type", "transfer", "to", "bob"), ws.sent.get(7));
 
         assertTrue(client.handleCommand("/quit"));
+    }
+
+    @Test
+    void rejectedSwitchKeepsConfirmedRoomAndAccessRetriesTheDestination() throws Exception {
+        RecordingWebSocket ws = new RecordingWebSocket();
+        ChatClient client = new ChatClient("general");
+        client.setWebSocketForTest(ws);
+        client.handle("""
+                {"type":"welcome","room":"general","username":"alice"}
+                """);
+
+        client.handleCommand("/join vault wrong-password");
+        client.handle("""
+                {"type":"error","text":"This room is private."}
+                """);
+        assertTrue(client.isJoined());
+        assertEquals("general", client.currentRoom());
+        client.handleCommand("Still in general");
+        assertEquals(Map.of("type", "chat", "text", "Still in general"), ws.sent.get(1));
+
+        client.handleCommand("/access new-password");
+        assertEquals("vault", ws.sent.get(2).get("room"));
+        assertEquals("new-password", ws.sent.get(2).get("access"));
+        assertEquals("general", client.currentRoom());
+        client.handle("""
+                {"type":"welcome","room":"vault","username":"alice"}
+                """);
+        assertEquals("vault", client.currentRoom());
+
+        client.handleCommand("/switch design other-password");
+        RecordingWebSocket reconnected = new RecordingWebSocket();
+        client.onOpen(reconnected);
+        assertEquals("vault", reconnected.sent.get(0).get("room"));
+        assertNull(reconnected.sent.get(0).get("access"));
     }
 
     @Test
