@@ -103,6 +103,10 @@ const endedExportWrap = document.getElementById("ended-export-wrap");
 const endedExportLabel = document.getElementById("ended-export-label");
 const endedExportMdBtn = document.getElementById("ended-export-md");
 const endedExportJsonBtn = document.getElementById("ended-export-json");
+const roomTopicBtn = document.getElementById("room-topic-btn");
+const roomTopicBar = document.getElementById("room-topic-bar");
+const roomTopicText = document.getElementById("room-topic-text");
+const editTopicBtn = document.getElementById("edit-topic-btn");
 
 const NAME_KEY = "wisp.username";
 const TOKEN_KEY = "wisp.token";
@@ -113,6 +117,7 @@ const THEMES = ["midnight", "aurora", "ember", "daylight"];
 const USERNAME_PATTERN = /^[A-Za-z0-9_]{1,20}$/;
 const ROOM_PATTERN = /^[A-Za-z0-9_-]{1,30}$/;
 const MAX_TEXT = 2000;
+const MAX_TOPIC = 200;
 const MAX_RENDERED_MESSAGES = 400; // Matches RoomHistory limit (200 public + 200 private)
 let maxRenderedMessages = MAX_RENDERED_MESSAGES;
 const REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
@@ -162,6 +167,7 @@ const seenObserver = typeof IntersectionObserver !== "undefined"
 let pendingLifetime = "1h";
 let joinOnOpen = false;
 let roomExpiresAt = null;
+let roomTopic = "";
 let roomPrivate = false;
 let roomHasPassword = false;
 let pendingPrivateRoom = false;
@@ -373,6 +379,8 @@ function handle(data) {
       nextShortId = 1;
       closeSearchBar({ clear: true, restoreFocus: false });
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
+      roomTopic = data.topic || "";
+      renderRoomTopic();
       messages.replaceChildren();
       applyRoom(data);
       updateRoomAccessControls();
@@ -434,6 +442,11 @@ function handle(data) {
       break;
     case "invite-revoked":
       if (data.room === currentRoom) send({ type: "list-invites" });
+      break;
+    case "topic":
+      if (data.room && data.room !== currentRoom) break;
+      roomTopic = data.topic || "";
+      renderRoomTopic();
       break;
     case "kicked":
       if (data.room && data.room !== currentRoom) break;
@@ -583,6 +596,55 @@ function renderUsers(users, roles = {}, muted = []) {
   }
 }
 
+function syncTopicControls() {
+  const canEdit = Boolean(joined && (myRole === "owner" || myRole === "moderator"));
+  if (roomTopicBtn) {
+    roomTopicBtn.hidden = !canEdit;
+    roomTopicBtn.textContent = roomTopic ? "Edit topic" : "Set topic";
+  }
+  if (editTopicBtn) {
+    editTopicBtn.hidden = !canEdit;
+  }
+}
+
+function renderRoomTopic() {
+  const clean = String(roomTopic || "").trim();
+  if (roomTopicBar && roomTopicText) {
+    roomTopicBar.hidden = !joined || !clean;
+    roomTopicText.replaceChildren();
+    if (clean) {
+      appendTextWithLinks(roomTopicText, clean);
+    }
+  }
+  syncTopicControls();
+}
+
+async function openTopicModal() {
+  if (!joined || (myRole !== "owner" && myRole !== "moderator")) {
+    showToast("Only the room owner or a moderator can change the room topic.", "error");
+    return;
+  }
+  const next = await promptModal({
+    title: `Topic for #${currentRoom}`,
+    message: "Set an agenda, link, or room rule (leave blank to clear).",
+    label: "Room topic",
+    value: roomTopic,
+    placeholder: "Agenda, links, or rules…",
+    maxLength: MAX_TOPIC,
+    confirmLabel: "Save topic",
+    validate(raw) {
+      const normalized = String(raw || "").replace(/[\r\n]+/g, " ").trim();
+      if (normalized.length > MAX_TOPIC) {
+        return `Room topics can be at most ${MAX_TOPIC} characters.`;
+      }
+      return "";
+    }
+  });
+  if (next === null) return;
+  const normalized = String(next).replace(/[\r\n]+/g, " ").trim();
+  send({ type: "topic", text: normalized });
+}
+
 function updateRoomAccessControls() {
   roomAccess.hidden = myRole !== "owner";
   privacyToggle.textContent = roomPrivate ? "Make public" : "Make private";
@@ -592,6 +654,7 @@ function updateRoomAccessControls() {
   if (endRoomButton) endRoomButton.hidden = myRole !== "owner";
   copyLinkBtn.hidden = roomPrivate && !roomHasPassword;
   if (!roomPrivate) inviteList.replaceChildren();
+  syncTopicControls();
 }
 
 function inviteUrl(token) {
@@ -2038,7 +2101,9 @@ async function refreshRoomOffer() {
       const lifetimeText = room.lifetime === "last"
         ? "Messages disappear when the last person leaves."
         : `It ends in ${formatRemaining(Date.parse(room.expiresAt) - Date.now())}.`;
-      roomStatus.textContent = `Room #${currentRoom} is open. ${lifetimeText}`;
+      roomStatus.textContent = room.topic
+        ? `Room #${currentRoom} is open. ${lifetimeText} Topic: ${room.topic}`
+        : `Room #${currentRoom} is open. ${lifetimeText}`;
     }
     joinSubmit.textContent = saved ? `Continue as ${saved}` : "Join the room";
   } else {
@@ -2339,6 +2404,8 @@ function resetToJoinScreen(clearText = false) {
   }
   whisperTo = null;
   whisperRecipientOffline = false;
+  roomTopic = "";
+  renderRoomTopic();
   if (sendButton) sendButton.disabled = false;
   messages.replaceChildren();
 }
@@ -2875,6 +2942,7 @@ const SLASH_COMMANDS = [
   { name: "/transfer", usage: "/transfer <user>", desc: "Transfer room ownership", roles: ["owner"] },
   { name: "/private", usage: "/private [password]", desc: "Make room private", roles: ["owner"] },
   { name: "/public", usage: "/public", desc: "Make room public", roles: ["owner"] },
+  { name: "/topic", usage: "/topic [text|clear]", desc: "View or set room topic", roles: ["owner", "moderator", "member"] },
   { name: "/invite", usage: "/invite", desc: "Create private invite link", roles: ["owner"] },
   { name: "/invites", usage: "/invites", desc: "List active invite links", roles: ["owner"] },
   { name: "/revokeinvite", usage: "/revokeinvite <token>", desc: "Revoke a private invite link", roles: ["owner"] },
@@ -3211,6 +3279,29 @@ async function runSlashCommand(raw) {
     case "/public":
       send({ type: "privacy", private: false });
       return true;
+    case "/topic": {
+      if (!rest) {
+        if (myRole === "owner" || myRole === "moderator") {
+          openTopicModal();
+        } else {
+          addSystem(roomTopic
+            ? `Topic for #${currentRoom}: ${roomTopic}`
+            : `No topic set for #${currentRoom}.`);
+        }
+        return true;
+      }
+      if (rest.toLowerCase() === "clear") {
+        send({ type: "topic", text: "" });
+        return true;
+      }
+      const normalized = rest.replace(/[\r\n]+/g, " ").trim();
+      if (normalized.length > MAX_TOPIC) {
+        showToast(`Room topics can be at most ${MAX_TOPIC} characters.`, "error");
+        return false;
+      }
+      send({ type: "topic", text: normalized });
+      return true;
+    }
     case "/invite":
       send({ type: "create-invite" });
       return true;
@@ -3988,6 +4079,13 @@ if (searchExportBtn) {
 if (modalBackdrop) {
   modalBackdrop.hidden = true;
 }
+if (roomTopicBtn) {
+  roomTopicBtn.addEventListener("click", openTopicModal);
+}
+if (editTopicBtn) {
+  editTopicBtn.addEventListener("click", openTopicModal);
+}
+renderRoomTopic();
 syncEndedExportControls();
 closeSearchBar({ clear: true, restoreFocus: false });
 

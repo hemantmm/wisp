@@ -96,6 +96,7 @@ public final class ChatClient implements WebSocket.Listener {
               /transfer <user>     transfer room ownership (owner only)
               /private [password]  make this room invite-only (owner only)
               /public              allow anyone to join (owner only)
+              /topic [text|clear]  view, set, or clear room topic (owner/mod)
               /invite               create a private-room invite link (owner only)
               /invites              list active invite links (owner only)
               /revokeinvite <token> revoke a private-room invite link (owner only)
@@ -146,6 +147,7 @@ public final class ChatClient implements WebSocket.Listener {
     private volatile String me = "";
     private volatile String role = "member";
     private volatile String currentRoom;
+    private volatile String currentTopic = "";
     private volatile List<String> onlineUsers = List.of();
     private volatile String whisperTo;
     private volatile boolean whisperRecipientOffline;
@@ -630,6 +632,7 @@ public final class ChatClient implements WebSocket.Listener {
                     createPassword = "";
                     printSystem("Welcome, " + me + " to #" + currentRoom + " (" + role + "). Type /help for commands.");
                     clearSessionTransientState();
+                    currentTopic = welcome.topic() != null ? welcome.topic() : "";
                     synchronized (recentMessages) {
                         recentMessages.clear();
                         idToShort.clear();
@@ -637,6 +640,9 @@ public final class ChatClient implements WebSocket.Listener {
                         nextShortId = 1;
                     }
                     seenMessageIds.clear();
+                    if (!currentTopic.isBlank()) {
+                        printSystem("Topic: " + currentTopic);
+                    }
                     if (welcome.expiresAt() != null) {
                         printSystem("This room ends at " + welcome.expiresAt() + ".");
                     } else if ("last".equals(welcome.lifetime())) {
@@ -716,6 +722,12 @@ public final class ChatClient implements WebSocket.Listener {
                 }
                 case "invites" -> printInvites(mapper.treeToValue(root, Protocol.InvitesPayload.class).invites());
                 case "invite-revoked" -> printSystem("Invite link revoked.");
+                case "topic" -> {
+                    Protocol.TopicPayload topicPayload = mapper.treeToValue(root, Protocol.TopicPayload.class);
+                    if (topicPayload != null && (topicPayload.room() == null || topicPayload.room().equals(currentRoom))) {
+                        currentTopic = topicPayload.topic() != null ? topicPayload.topic() : "";
+                    }
+                }
                 case "typing" -> handleTyping(mapper.treeToValue(root, Protocol.TypingPayload.class));
                 case "pong", "rooms", "room-seq" -> {
                 }
@@ -1007,6 +1019,7 @@ public final class ChatClient implements WebSocket.Listener {
     private void clearSessionTransientState() {
         lastTypingPrinted.clear();
         onlineUsers = List.of();
+        currentTopic = "";
         synchronized (whisperLock) {
             whisperTo = null;
             whisperRecipientOffline = false;
@@ -1248,6 +1261,24 @@ public final class ChatClient implements WebSocket.Listener {
                 }
             }
             case "/public" -> send(new Protocol.PrivacyRequest("privacy", false, null));
+            case "/topic" -> {
+                int space = line.indexOf(' ');
+                String arg = space > 0 ? line.substring(space + 1).trim() : "";
+                if (arg.isEmpty()) {
+                    printSystem(currentTopic.isBlank()
+                            ? "No topic set for #" + currentRoom + "."
+                            : "Topic for #" + currentRoom + ": " + currentTopic);
+                } else if ("clear".equalsIgnoreCase(arg)) {
+                    send(new Protocol.TopicRequest("topic", ""));
+                } else {
+                    String normalized = Room.normalizeTopic(arg);
+                    if (normalized.length() > Room.MAX_TOPIC) {
+                        System.out.println("Room topics can be at most " + Room.MAX_TOPIC + " characters.");
+                    } else {
+                        send(new Protocol.TopicRequest("topic", normalized));
+                    }
+                }
+            }
             case "/invite" -> send(new Protocol.SimpleRequest("create-invite"));
             case "/invites" -> send(new Protocol.SimpleRequest("list-invites"));
             case "/revokeinvite" -> {

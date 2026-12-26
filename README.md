@@ -74,6 +74,7 @@ java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient localhost 8080 engineer
 - `/join <room> <invite-or-password>` — join a private room using its invite or password
 - `/access <invite-or-password>` — retry a private-room join after entering your username
 - `/private [password]` / `/public` — make the current room private or public (owner only; passwords must be 8–128 characters)
+- `/topic [text|clear]` — view, set, or clear the room topic (owner and moderators may edit)
 - `/invite` — create an invite link for a private room (owner only)
 - `/invites` / `/revokeinvite <token>` — list or revoke invite links (owner only)
 - `/room` — view current room

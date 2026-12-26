@@ -861,4 +861,56 @@ class RoomTest {
         assertNull(history.replySnapshot("pm-1", "carol", "alice"));
         assertFalse(history.isPrivateReplyOutsideConversation("pm-1", "carol", "alice"));
     }
+
+    @Test
+    void roomTopicPermissionsNormalizationAndPrivacySummary() {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Room room = new Room("design", scheduler, null);
+            ChatConnection conn = payload -> {};
+            room.registry().claim("alice", "token-alice-1234", conn);
+            room.registry().claim("bob", "token-bob-123456", conn);
+            room.registry().claim("carol", "token-carol-1234", conn);
+            assertTrue(room.open("alice", "1h"));
+            assertTrue(room.promote("alice", "bob"));
+
+            // Owner and unmuted moderator can manage topic; regular member cannot
+            assertTrue(room.canManageTopic("alice"));
+            assertTrue(room.canManageTopic("bob"));
+            assertFalse(room.canManageTopic("carol"));
+
+            assertFalse(room.setTopic("carol", "Unauthorized"));
+            assertNull(room.topic());
+
+            assertTrue(room.setTopic("alice", "  Sprint\nreview  at 4pm  "));
+            assertEquals("Sprint review  at 4pm", room.topic());
+            assertEquals("Sprint review  at 4pm", room.roomFields().topic());
+            assertEquals("Sprint review  at 4pm", room.roomStatus().topic());
+
+            // Rejects oversized topics
+            assertFalse(room.setTopic("bob", "x".repeat(Room.MAX_TOPIC + 1)));
+            assertEquals("Sprint review  at 4pm", room.topic());
+
+            // Moderator can update and clear; muted moderator cannot
+            assertTrue(room.setTopic("bob", "Updated agenda"));
+            assertEquals("Updated agenda", room.topic());
+            assertTrue(room.setMuted("alice", "bob", true));
+            assertFalse(room.canManageTopic("bob"));
+            assertFalse(room.setTopic("bob", "Should fail"));
+
+            // Private room hides topic in roomStatus() while keeping it in roomFields() for WelcomePayload
+            assertTrue(room.configurePrivacy("alice", true, "secretpass99"));
+            assertEquals("Updated agenda", room.roomFields().topic());
+            assertNull(room.roomStatus().topic());
+
+            // Empty topic clears it; endRoom clears topic as well
+            assertTrue(room.setTopic("alice", "   "));
+            assertNull(room.topic());
+            assertTrue(room.setTopic("alice", "Final note"));
+            room.endRoom(false);
+            assertNull(room.topic());
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
 }

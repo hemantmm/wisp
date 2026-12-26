@@ -22,6 +22,7 @@ import javax.crypto.spec.PBEKeySpec;
 
 public final class Room {
     public static final String DEFAULT_ROOM = "general";
+    static final int MAX_TOPIC = 200;
     static final long DEFAULT_IDLE_EMPTY_MS = TimeUnit.MINUTES.toMillis(15);
     private static final Pattern ROOM_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,30}$");
     private static final int PASSWORD_ITERATIONS = 120_000;
@@ -48,6 +49,7 @@ public final class Room {
     private String lifetime;
     private Instant expiresAt;
     private String creator;
+    private String topic;
     private boolean privateRoom;
     private boolean closed;
     private byte[] passwordSalt;
@@ -249,6 +251,7 @@ public final class Room {
             }
             lifetime = choice;
             creator = displayName;
+            topic = null;
             this.privateRoom = privateRoom;
             if (!privateRoom || password == null || password.isEmpty()) {
                 passwordSalt = null;
@@ -288,6 +291,50 @@ public final class Room {
         synchronized (lock) {
             cancelIdleTaskLocked();
         }
+    }
+
+    public String topic() {
+        synchronized (lock) {
+            return topic;
+        }
+    }
+
+    public boolean canManageTopic(String actor) {
+        synchronized (lock) {
+            return canManageTopicLocked(actor);
+        }
+    }
+
+    static String normalizeTopic(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        return raw.replace('\r', ' ').replace('\n', ' ').trim();
+    }
+
+    public boolean setTopic(String actor, String rawTopic) {
+        String normalized = normalizeTopic(rawTopic);
+        if (normalized.length() > MAX_TOPIC) {
+            return false;
+        }
+        synchronized (lock) {
+            if (!canManageTopicLocked(actor)) {
+                return false;
+            }
+            topic = normalized.isEmpty() ? null : normalized;
+            return true;
+        }
+    }
+
+    private boolean canManageTopicLocked(String actor) {
+        if (closed || lifetime == null || !Username.isValid(actor)) {
+            return false;
+        }
+        if (Username.same(creator, actor)) {
+            return true;
+        }
+        String key = Username.key(actor);
+        return moderators.contains(key) && !mutedUsers.contains(key);
     }
 
     public boolean isPrivate() {
@@ -482,7 +529,8 @@ public final class Room {
                     privateRoom,
                     passwordHash != null,
                     history.publicSequence(),
-                    expiresAt != null ? expiresAt.toString() : null);
+                    expiresAt != null ? expiresAt.toString() : null,
+                    topic);
         }
     }
 
@@ -579,6 +627,7 @@ public final class Room {
         lifetime = null;
         expiresAt = null;
         creator = null;
+        topic = null;
         privateRoom = false;
         passwordSalt = null;
         passwordHash = null;

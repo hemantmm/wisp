@@ -471,4 +471,55 @@ class WebChatServerTest {
             server.stop();
         }
     }
+
+    @Test
+    void roomTopicUpdatesBroadcastToRoomIncludedInWelcomeAndEnforcePermissions() {
+        WebChatServer server = new WebChatServer();
+        try {
+            FakeEndpoint alice = new FakeEndpoint("alice");
+            FakeEndpoint bob = new FakeEndpoint("bob");
+
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"design\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"lifetime\":\"1h\"}");
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"design\",\"username\":\"bob\",\"token\":\"token-bob-123456\"}");
+
+            // Member cannot set topic
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"topic\",\"text\":\"Nope\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("Only the room owner or a moderator can change the room topic.")));
+
+            // Owner sets topic; everyone receives topic payload + system notice
+            alice.sent.clear();
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"topic\",\"text\":\"Agenda: https://example.com\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"topic\"") && s.contains("Agenda: https://example.com")));
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"type\":\"topic\"") && s.contains("Agenda: https://example.com")));
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("alice set the room topic: Agenda: https://example.com")));
+
+            // Promoted moderator can update topic; new joiner receives topic in welcome
+            server.handleMessage(alice.ctx, "{\"type\":\"promote\",\"to\":\"bob\"}");
+            alice.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"topic\",\"text\":\"Standup notes\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"topic\"") && s.contains("Standup notes")));
+
+            FakeEndpoint carol = new FakeEndpoint("carol");
+            server.handleMessage(carol.ctx,
+                    "{\"type\":\"join\",\"room\":\"design\",\"username\":\"carol\",\"token\":\"token-carol-1234\"}");
+            assertTrue(carol.sent.stream().anyMatch(s -> s.contains("\"type\":\"welcome\"") && s.contains("\"topic\":\"Standup notes\"")));
+
+            // Oversized topic is rejected
+            alice.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"topic\",\"text\":\"" + "a".repeat(Room.MAX_TOPIC + 1) + "\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("at most " + Room.MAX_TOPIC + " characters")));
+
+            // Clearing topic broadcasts null/cleared topic and notice
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"topic\",\"text\":\"\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"type\":\"topic\"")));
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("alice cleared the room topic.")));
+        } finally {
+            server.stop();
+        }
+    }
 }

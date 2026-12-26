@@ -90,6 +90,7 @@
           <span id="sidebar-room-name">general</span>
         </div>
         <div class="room-export-controls">
+          <button type="button" id="room-topic-btn" class="text-btn" title="Set or edit room topic" hidden>Set topic</button>
           <button type="button" id="export-chat-btn" class="text-btn" title="Export room transcript as Markdown">Export .md</button>
           <button type="button" id="export-json-btn" class="text-btn" title="Export room transcript as JSON">Export .json</button>
         </div>
@@ -157,6 +158,11 @@
         </button>
       </header>
       <div class="messages-stage">
+        <div id="room-topic-bar" class="room-topic-bar" hidden>
+          <span class="room-topic-label">Topic</span>
+          <span id="room-topic-text" class="room-topic-text"></span>
+          <button type="button" id="edit-topic-btn" class="text-btn room-topic-edit-btn" hidden>Edit</button>
+        </div>
         <div id="message-search-bar" class="message-search-bar" role="search" aria-label="Search and filter room messages" hidden>
           <div class="search-input-wrap">
             <input id="search-input" type="search" autocomplete="off" spellcheck="false" placeholder="Search messages, @user, or links…" aria-label="Search messages in room">

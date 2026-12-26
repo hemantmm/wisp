@@ -77,6 +77,8 @@ public final class Protocol {
 
     record SimpleRequest(String type) {}
 
+    record TopicRequest(String type, String text) {}
+
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record ReplySnapshot(String id, String from, String text) {}
@@ -148,13 +150,14 @@ public final class Protocol {
             @JsonProperty("private") Boolean isPrivate,
             Boolean hasPassword,
             Long messageSeq,
-            String expiresAt) {
+            String expiresAt,
+            String topic) {
         static RoomStatus closed(String room) {
-            return new RoomStatus(room, false, null, null, null, null, null, null);
+            return new RoomStatus(room, false, null, null, null, null, null, null, null);
         }
 
         static RoomStatus privateSummary(String room, boolean hasPassword) {
-            return new RoomStatus(room, true, null, null, Boolean.TRUE, hasPassword, null, null);
+            return new RoomStatus(room, true, null, null, Boolean.TRUE, hasPassword, null, null, null);
         }
     }
 
@@ -192,6 +195,7 @@ public final class Protocol {
             boolean hasPassword,
             long messageSeq,
             String expiresAt,
+            String topic,
             List<String> users,
             Map<String, String> roles,
             List<String> mutedUsers,
@@ -217,6 +221,7 @@ public final class Protocol {
                     Boolean.TRUE.equals(roomStatus.hasPassword()),
                     roomStatus.messageSeq() != null ? roomStatus.messageSeq() : 0L,
                     roomStatus.expiresAt(),
+                    roomStatus.topic(),
                     usersPayload.users(),
                     usersPayload.roles(),
                     usersPayload.mutedUsers(),
@@ -264,6 +269,9 @@ public final class Protocol {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     record InvitesPayload(String type, String room, List<String> invites) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record TopicPayload(String type, String room, String topic, String by) {}
 
     record ErrorResponse(String error) {}
 }

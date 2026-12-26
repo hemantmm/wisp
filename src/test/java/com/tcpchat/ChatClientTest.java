@@ -814,6 +814,59 @@ class ChatClientTest {
         }
     }
 
+    @Test
+    void topicCommandDisplaysUpdatesAndClearsRoomTopic() throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            RecordingWebSocket ws = new RecordingWebSocket();
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null);
+            client.setWebSocketForTest(ws);
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome",
+                    "room", "general",
+                    "username", "alice",
+                    "role", "owner",
+                    "topic", "Welcome agenda",
+                    "users", List.of("alice"))));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("Topic: Welcome agenda"));
+            ws.sent.clear();
+            outBuf.reset();
+
+            // /topic without args prints current topic locally
+            assertFalse(client.handleCommand("/topic"));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("Topic for #general: Welcome agenda"));
+            assertEquals(0, ws.sent.size());
+
+            // /topic <text> sends topic update
+            assertFalse(client.handleCommand("/topic Ship v2 today"));
+            assertEquals(1, ws.sent.size());
+            assertEquals("topic", ws.sent.get(0).get("type"));
+            assertEquals("Ship v2 today", ws.sent.get(0).get("text"));
+
+            // Server topic broadcast updates local topic
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "topic",
+                    "room", "general",
+                    "topic", "Ship v2 today",
+                    "by", "alice")));
+            outBuf.reset();
+            assertFalse(client.handleCommand("/topic"));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("Topic for #general: Ship v2 today"));
+
+            // /topic clear clears topic
+            ws.sent.clear();
+            assertFalse(client.handleCommand("/topic clear"));
+            assertEquals("topic", ws.sent.get(0).get("type"));
+            assertEquals("", ws.sent.get(0).get("text"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
     private static final class ManualWebSocket implements WebSocket {
         private final List<Map<String, Object>> sent = new ArrayList<>();
         private final List<CompletableFuture<WebSocket>> futures = new ArrayList<>();

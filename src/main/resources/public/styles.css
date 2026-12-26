@@ -950,6 +950,44 @@ main {
   flex: 1;
 }
 
+.room-topic-bar {
+  order: -3;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.45rem clamp(0.8rem, 3vw, 1.6rem);
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 88%, var(--bg));
+  font-size: 0.84rem;
+}
+
+.room-topic-label {
+  flex: none;
+  color: var(--accent-2);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.room-topic-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.room-topic-text a {
+  color: var(--accent-2);
+  text-decoration-color: color-mix(in srgb, var(--accent-2) 50%, transparent);
+  text-underline-offset: 0.18em;
+}
+
+.room-topic-edit-btn {
+  flex: none;
+}
+
 .message-search-bar {
   order: -2;
   flex: none;

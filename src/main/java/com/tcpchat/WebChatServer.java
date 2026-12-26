@@ -293,6 +293,9 @@ public final class WebChatServer {
             case "end-room" -> {
                 if (withinRateLimit(ctx, Username.key(username))) endRoomNow(ctx, room, username);
             }
+            case "topic" -> {
+                if (withinRateLimit(ctx, Username.key(username))) updateTopic(ctx, room, username, nonNull(incoming.text()));
+            }
             case "users" -> send(ctx, room.usersPayload());
             case "leave" -> departNow(ctx);
             default -> send(ctx, error("Unknown message type."));
@@ -986,6 +989,29 @@ public final class WebChatServer {
         room.endRoom(true, "This room was ended by " + username + ". Every message is gone.");
         cleanupClosedRoomSessions(room);
         scheduleRoomsBroadcast();
+    }
+
+    private void updateTopic(WsContext ctx, Room room, String username, String rawTopic) {
+        if (!room.canManageTopic(username)) {
+            send(ctx, error(room.isMuted(username)
+                    ? "You are muted in this room."
+                    : "Only the room owner or a moderator can change the room topic."));
+            return;
+        }
+        String normalized = Room.normalizeTopic(rawTopic);
+        if (normalized.length() > Room.MAX_TOPIC) {
+            send(ctx, error("Room topics can be at most " + Room.MAX_TOPIC + " characters."));
+            return;
+        }
+        if (!room.setTopic(username, normalized)) {
+            send(ctx, error("Only the room owner or a moderator can change the room topic."));
+            return;
+        }
+        String current = room.topic();
+        room.registry().broadcast(new Protocol.TopicPayload("topic", room.name(), current, username));
+        room.registry().broadcast(system(current != null
+                ? username + " set the room topic: " + current
+                : username + " cleared the room topic."));
     }
 
     private void revokeInvite(WsContext ctx, Room room, String username, String invite) {

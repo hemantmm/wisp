@@ -2013,3 +2013,79 @@ test("supports /reply, /edit, /delete, /react, /room, and /rooms slash commands 
     env.cleanup();
   }
 });
+
+test("displays room topic with clickable links and supports owner/moderator /topic editing", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "member",
+      topic: "Agenda at https://example.com/agenda",
+      open: true,
+      users: ["alice", "bob"],
+      roles: { alice: "member", bob: "owner" },
+      history: []
+    });
+
+    const topicBar = env.doc.getElementById("room-topic-bar");
+    const topicText = env.doc.getElementById("room-topic-text");
+    const sidebarTopicBtn = env.doc.getElementById("room-topic-btn");
+    const editTopicBtn = env.doc.getElementById("edit-topic-btn");
+
+    assert.equal(topicBar.hidden, false);
+    assert.match(topicText.textContent, /Agenda at https:\/\/example\.com\/agenda/);
+    const link = topicText.querySelector("a");
+    assert.ok(link);
+    assert.equal(link.href, "https://example.com/agenda");
+    assert.equal(sidebarTopicBtn.hidden, true);
+    assert.equal(editTopicBtn.hidden, true);
+
+    // Promoting alice to moderator reveals topic edit controls
+    ws._receive({
+      type: "users",
+      users: ["alice", "bob"],
+      roles: { alice: "moderator", bob: "owner" }
+    });
+    assert.equal(sidebarTopicBtn.hidden, false);
+    assert.equal(editTopicBtn.hidden, false);
+
+    // /topic <text> dispatches topic update and live topic event updates bar
+    const input = env.doc.getElementById("text");
+    const composer = env.doc.getElementById("composer");
+    ws.sent.length = 0;
+    input.value = "/topic Standup at 10am";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [{ type: "topic", text: "Standup at 10am" }]);
+
+    ws._receive({ type: "topic", room: "general", topic: "Standup at 10am", by: "alice" });
+    assert.equal(topicBar.hidden, false);
+    assert.equal(topicText.textContent, "Standup at 10am");
+
+    // Clicking Edit opens modal and submits updated topic
+    editTopicBtn.click();
+    assert.equal(env.doc.getElementById("modal-backdrop").hidden, false);
+    env.doc.getElementById("modal-input").value = "New rules";
+    env.doc.getElementById("modal-form").requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent[ws.sent.length - 1], { type: "topic", text: "New rules" });
+
+    // /topic clear clears topic and hides bar on broadcast
+    input.value = "/topic clear";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent[ws.sent.length - 1], { type: "topic", text: "" });
+    ws._receive({ type: "topic", room: "general", topic: null, by: "alice" });
+    assert.equal(topicBar.hidden, true);
+  } finally {
+    env.cleanup();
+  }
+});
