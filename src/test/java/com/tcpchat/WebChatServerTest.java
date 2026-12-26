@@ -769,4 +769,93 @@ class WebChatServerTest {
             server.stop();
         }
     }
+
+    @Test
+    void pollsAndVotesBroadcastUpdatesEnforceModerationAndSyncPins() throws Exception {
+        AtomicLong now = new AtomicLong(1_000L);
+        WebChatServer server = new WebChatServer(new MessageGuard(now::get), new LinkPreviews());
+        try {
+            FakeEndpoint alice = new FakeEndpoint("alice");
+            FakeEndpoint bob = new FakeEndpoint("bob");
+            FakeEndpoint carol = new FakeEndpoint("carol");
+
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"lifetime\":\"1h\"}");
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"bob\",\"token\":\"token-bob-123456\"}");
+            server.handleMessage(carol.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"carol\",\"token\":\"token-carol-1234\"}");
+
+            // Invalid poll (< 2 options) fails with helpful error
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"poll\",\"question\":\"Solo?\",\"options\":[\"Only\"]}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"type\":\"error\"")));
+
+            // Owner creates poll -> broadcast as chat message with poll options
+            alice.sent.clear();
+            bob.sent.clear();
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"poll\",\"question\":\"Best lunch?\",\"options\":[\"Tacos\",\"Sushi\"]}");
+            String pollMsgJson = bob.sent.stream()
+                    .filter(s -> s.contains("\"type\":\"chat\"") && s.contains("\"Best lunch?\""))
+                    .findFirst().orElseThrow();
+            String pollId = MAPPER.readTree(pollMsgJson).get("id").asText();
+            assertEquals("Tacos", MAPPER.readTree(pollMsgJson).get("poll").get("options").get(0).get("text").asText());
+
+            // Bob & Carol vote; Bob switches option -> emits "update" broadcast like reactions
+            alice.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"vote\",\"id\":\"" + pollId + "\",\"option\":0}");
+            server.handleMessage(carol.ctx, "{\"type\":\"vote\",\"id\":\"" + pollId + "\",\"option\":0}");
+            server.handleMessage(bob.ctx, "{\"type\":\"vote\",\"id\":\"" + pollId + "\",\"option\":1}");
+
+            String lastUpdate = alice.sent.stream()
+                    .filter(s -> s.contains("\"type\":\"update\"") && s.contains(pollId))
+                    .reduce((first, second) -> second).orElseThrow();
+            var updatePoll = MAPPER.readTree(lastUpdate).get("poll");
+            assertEquals(1, updatePoll.get("options").get(0).get("votes").size());
+            assertEquals("carol", updatePoll.get("options").get(0).get("votes").get(0).asText());
+            assertEquals(1, updatePoll.get("options").get(1).get("votes").size());
+            assertEquals("bob", updatePoll.get("options").get(1).get("votes").get(0).asText());
+
+            // Pinning the poll causes vote updates to broadcast updated pins too
+            server.handleMessage(alice.ctx, "{\"type\":\"pin\",\"id\":\"" + pollId + "\"}");
+            carol.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"vote\",\"id\":\"" + pollId + "\",\"option\":1}");
+            assertTrue(carol.sent.stream().anyMatch(s -> s.contains("\"type\":\"pins\"") && s.contains("\"alice\"")));
+
+            // Locking room blocks member voting & poll creation, while owner still votes
+            server.handleMessage(alice.ctx, "{\"type\":\"lock\"}");
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"vote\",\"id\":\"" + pollId + "\",\"option\":0}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("This room is locked.")));
+
+            bob.sent.clear();
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"poll\",\"question\":\"Blocked poll?\",\"options\":[\"A\",\"B\"]}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("This room is locked.")));
+
+            alice.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"vote\",\"id\":\"" + pollId + "\",\"option\":0}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"update\"") && s.contains(pollId)));
+
+            // Unlock + mute + slow mode also apply cleanly to votes and poll creation
+            now.addAndGet(5_001L);
+            server.handleMessage(alice.ctx, "{\"type\":\"unlock\"}");
+            server.handleMessage(alice.ctx, "{\"type\":\"mute\",\"to\":\"bob\"}");
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"vote\",\"id\":\"" + pollId + "\",\"option\":0}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("You are muted in this room.")));
+
+            server.handleMessage(alice.ctx, "{\"type\":\"unmute\",\"to\":\"bob\"}");
+            server.handleMessage(alice.ctx, "{\"type\":\"slow\",\"seconds\":20}");
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"poll\",\"question\":\"First poll?\",\"options\":[\"A\",\"B\"]}");
+            bob.sent.clear();
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"poll\",\"question\":\"Too soon?\",\"options\":[\"C\",\"D\"]}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("Slow mode is enabled.")));
+        } finally {
+            server.stop();
+        }
+    }
 }

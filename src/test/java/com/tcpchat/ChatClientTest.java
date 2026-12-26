@@ -999,6 +999,86 @@ class ChatClientTest {
         }
     }
 
+    @Test
+    void pollAndVoteCommandsCreatePollsRenderNumberedOptionsAndHandleUpdates() throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            RecordingWebSocket ws = new RecordingWebSocket();
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null);
+            client.setWebSocketForTest(ws);
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome",
+                    "room", "general",
+                    "username", "alice",
+                    "role", "member",
+                    "users", List.of("alice", "bob"))));
+            ws.sent.clear();
+            outBuf.reset();
+
+            // /poll parses quoted question + options and rejects incomplete usage
+            assertFalse(client.handleCommand("/poll \"Solo?\" \"Only one\""));
+            assertTrue(ws.sent.isEmpty());
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("Usage: /poll"));
+            outBuf.reset();
+
+            assertFalse(client.handleCommand("/poll \"Lunch spot?\" \"Tacos\" \"Sushi\""));
+            assertEquals(1, ws.sent.size());
+            assertEquals("poll", ws.sent.get(0).get("type"));
+            assertEquals("Lunch spot?", ws.sent.get(0).get("question"));
+            assertEquals(List.of("Tacos", "Sushi"), ws.sent.get(0).get("options"));
+
+            // Receiving poll broadcast renders numbered options + /vote #num hint
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "chat",
+                    "id", "poll-1",
+                    "from", "alice",
+                    "text", "Lunch spot?",
+                    "poll", Map.of(
+                            "question", "Lunch spot?",
+                            "options", List.of(
+                                    Map.of("text", "Tacos", "votes", List.of()),
+                                    Map.of("text", "Sushi", "votes", List.of()))))));
+            String pollOut = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(pollOut.contains("1. Tacos"));
+            assertTrue(pollOut.contains("2. Sushi"));
+            assertTrue(pollOut.contains("Vote with: /vote #1 <1-2>"));
+
+            // Out-of-range vote option is rejected locally; valid /vote #1 2 maps to 0-based index 1
+            ws.sent.clear();
+            assertFalse(client.handleCommand("/vote #1 5"));
+            assertTrue(ws.sent.isEmpty());
+            assertFalse(client.handleCommand("/vote #1 2"));
+            assertEquals(1, ws.sent.size());
+            assertEquals("vote", ws.sent.get(0).get("type"));
+            assertEquals("poll-1", ws.sent.get(0).get("id"));
+            assertEquals(1, ((Number) ws.sent.get(0).get("option")).intValue());
+
+            // Update broadcast re-renders numbered vote counts cleanly without "Reactions: none"
+            outBuf.reset();
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "update",
+                    "messageType", "chat",
+                    "room", "general",
+                    "id", "poll-1",
+                    "from", "alice",
+                    "text", "Lunch spot?",
+                    "poll", Map.of(
+                            "question", "Lunch spot?",
+                            "options", List.of(
+                                    Map.of("text", "Tacos", "votes", List.of()),
+                                    Map.of("text", "Sushi", "votes", List.of("alice")))))));
+            String updateOut = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(updateOut.contains("2. Sushi — 1 vote (100%) (you) [alice]"));
+            assertFalse(updateOut.contains("Reactions: none"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
     private static final class ManualWebSocket implements WebSocket {
         private final List<Map<String, Object>> sent = new ArrayList<>();
         private final List<CompletableFuture<WebSocket>> futures = new ArrayList<>();

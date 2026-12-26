@@ -5,11 +5,18 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 final class RoomHistory {
     static final int MAX_PINS = 5;
+    static final int MIN_POLL_OPTIONS = 2;
+    static final int MAX_POLL_OPTIONS = 6;
+    static final int MAX_POLL_QUESTION = 200;
+    static final int MAX_POLL_OPTION = 80;
 
     enum PinStatus {
         PINNED,
@@ -38,6 +45,31 @@ final class RoomHistory {
         private boolean deleted;
         private Map<String, List<String>> reactions;
         private List<String> seen;
+        private PollState poll;
+
+        private static final class PollState {
+            private final String question;
+            private final List<String> optionLabels;
+            private final List<List<String>> votesByOption;
+
+            private PollState(Protocol.PollData poll) {
+                this.question = poll.question();
+                this.optionLabels = new ArrayList<>(poll.options().size());
+                this.votesByOption = new ArrayList<>(poll.options().size());
+                for (Protocol.PollOption option : poll.options()) {
+                    optionLabels.add(option.text());
+                    votesByOption.add(option.votes() != null ? new ArrayList<>(option.votes()) : new ArrayList<>());
+                }
+            }
+
+            private Protocol.PollData toData() {
+                List<Protocol.PollOption> options = new ArrayList<>(optionLabels.size());
+                for (int i = 0; i < optionLabels.size(); i++) {
+                    options.add(new Protocol.PollOption(optionLabels.get(i), List.copyOf(votesByOption.get(i))));
+                }
+                return new Protocol.PollData(question, List.copyOf(options));
+            }
+        }
 
         private Entry(Protocol.MessagePayload payload, String fromId, String toId) {
             this.type = payload.type();
@@ -64,6 +96,9 @@ final class RoomHistory {
             }
             if (payload.seen() != null && !payload.seen().isEmpty()) {
                 this.seen = new ArrayList<>(payload.seen());
+            }
+            if (payload.poll() != null) {
+                this.poll = new PollState(payload.poll());
             }
         }
 
@@ -92,7 +127,8 @@ final class RoomHistory {
                     edited ? Boolean.TRUE : null,
                     deleted ? Boolean.TRUE : null,
                     reactionsSnapshot,
-                    seenSnapshot);
+                    seenSnapshot,
+                    poll != null ? poll.toData() : null);
         }
     }
 
@@ -208,7 +244,7 @@ final class RoomHistory {
     synchronized Protocol.MessagePayload edit(
             String id, String participantId, String username, String text, Protocol.LinkPreview preview) {
         Entry message = owned(id, participantId, username);
-        if (message == null) {
+        if (message == null || message.poll != null) {
             return null;
         }
         message.text = text;
@@ -267,6 +303,7 @@ final class RoomHistory {
         message.text = "";
         message.preview = null;
         message.reactions = null;
+        message.poll = null;
         pinnedMessages.remove(message.id);
         return message.toPayload();
     }
@@ -336,6 +373,125 @@ final class RoomHistory {
         }
         if (message.reactions.isEmpty()) {
             message.reactions = null;
+        }
+        Protocol.MessagePayload payload = message.toPayload();
+        syncPinned(id, payload);
+        return payload;
+    }
+
+    static Protocol.PollData normalizePoll(String rawQuestion, List<String> rawOptions) {
+        String question = rawQuestion == null ? "" : rawQuestion.replace('\r', ' ').replace('\n', ' ').trim();
+        if (question.isEmpty() || question.length() > MAX_POLL_QUESTION || rawOptions == null) {
+            return null;
+        }
+        List<Protocol.PollOption> options = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        for (String rawOption : rawOptions) {
+            if (rawOption == null) {
+                return null;
+            }
+            String option = rawOption.replace('\r', ' ').replace('\n', ' ').trim();
+            if (option.isEmpty() || option.length() > MAX_POLL_OPTION || !seen.add(option.toLowerCase(Locale.ROOT))) {
+                return null;
+            }
+            options.add(new Protocol.PollOption(option, List.of()));
+        }
+        if (options.size() < MIN_POLL_OPTIONS || options.size() > MAX_POLL_OPTIONS) {
+            return null;
+        }
+        return new Protocol.PollData(question, List.copyOf(options));
+    }
+
+    static Protocol.PollData parsePollInput(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmedRaw = raw.trim();
+        List<String> tokens;
+        if (!trimmedRaw.startsWith("\"") && !trimmedRaw.startsWith("'") && trimmedRaw.contains("|")) {
+            tokens = splitPipeTokens(trimmedRaw);
+        } else {
+            tokens = parsePollTokens(trimmedRaw);
+            if (tokens.size() < 1 + MIN_POLL_OPTIONS && trimmedRaw.contains("|")) {
+                tokens = splitPipeTokens(trimmedRaw);
+            }
+        }
+        if (tokens.size() < 1 + MIN_POLL_OPTIONS) {
+            return null;
+        }
+        return normalizePoll(tokens.get(0), tokens.subList(1, tokens.size()));
+    }
+
+    private static List<String> splitPipeTokens(String raw) {
+        List<String> parts = new ArrayList<>();
+        for (String segment : raw.split("\\|")) {
+            String trimmed = segment.trim();
+            if (!trimmed.isEmpty()) {
+                parts.add(trimmed);
+            }
+        }
+        return parts;
+    }
+
+    private static List<String> parsePollTokens(String raw) {
+        List<String> tokens = new ArrayList<>();
+        int i = 0;
+        int len = raw.length();
+        while (i < len) {
+            while (i < len && Character.isWhitespace(raw.charAt(i))) {
+                i++;
+            }
+            if (i >= len) {
+                break;
+            }
+            char first = raw.charAt(i);
+            StringBuilder current = new StringBuilder();
+            if (first == '"' || first == '\'') {
+                char quote = first;
+                i++;
+                while (i < len) {
+                    char ch = raw.charAt(i++);
+                    if (ch == '\\' && i < len) {
+                        current.append(raw.charAt(i++));
+                    } else if (ch == quote) {
+                        break;
+                    } else {
+                        current.append(ch);
+                    }
+                }
+            } else {
+                while (i < len && !Character.isWhitespace(raw.charAt(i))) {
+                    current.append(raw.charAt(i++));
+                }
+            }
+            String token = current.toString().trim();
+            if (!token.isEmpty()) {
+                tokens.add(token);
+            }
+        }
+        return tokens;
+    }
+
+    synchronized Protocol.MessagePayload vote(String id, String username, int optionIndex) {
+        return vote(id, null, username, optionIndex);
+    }
+
+    synchronized Protocol.MessagePayload vote(String id, String participantId, String username, int optionIndex) {
+        Entry message = messages.get(id);
+        if (message == null || !visible(message, participantId, username)
+                || message.deleted || message.poll == null || !Username.isValid(username)) {
+            return null;
+        }
+        List<List<String>> votes = message.poll.votesByOption;
+        if (optionIndex < 0 || optionIndex >= votes.size()) {
+            return null;
+        }
+        boolean alreadyVotedThis = votes.get(optionIndex).stream().anyMatch(name -> Username.same(name, username));
+        for (List<String> optionVotes : votes) {
+            optionVotes.removeIf(name -> Username.same(name, username));
+        }
+        if (!alreadyVotedThis) {
+            votes.get(optionIndex).add(username);
         }
         Protocol.MessagePayload payload = message.toPayload();
         syncPinned(id, payload);

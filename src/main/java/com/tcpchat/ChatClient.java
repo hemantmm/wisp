@@ -88,6 +88,8 @@ public final class ChatClient implements WebSocket.Listener {
               /edit <id> <text>    edit one of your messages
               /delete <id>         delete your message or one you moderate
               /react <id> <emoji>  toggle a reaction
+              /poll "Q?" "A" "B"   create a live poll (2–6 options)
+              /vote <id> <option>  vote or change vote on a poll
               /kick <user>         remove a user from the room
               /ban <user>          ban a user's account, device, and IP
               /unban <user>        unban a user (owner/mod)
@@ -856,9 +858,12 @@ public final class ChatClient implements WebSocket.Listener {
             label = "[" + colorUsername(from) + styledRole + "] ";
         }
         boolean deleted = Boolean.TRUE.equals(data.deleted());
+        boolean isPoll = !deleted && data.poll() != null;
         String text = deleted
                 ? colorize(ANSI_DIM, "This message was deleted")
-                : (data.text() != null ? data.text() : "");
+                : (isPoll
+                ? colorize(ANSI_SYSTEM, "Poll: ") + (data.poll().question() != null ? data.poll().question() : "")
+                : (data.text() != null ? data.text() : ""));
         int shortNum = shortIdFor(id);
         String messageId = shortNum > 0 ? colorize(ANSI_DIM, "[#" + shortNum + "] ") : "";
         String edited = Boolean.TRUE.equals(data.edited()) && !deleted
@@ -872,13 +877,43 @@ public final class ChatClient implements WebSocket.Listener {
                     + colorize(ANSI_DIM, ": " + data.reply().text()));
         }
         if (!deleted) {
+            if (isPoll) {
+                printPoll(data.poll(), shortNum > 0 ? "#" + shortNum : id);
+            }
             printPreview(data.preview());
             boolean hasReactions = printReactions(data.reactions());
-            if (!prefix.isEmpty() && !hasReactions) {
+            if (!prefix.isEmpty() && !hasReactions && !isPoll) {
                 System.out.println(colorize(ANSI_DIM, "  Reactions: none"));
             }
         }
         printSeen(data.seen(), from);
+    }
+
+    private void printPoll(Protocol.PollData poll, String ref) {
+        if (poll == null || poll.options() == null || poll.options().isEmpty()) {
+            return;
+        }
+        int totalVotes = 0;
+        for (Protocol.PollOption option : poll.options()) {
+            if (option.votes() != null) {
+                totalVotes += option.votes().size();
+            }
+        }
+        List<Protocol.PollOption> options = poll.options();
+        for (int i = 0; i < options.size(); i++) {
+            Protocol.PollOption option = options.get(i);
+            List<String> votes = option.votes() != null ? option.votes() : List.of();
+            int pct = totalVotes > 0 ? Math.round((votes.size() * 100.0f) / totalVotes) : 0;
+            boolean mine = votes.stream().anyMatch(name -> Username.same(name, me));
+            String countWord = votes.size() == 1 ? "vote" : "votes";
+            String selfTag = mine ? " (you)" : "";
+            String voters = votes.isEmpty() ? "" : " [" + String.join(", ", votes) + "]";
+            System.out.println("  " + (i + 1) + ". " + option.text()
+                    + " — " + votes.size() + " " + countWord + " (" + pct + "%)" + selfTag + voters);
+        }
+        if (ref != null && !ref.isBlank()) {
+            System.out.println(colorize(ANSI_DIM, "  Vote with: /vote " + ref + " <1-" + options.size() + ">"));
+        }
     }
 
     private void printPreview(Protocol.LinkPreview preview) {
@@ -1048,7 +1083,8 @@ public final class ChatClient implements WebSocket.Listener {
                 || !Objects.equals(Boolean.TRUE.equals(previous.deleted()), Boolean.TRUE.equals(data.deleted()))
                 || !Objects.equals(Boolean.TRUE.equals(previous.edited()), Boolean.TRUE.equals(data.edited()))
                 || !Objects.equals(previous.reactions(), data.reactions())
-                || !Objects.equals(previous.preview(), data.preview());
+                || !Objects.equals(previous.preview(), data.preview())
+                || !Objects.equals(previous.poll(), data.poll());
     }
 
     private void applySeen(Protocol.SeenPayload data) {
@@ -1421,6 +1457,42 @@ public final class ChatClient implements WebSocket.Listener {
                     send(new Protocol.ReactRequest("react", resolveMessageId(parts[1]), parts[2]));
                 }
             }
+            case "/poll" -> {
+                int space = line.indexOf(' ');
+                String arg = space > 0 ? line.substring(space + 1).trim() : "";
+                Protocol.PollData poll = RoomHistory.parsePollInput(arg);
+                if (poll == null) {
+                    System.out.println("Usage: /poll \"Question?\" \"Option A\" \"Option B\" (2–6 options)");
+                } else {
+                    List<String> optionTexts = new ArrayList<>(poll.options().size());
+                    for (Protocol.PollOption opt : poll.options()) {
+                        optionTexts.add(opt.text());
+                    }
+                    send(new Protocol.PollRequest("poll", poll.question(), optionTexts));
+                }
+            }
+            case "/vote" -> {
+                if (parts.length < 3 || parts[1].isBlank() || parts[2].isBlank()) {
+                    System.out.println("Usage: /vote <#num|id> <option>");
+                } else {
+                    String targetId = resolveMessageId(parts[1]);
+                    Protocol.MessagePayload targetMsg;
+                    synchronized (recentMessages) {
+                        targetMsg = recentMessages.get(targetId);
+                    }
+                    int optionNum = parsePositiveInt(parts[2]);
+                    if (targetMsg != null && (Boolean.TRUE.equals(targetMsg.deleted()) || targetMsg.poll() == null)) {
+                        System.out.println("That message is not an active poll.");
+                    } else if (optionNum < 1 || (targetMsg != null && optionNum > targetMsg.poll().options().size())) {
+                        String range = targetMsg != null
+                                ? "1-" + targetMsg.poll().options().size()
+                                : "1-" + RoomHistory.MAX_POLL_OPTIONS;
+                        System.out.println("Choose a poll option number (" + range + ").");
+                    } else {
+                        send(new Protocol.VoteRequest("vote", targetId, optionNum - 1));
+                    }
+                }
+            }
             case "/pin" -> {
                 if (parts.length < 2 || parts[1].isBlank()) {
                     System.out.println("Usage: /pin <#num|id>");
@@ -1722,6 +1794,20 @@ public final class ChatClient implements WebSocket.Listener {
             }
             if (deleted) {
                 out.append("_[This message was deleted]_\n");
+            } else if (data.poll() != null) {
+                out.append("**Poll:** ").append(data.poll().question() != null ? data.poll().question() : "").append('\n');
+                if (data.poll().options() != null) {
+                    int idx = 1;
+                    for (Protocol.PollOption option : data.poll().options()) {
+                        List<String> voters = option.votes() != null ? option.votes() : List.of();
+                        String voterNote = voters.isEmpty() ? "" : " [" + String.join(", ", voters) + "]";
+                        out.append("\n- ").append(idx++).append(". ").append(option.text())
+                                .append(" — ").append(voters.size())
+                                .append(voters.size() == 1 ? " vote" : " votes")
+                                .append(voterNote);
+                    }
+                    out.append('\n');
+                }
             } else {
                 out.append(data.text() != null ? data.text() : "").append('\n');
             }
@@ -1763,6 +1849,9 @@ public final class ChatClient implements WebSocket.Listener {
             item.put("preview", data.preview());
             item.put("reactions", data.reactions());
             item.put("seen", data.seen());
+            if (!Boolean.TRUE.equals(data.deleted()) && data.poll() != null) {
+                item.put("poll", data.poll());
+            }
             normalized.add(item);
         }
         Map<String, Object> payload = new LinkedHashMap<>();
@@ -2008,6 +2097,17 @@ public final class ChatClient implements WebSocket.Listener {
         }
         for (String invite : invites) {
             System.out.println(inviteUrl(invite));
+        }
+    }
+
+    private static int parsePositiveInt(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            return -1;
         }
     }
 

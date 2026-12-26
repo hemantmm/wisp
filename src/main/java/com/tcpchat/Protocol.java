@@ -29,7 +29,10 @@ public final class Protocol {
             String emoji,
             List<String> ids,
             Boolean resume,
-            Integer seconds) {}
+            Integer seconds,
+            String question,
+            List<String> options,
+            Integer option) {}
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     record JoinRequest(
@@ -67,6 +70,10 @@ public final class Protocol {
 
     record ReactRequest(String type, String id, String emoji) {}
 
+    record PollRequest(String type, String question, List<String> options) {}
+
+    record VoteRequest(String type, String id, int option) {}
+
     record ModerationRequest(String type, String to) {}
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -92,6 +99,14 @@ public final class Protocol {
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
+    public record PollOption(String text, List<String> votes) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record PollData(String question, List<PollOption> options) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record MessagePayload(
             String type,
             String messageType,
@@ -107,17 +122,44 @@ public final class Protocol {
             Boolean edited,
             Boolean deleted,
             Map<String, List<String>> reactions,
-            List<String> seen) {
+            List<String> seen,
+            PollData poll) {
+        public MessagePayload(
+                String type,
+                String messageType,
+                String room,
+                String id,
+                String from,
+                String fromRole,
+                String to,
+                String text,
+                String time,
+                ReplySnapshot reply,
+                LinkPreview preview,
+                Boolean edited,
+                Boolean deleted,
+                Map<String, List<String>> reactions,
+                List<String> seen) {
+            this(type, messageType, room, id, from, fromRole, to, text, time,
+                    reply, preview, edited, deleted, reactions, seen, null);
+        }
+
         static MessagePayload chat(String room, String id, String from, String fromRole, String text,
                                    String time, ReplySnapshot reply, LinkPreview preview) {
             return new MessagePayload("chat", null, room, id, from, fromRole, null,
-                    text, time, reply, preview, null, null, null, null);
+                    text, time, reply, preview, null, null, null, null, null);
         }
 
         static MessagePayload pm(String room, String id, String from, String fromRole, String to, String text,
                                  String time, ReplySnapshot reply, LinkPreview preview) {
             return new MessagePayload("pm", null, room, id, from, fromRole, to,
-                    text, time, reply, preview, null, null, null, null);
+                    text, time, reply, preview, null, null, null, null, null);
+        }
+
+        static MessagePayload poll(String room, String id, String from, String fromRole,
+                                   PollData poll, String time) {
+            return new MessagePayload("chat", null, room, id, from, fromRole, null,
+                    poll.question(), time, null, null, null, null, null, null, poll);
         }
 
         String effectiveType() {
@@ -129,17 +171,17 @@ public final class Protocol {
                 return this;
             }
             return new MessagePayload(messageType, messageType, room, id, from, fromRole, to,
-                    text, time, reply, preview, edited, deleted, reactions, seen);
+                    text, time, reply, preview, edited, deleted, reactions, seen, poll);
         }
 
         MessagePayload asUpdate(String roomName) {
             return new MessagePayload("update", type, roomName, id, from, fromRole, to,
-                    text, time, reply, preview, edited, deleted, reactions, seen);
+                    text, time, reply, preview, edited, deleted, reactions, seen, poll);
         }
 
         MessagePayload withSeen(List<String> updatedSeen) {
             return new MessagePayload(type, messageType, room, id, from, fromRole, to,
-                    text, time, reply, preview, edited, deleted, reactions, updatedSeen);
+                    text, time, reply, preview, edited, deleted, reactions, updatedSeen, poll);
         }
     }
 

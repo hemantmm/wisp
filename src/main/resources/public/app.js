@@ -132,6 +132,10 @@ const ROOM_PATTERN = /^[A-Za-z0-9_-]{1,30}$/;
 const MAX_TEXT = 2000;
 const MAX_TOPIC = 200;
 const MAX_SLOW_MODE_SECONDS = 300;
+const MIN_POLL_OPTIONS = 2;
+const MAX_POLL_OPTIONS = 6;
+const MAX_POLL_QUESTION = 200;
+const MAX_POLL_OPTION = 80;
 const MAX_RENDERED_MESSAGES = 400; // Matches RoomHistory limit (200 public + 200 private)
 let maxRenderedMessages = MAX_RENDERED_MESSAGES;
 const REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
@@ -1382,6 +1386,7 @@ function renderMessage(data) {
   item.classList.toggle("pm", kind === "pm");
   item.classList.toggle("mentioned", isMention);
   item.classList.toggle("pinned", !data.deleted && isMessagePinned(data.id));
+  item.classList.toggle("poll-message", Boolean(!data.deleted && data.poll));
   item.classList.toggle("edited", Boolean(data.edited && !data.deleted));
   item.dataset.from = data.from || "";
   item.dataset.kind = kind;
@@ -1483,6 +1488,23 @@ function renderMessage(data) {
     item.dataset.previewKey = previewKey;
   }
 
+  const pollKey = !data.deleted && data.poll ? JSON.stringify(data.poll) : "";
+  let pollEl = item.querySelector(":scope > .poll-card");
+  if (data.deleted || !data.poll) {
+    if (pollEl) pollEl.remove();
+    pollEl = null;
+    delete item.dataset.pollKey;
+  } else if (item.dataset.pollKey !== pollKey) {
+    const nextPoll = pollCard(data);
+    if (pollEl) {
+      pollEl.replaceWith(nextPoll);
+    } else {
+      (previewEl || body).insertAdjacentElement("afterend", nextPoll);
+    }
+    pollEl = nextPoll;
+    item.dataset.pollKey = pollKey;
+  }
+
   const reactionsKey = !data.deleted ? JSON.stringify(data.reactions || {}) : "";
   let reactionsEl = item.querySelector(":scope > .reactions");
   if (data.deleted) {
@@ -1495,7 +1517,7 @@ function renderMessage(data) {
       if (reactionsEl) {
         reactionsEl.replaceWith(nextReactions);
       } else {
-        (previewEl || body).insertAdjacentElement("afterend", nextReactions);
+        (pollEl || previewEl || body).insertAdjacentElement("afterend", nextReactions);
       }
       reactionsEl = nextReactions;
     } else if (reactionsEl) {
@@ -1510,7 +1532,7 @@ function renderMessage(data) {
   if (!time) {
     time = document.createElement("time");
     time.className = "time";
-    (reactionsEl || previewEl || body).insertAdjacentElement("afterend", time);
+    (reactionsEl || pollEl || previewEl || body).insertAdjacentElement("afterend", time);
   }
   const isoTime = data.time || new Date().toISOString();
   if (time.dateTime !== isoTime) time.dateTime = isoTime;
@@ -1735,6 +1757,114 @@ function previewCard(preview) {
   return card;
 }
 
+function parsePollInput(raw) {
+  const input = String(raw || "").trim();
+  if (!input) return null;
+  const splitPipe = () => input.split("|").map((s) => s.trim()).filter(Boolean);
+  let tokens;
+  if (!input.startsWith('"') && !input.startsWith("'") && input.includes("|")) {
+    tokens = splitPipe();
+  } else {
+    tokens = [];
+    let i = 0;
+    while (i < input.length) {
+      while (i < input.length && /\s/.test(input[i])) i += 1;
+      if (i >= input.length) break;
+      const first = input[i];
+      let current = "";
+      if (first === '"' || first === "'") {
+        i += 1;
+        while (i < input.length) {
+          const ch = input[i++];
+          if (ch === "\\" && i < input.length) {
+            current += input[i++];
+          } else if (ch === first) {
+            break;
+          } else {
+            current += ch;
+          }
+        }
+      } else {
+        while (i < input.length && !/\s/.test(input[i])) {
+          current += input[i++];
+        }
+      }
+      const cleaned = current.trim();
+      if (cleaned) tokens.push(cleaned);
+    }
+    if (tokens.length < 1 + MIN_POLL_OPTIONS && input.includes("|")) {
+      tokens = splitPipe();
+    }
+  }
+  if (tokens.length < 1 + MIN_POLL_OPTIONS) return null;
+  const question = tokens[0].replace(/[\r\n]+/g, " ").trim();
+  if (!question || question.length > MAX_POLL_QUESTION) return null;
+  const options = [];
+  const seen = new Set();
+  for (const rawOpt of tokens.slice(1)) {
+    const opt = rawOpt.replace(/[\r\n]+/g, " ").trim();
+    if (!opt || opt.length > MAX_POLL_OPTION || seen.has(opt.toLowerCase())) return null;
+    seen.add(opt.toLowerCase());
+    options.push(opt);
+  }
+  if (options.length < MIN_POLL_OPTIONS || options.length > MAX_POLL_OPTIONS) return null;
+  return { question, options };
+}
+
+function pollCard(data) {
+  const poll = data.poll || {};
+  const options = Array.isArray(poll.options) ? poll.options : [];
+  const totalVotes = options.reduce((sum, opt) => sum + (Array.isArray(opt.votes) ? opt.votes.length : 0), 0);
+
+  const card = document.createElement("div");
+  card.className = "poll-card";
+  card.setAttribute("role", "group");
+  card.setAttribute("aria-label", `Poll: ${poll.question || data.text || ""}`);
+
+  const list = document.createElement("div");
+  list.className = "poll-options";
+  options.forEach((opt, idx) => {
+    const votes = Array.isArray(opt.votes) ? opt.votes : [];
+    const count = votes.length;
+    const pct = totalVotes > 0 ? Math.round((count * 100) / totalVotes) : 0;
+    const mine = votes.some((name) => sameName(name, me));
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "poll-option";
+    button.classList.toggle("voted", mine);
+    button.setAttribute("aria-pressed", String(mine));
+    button.title = votes.length ? votes.join(", ") : "Click to vote";
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      send({ type: "vote", id: data.id, option: idx });
+    });
+
+    const fill = document.createElement("span");
+    fill.className = "poll-fill";
+    fill.style.width = `${pct}%`;
+
+    const row = document.createElement("span");
+    row.className = "poll-option-row";
+    const label = document.createElement("span");
+    label.className = "poll-option-label";
+    label.textContent = `${idx + 1}. ${opt.text}`;
+    const meta = document.createElement("span");
+    meta.className = "poll-option-meta";
+    meta.textContent = `${count} (${pct}%)`;
+
+    row.append(label, meta);
+    button.append(fill, row);
+    list.append(button);
+  });
+
+  const footer = document.createElement("div");
+  footer.className = "poll-footer";
+  footer.textContent = `${totalVotes} ${totalVotes === 1 ? "vote" : "votes"} · Click an option to vote`;
+  card.append(list, footer);
+  return card;
+}
+
 function reactionRow(data) {
   const reactions = data.reactions || {};
   const ordered = [
@@ -1912,15 +2042,18 @@ function messageToolbar(data, item, shortId = null) {
   bar.append(copy);
 
   if (sameName(data.from, me)) {
-    const edit = document.createElement("button");
-    edit.type = "button";
-    edit.className = "toolbar-btn";
-    edit.textContent = "Edit";
-    edit.addEventListener("click", (event) => {
-      event.stopPropagation();
-      closeMessageToolbars();
-      startEdit(item._msgData || data);
-    });
+    if (!data.poll) {
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "toolbar-btn";
+      edit.textContent = "Edit";
+      edit.addEventListener("click", (event) => {
+        event.stopPropagation();
+        closeMessageToolbars();
+        startEdit(item._msgData || data);
+      });
+      bar.append(edit);
+    }
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "toolbar-btn danger";
@@ -1934,7 +2067,7 @@ function messageToolbar(data, item, shortId = null) {
       }
       send({ type: "delete", id: data.id });
     });
-    bar.append(edit, remove);
+    bar.append(remove);
   }
   return bar;
 }
@@ -3240,6 +3373,8 @@ const SLASH_COMMANDS = [
   { name: "/edit", usage: "/edit <#num|id> [text]", desc: "Edit your message", roles: ["owner", "moderator", "member"] },
   { name: "/delete", usage: "/delete <#num|id>", desc: "Delete a message", roles: ["owner", "moderator", "member"] },
   { name: "/react", usage: "/react <#num|id> <emoji>", desc: "Toggle a reaction", roles: ["owner", "moderator", "member"] },
+  { name: "/poll", usage: "/poll \"Q?\" \"A\" \"B\"", desc: "Create a live poll", roles: ["owner", "moderator", "member"] },
+  { name: "/vote", usage: "/vote <#num|id> <option>", desc: "Vote in a live poll", roles: ["owner", "moderator", "member"] },
   { name: "/join", usage: "/join <room> [access]", desc: "Switch or create room", roles: ["owner", "moderator", "member"] },
   { name: "/room", usage: "/room", desc: "Show current room", roles: ["owner", "moderator", "member"] },
   { name: "/rooms", usage: "/rooms", desc: "List open public rooms", roles: ["owner", "moderator", "member"] },
@@ -3325,9 +3460,10 @@ function messageTargetSuggestions(cmd, rawPrefix) {
     if (!el.classList.contains("msg") || !el._msgData) continue;
     const data = el._msgData;
     if (data.deleted) continue;
-    if (cmd === "/edit" && !sameName(data.from, me)) continue;
+    if (cmd === "/edit" && (!sameName(data.from, me) || data.poll)) continue;
     if (cmd === "/delete" && !canDeleteMessage(data)) continue;
     if (cmd === "/pin" && (messageKind(data) !== "chat" || isMessagePinned(data.id))) continue;
+    if (cmd === "/vote" && !data.poll) continue;
     pushCandidate(data, el.dataset.shortId, trailingSpace);
     if (candidates.length >= 8) break;
   }
@@ -3338,7 +3474,7 @@ function updateSuggestions() {
   const value = textInput.value;
   if (!editingId && value.startsWith("/") && !/\s/.test(value)) {
     suggestions = SLASH_COMMANDS.filter(cmd => cmd.roles.includes(myRole) && cmd.name.startsWith(value.toLowerCase()));
-  } else if (!editingId && /^\/(?:reply|edit|delete|react|pin|unpin)\s+[^\s]*$/i.test(value)) {
+  } else if (!editingId && /^\/(?:reply|edit|delete|react|pin|unpin|vote)\s+[^\s]*$/i.test(value)) {
     const space = value.indexOf(" ");
     const cmd = value.slice(0, space).toLowerCase();
     const rawPrefix = value.slice(space + 1);
@@ -3549,6 +3685,52 @@ async function runSlashCommand(raw) {
         return false;
       }
       send({ type: "react", id: target.id, emoji });
+      return true;
+    }
+    case "/poll": {
+      let pollSpec = rest;
+      if (!pollSpec) {
+        const entered = await promptModal({
+          title: "Create live poll",
+          message: "Use quotes around the question and 2–6 options (or separate with |).",
+          label: "Poll question and options",
+          placeholder: "\"Lunch spot?\" \"Tacos\" \"Sushi\"",
+          confirmLabel: "Post poll",
+          validate: (val) => parsePollInput(val)
+            ? ""
+            : `Enter a question (up to ${MAX_POLL_QUESTION} chars) and ${MIN_POLL_OPTIONS}–${MAX_POLL_OPTIONS} unique options.`
+        });
+        if (!entered) return false;
+        pollSpec = entered;
+      }
+      const poll = parsePollInput(pollSpec);
+      if (!poll) {
+        showToast("Usage: /poll \"Question?\" \"Option A\" \"Option B\" (2–6 options)", "error");
+        return false;
+      }
+      send({ type: "poll", question: poll.question, options: poll.options });
+      return true;
+    }
+    case "/vote": {
+      if (!parts[1] || !parts[2]) {
+        showToast("Usage: /vote <#num|id> <option>", "error");
+        return false;
+      }
+      const target = resolveMessageTarget(parts[1]);
+      if (!target || target.data.deleted) {
+        showToast("Poll not found. Use #num or ID from a recent poll.", "error");
+        return false;
+      }
+      if (!target.data.poll || !Array.isArray(target.data.poll.options)) {
+        showToast("That message is not an active poll.", "error");
+        return false;
+      }
+      const optionNum = /^\d+$/.test(parts[2]) ? Number.parseInt(parts[2], 10) : -1;
+      if (optionNum < 1 || optionNum > target.data.poll.options.length) {
+        showToast(`Choose a poll option between 1 and ${target.data.poll.options.length}.`, "error");
+        return false;
+      }
+      send({ type: "vote", id: target.id, option: optionNum - 1 });
       return true;
     }
     case "/room": {
@@ -4084,6 +4266,9 @@ function matchesMessageFilter(data, filter, normalizedQuery) {
     data.from || "",
     kind === "pm" ? (data.to || "") : "",
     data.reply ? `${data.reply.from || ""} ${data.reply.text || ""}` : "",
+    data.poll && Array.isArray(data.poll.options)
+      ? data.poll.options.map((opt) => opt.text || "").join(" ")
+      : "",
     data.preview ? `${data.preview.title || ""} ${data.preview.site || ""} ${data.preview.url || ""}` : ""
   ].join("\n").toLowerCase();
   return haystack.includes(normalizedQuery);
@@ -4361,6 +4546,17 @@ function buildMarkdownTranscript(roomName, exportedAt, items, filteredOnly) {
     }
     if (data.deleted) {
       lines.push("_[This message was deleted]_");
+    } else if (data.poll) {
+      lines.push(`**Poll:** ${data.poll.question || data.text || ""}`);
+      const opts = Array.isArray(data.poll.options) ? data.poll.options : [];
+      if (opts.length) {
+        lines.push("");
+        opts.forEach((opt, idx) => {
+          const voters = Array.isArray(opt.votes) ? opt.votes : [];
+          const voterNote = voters.length ? ` [${voters.join(", ")}]` : "";
+          lines.push(`- ${idx + 1}. ${opt.text} — ${voters.length} ${voters.length === 1 ? "vote" : "votes"}${voterNote}`);
+        });
+      }
     } else {
       lines.push(data.text || "");
     }
@@ -4397,7 +4593,8 @@ function buildJsonTranscript(roomName, exportedAt, items) {
       reply: data.reply || null,
       preview: data.preview || null,
       reactions: data.reactions || null,
-      seen: data.seen || null
+      seen: data.seen || null,
+      poll: !data.deleted && data.poll ? data.poll : null
     }))
   }, null, 2);
 }

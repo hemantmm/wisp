@@ -2365,3 +2365,125 @@ test("enforces read-only lock and slow mode UI state, header badges, and staff c
     env.cleanup();
   }
 });
+
+test("creates live polls via /poll, renders clickable vote bars on update, and supports /vote and filtering", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "owner",
+      open: true,
+      users: ["alice", "bob"]
+    });
+
+    const input = env.doc.getElementById("text");
+    const composer = env.doc.getElementById("composer");
+    const messagesEl = env.doc.getElementById("messages");
+
+    // /poll validates minimum options and sends structured poll request
+    ws.sent.length = 0;
+    input.value = '/poll "Only one?" "Solo"';
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(ws.sent.length, 0);
+
+    input.value = '/poll "Lunch spot?" "Tacos" "Sushi"';
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [
+      { type: "poll", question: "Lunch spot?", options: ["Tacos", "Sushi"] }
+    ]);
+
+    // Receiving poll message renders clickable vote bars and omits Edit toolbar button
+    ws._receive({
+      type: "chat",
+      id: "poll-1",
+      from: "alice",
+      text: "Lunch spot?",
+      time: "2026-12-26T12:00:00Z",
+      poll: {
+        question: "Lunch spot?",
+        options: [
+          { text: "Tacos", votes: [] },
+          { text: "Sushi", votes: [] }
+        ]
+      }
+    });
+
+    const pollRow = messagesEl.querySelector('[data-id="poll-1"]');
+    assert.ok(pollRow);
+    assert.equal(pollRow.classList.contains("poll-message"), true);
+    const toolbarBtns = [...pollRow.querySelectorAll(".msg-toolbar .toolbar-btn")].map((b) => b.textContent);
+    assert.equal(toolbarBtns.includes("Edit"), false);
+    assert.equal(toolbarBtns.includes("Delete"), true);
+
+    const options = [...pollRow.querySelectorAll(".poll-option")];
+    assert.equal(options.length, 2);
+    assert.match(options[0].textContent, /1\. Tacos/);
+    assert.match(options[1].textContent, /2\. Sushi/);
+
+    // Clicking option 1 dispatches 0-based vote frame
+    ws.sent.length = 0;
+    options[0].click();
+    assert.deepEqual(ws.sent, [{ type: "vote", id: "poll-1", option: 0 }]);
+
+    // Update broadcast re-renders percentages, fill bar width, voted state, and total votes in place
+    ws._receive({
+      type: "update",
+      messageType: "chat",
+      room: "general",
+      id: "poll-1",
+      from: "alice",
+      text: "Lunch spot?",
+      time: "2026-12-26T12:00:00Z",
+      poll: {
+        question: "Lunch spot?",
+        options: [
+          { text: "Tacos", votes: ["alice", "bob"] },
+          { text: "Sushi", votes: [] }
+        ]
+      }
+    });
+
+    assert.equal(messagesEl.querySelectorAll('[data-id="poll-1"]').length, 1);
+    const updatedOptions = [...pollRow.querySelectorAll(".poll-option")];
+    assert.equal(updatedOptions[0].classList.contains("voted"), true);
+    assert.equal(updatedOptions[0].getAttribute("aria-pressed"), "true");
+    assert.equal(updatedOptions[0].querySelector(".poll-fill").style.width, "100%");
+    assert.match(updatedOptions[0].textContent, /2 \(100%\)/);
+    assert.match(pollRow.querySelector(".poll-footer").textContent, /2 votes/);
+
+    // /vote #num <1-based option> validates range and sends 0-based option index
+    ws.sent.length = 0;
+    input.value = "/vote #1 5";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(ws.sent.length, 0);
+
+    input.value = "/vote #1 2";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [{ type: "vote", id: "poll-1", option: 1 }]);
+
+    // Search matches poll option text and Markdown/JSON export include poll details
+    const searchInput = env.doc.getElementById("search-input");
+    searchInput.value = "sushi";
+    searchInput.dispatchEvent({ type: "input" });
+    assert.equal(pollRow.hidden, false);
+
+    env.downloads.length = 0;
+    env.doc.getElementById("export-chat-btn").click();
+    assert.equal(env.downloads.length, 1);
+    assert.match(env.downloads[0].content, /Tacos — 2 votes/);
+  } finally {
+    env.cleanup();
+  }
+});

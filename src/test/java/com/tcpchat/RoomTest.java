@@ -1098,4 +1098,63 @@ class RoomTest {
             scheduler.shutdownNow();
         }
     }
+
+    @Test
+    void roomHistoryPollsSupportSingleChoiceSwitchingToggleLimitsAndPins() {
+        // Parse helper handles quoted args and pipe shorthand, rejecting invalid counts/duplicates
+        Protocol.PollData parsedQuotes = RoomHistory.parsePollInput("\"Launch day?\" \"Friday\" \"Monday\"");
+        assertNotNull(parsedQuotes);
+        assertEquals("Launch day?", parsedQuotes.question());
+        assertEquals(2, parsedQuotes.options().size());
+        assertEquals("Friday", parsedQuotes.options().get(0).text());
+        assertEquals("Monday", parsedQuotes.options().get(1).text());
+
+        Protocol.PollData parsedPipes = RoomHistory.parsePollInput("Where to eat? | Tacos | Sushi | Pizza");
+        assertNotNull(parsedPipes);
+        assertEquals("Where to eat?", parsedPipes.question());
+        assertEquals(3, parsedPipes.options().size());
+
+        assertNull(RoomHistory.parsePollInput("\"Only one\" \"Opt 1\""));
+        assertNull(RoomHistory.normalizePoll("Q?", List.of("Same", "same")));
+        assertNull(RoomHistory.normalizePoll("   ", List.of("A", "B")));
+        assertNull(RoomHistory.normalizePoll("Q?", List.of("1", "2", "3", "4", "5", "6", "7")));
+
+        RoomHistory history = new RoomHistory();
+        Protocol.MessagePayload pollMsg = Protocol.MessagePayload.poll(
+                "general", "poll-1", "alice", "owner", parsedQuotes, "2026-12-26T10:00:00Z");
+        history.add(pollMsg);
+        history.add(Protocol.MessagePayload.chat(
+                "general", "chat-1", "bob", "member", "Not a poll", null, null, null));
+
+        // Vote, switch option cleanly, and toggle off
+        Protocol.MessagePayload afterAlice = history.vote("poll-1", "alice", 0);
+        assertEquals(List.of("alice"), afterAlice.poll().options().get(0).votes());
+        assertTrue(afterAlice.poll().options().get(1).votes().isEmpty());
+
+        Protocol.MessagePayload afterBob = history.vote("poll-1", "bob", 0);
+        assertEquals(List.of("alice", "bob"), afterBob.poll().options().get(0).votes());
+
+        Protocol.MessagePayload bobSwitched = history.vote("poll-1", "bob", 1);
+        assertEquals(List.of("alice"), bobSwitched.poll().options().get(0).votes());
+        assertEquals(List.of("bob"), bobSwitched.poll().options().get(1).votes());
+
+        Protocol.MessagePayload aliceToggledOff = history.vote("poll-1", "alice", 0);
+        assertTrue(aliceToggledOff.poll().options().get(0).votes().isEmpty());
+
+        // Rejects out-of-range options, non-polls, and post-creation edits
+        assertNull(history.vote("poll-1", "alice", -1));
+        assertNull(history.vote("poll-1", "alice", 2));
+        assertNull(history.vote("chat-1", "alice", 0));
+        assertNull(history.edit("poll-1", "alice", "Changed question?", null));
+
+        // Pinning keeps poll snapshot synced on votes and deleting clears poll + unpins
+        assertEquals(RoomHistory.PinStatus.PINNED, history.pin("poll-1"));
+        history.vote("poll-1", "carol", 1);
+        assertEquals(List.of("bob", "carol"), history.pins().get(0).poll().options().get(1).votes());
+
+        Protocol.MessagePayload deleted = history.delete("poll-1", "alice");
+        assertNotNull(deleted);
+        assertNull(deleted.poll());
+        assertTrue(history.pins().isEmpty());
+    }
 }

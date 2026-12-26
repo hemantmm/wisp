@@ -261,6 +261,8 @@ public final class WebChatServer {
             case "edit" -> editMessage(ctx, room, username, participantId, nonNull(incoming.id()), nonNull(incoming.text()));
             case "delete" -> deleteMessage(ctx, room, username, participantId, nonNull(incoming.id()));
             case "react" -> react(ctx, room, username, participantId, nonNull(incoming.id()), nonNull(incoming.emoji()));
+            case "poll" -> createPoll(ctx, room, username, participantId, incoming.question(), incoming.options(), incoming.text());
+            case "vote" -> votePoll(ctx, room, username, participantId, nonNull(incoming.id()), incoming.option());
             case "kick" -> {
                 if (withinRateLimit(ctx, Username.key(username))) removeUser(ctx, room, username, nonNull(incoming.to()), false);
             }
@@ -838,7 +840,10 @@ public final class WebChatServer {
         Protocol.LinkPreview cachedPreview = linkPreviews.cachedForText(message);
         Protocol.MessagePayload updated = room.history().edit(id, participantId, username, message, cachedPreview);
         if (updated == null) {
-            send(ctx, error("You can only edit your own messages."));
+            Protocol.MessagePayload existing = room.history().messageForUser(id, participantId, username);
+            send(ctx, error(existing != null && existing.poll() != null
+                    ? "Polls cannot be edited after posting."
+                    : "You can only edit your own messages."));
             return;
         }
         deliver(room, updated, true);
@@ -1239,6 +1244,64 @@ public final class WebChatServer {
         Protocol.MessagePayload updated = room.history().react(id, participantId, username, emoji);
         if (updated == null) {
             send(ctx, error("Could not add that reaction."));
+            return;
+        }
+        deliver(room, updated, true);
+        if (room.history().isPinned(id)) {
+            broadcastPins(room);
+        }
+    }
+
+    private void createPoll(WsContext ctx, Room room, String from, String fromId,
+                            String rawQuestion, List<String> rawOptions, String rawText) {
+        if (!ensureCanWrite(ctx, room, from)) {
+            return;
+        }
+        Protocol.PollData poll = (rawQuestion != null && !rawQuestion.isBlank()) || (rawOptions != null && !rawOptions.isEmpty())
+                ? RoomHistory.normalizePoll(rawQuestion, rawOptions)
+                : RoomHistory.parsePollInput(rawText);
+        if (poll == null) {
+            send(ctx, error("Polls need a question (up to " + RoomHistory.MAX_POLL_QUESTION
+                    + " chars) and " + RoomHistory.MIN_POLL_OPTIONS + "–" + RoomHistory.MAX_POLL_OPTIONS
+                    + " unique options."));
+            return;
+        }
+        if (!checkSlowMode(ctx, room, from) || !withinRateLimit(ctx, Username.key(from))) {
+            return;
+        }
+        Protocol.MessagePayload payload = Protocol.MessagePayload.poll(
+                room.name(),
+                UUID.randomUUID().toString(),
+                from,
+                room.roleOf(from),
+                poll,
+                Instant.now().toString());
+        if (!room.remember(payload, fromId, null)) {
+            send(ctx, error("This room has ended."));
+            return;
+        }
+        room.recordSlowModeSend(from, guard.nowMillis());
+        room.registry().broadcast(payload);
+        if (!room.isPrivate()) {
+            scheduleRoomSequenceUpdate(room);
+        }
+    }
+
+    private void votePoll(WsContext ctx, Room room, String username, String participantId,
+                          String id, Integer option) {
+        if (!ensureCanWrite(ctx, room, username)) {
+            return;
+        }
+        if (!withinRateLimit(ctx, Username.key(username))) {
+            return;
+        }
+        if (option == null) {
+            send(ctx, error("Choose a valid poll option."));
+            return;
+        }
+        Protocol.MessagePayload updated = room.history().vote(id, participantId, username, option);
+        if (updated == null) {
+            send(ctx, error("Could not record your vote on that poll."));
             return;
         }
         deliver(room, updated, true);

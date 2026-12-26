@@ -86,6 +86,8 @@ java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient localhost 8080 engineer
 - `/edit <id> <text>` — edit one of your messages
 - `/delete <id>` — delete your message or a public message you are allowed to moderate
 - `/react <id> <emoji>` — toggle a reaction on a message
+- `/poll "Question?" "A" "B"` — create a live single-choice poll (`2`–`6` options; or `Q | A | B`)
+- `/vote <id> <option>` — vote, switch, or toggle your vote on a poll (`1`-based option number in chat; clickable bars in browser)
 - `/kick <user>` — remove a user (they may rejoin)
 - `/ban <user>` / `/unban <user>` / `/bans` — ban a user's account, device, and IP until unbanned, or list banned users (owner/moderators)
 - `/mute <user>` / `/unmute <user>` — mute until unmuted or the room ends
