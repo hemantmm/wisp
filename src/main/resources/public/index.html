@@ -163,6 +163,13 @@
           <span id="room-topic-text" class="room-topic-text"></span>
           <button type="button" id="edit-topic-btn" class="text-btn room-topic-edit-btn" hidden>Edit</button>
         </div>
+        <div id="room-pins-bar" class="room-pins-bar" hidden>
+          <div class="room-pins-summary">
+            <button type="button" id="pins-toggle" class="pins-toggle-btn" aria-expanded="false" aria-controls="room-pins-list">📌 Pinned (0)</button>
+            <span id="room-pins-preview" class="room-pins-preview"></span>
+          </div>
+          <ul id="room-pins-list" class="room-pins-list" hidden></ul>
+        </div>
         <div id="message-search-bar" class="message-search-bar" role="search" aria-label="Search and filter room messages" hidden>
           <div class="search-input-wrap">
             <input id="search-input" type="search" autocomplete="off" spellcheck="false" placeholder="Search messages, @user, or links…" aria-label="Search messages in room">

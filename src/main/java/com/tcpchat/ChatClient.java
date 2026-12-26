@@ -97,6 +97,9 @@ public final class ChatClient implements WebSocket.Listener {
               /private [password]  make this room invite-only (owner only)
               /public              allow anyone to join (owner only)
               /topic [text|clear]  view, set, or clear room topic (owner/mod)
+              /pin <#num|id>       pin a public message (owner/mod)
+              /unpin <#num|id>     unpin a pinned message (owner/mod)
+              /pins                list pinned messages in room
               /invite               create a private-room invite link (owner only)
               /invites              list active invite links (owner only)
               /revokeinvite <token> revoke a private-room invite link (owner only)
@@ -120,6 +123,7 @@ public final class ChatClient implements WebSocket.Listener {
     private boolean discardingOversizedMessage;
     private final CountDownLatch closed = new CountDownLatch(1);
     private final Map<String, Protocol.MessagePayload> recentMessages = new LinkedHashMap<>();
+    private final List<Protocol.MessagePayload> pinnedMessages = new ArrayList<>();
     private final Map<String, Integer> idToShort = new LinkedHashMap<>();
     private final Map<Integer, String> shortToId = new LinkedHashMap<>();
     private int nextShortId = 1;
@@ -635,6 +639,12 @@ public final class ChatClient implements WebSocket.Listener {
                     currentTopic = welcome.topic() != null ? welcome.topic() : "";
                     synchronized (recentMessages) {
                         recentMessages.clear();
+                        pinnedMessages.clear();
+                        if (welcome.pins() != null) {
+                            for (Protocol.MessagePayload pin : welcome.pins()) {
+                                pinnedMessages.add(pin.normalized());
+                            }
+                        }
                         idToShort.clear();
                         shortToId.clear();
                         nextShortId = 1;
@@ -642,6 +652,10 @@ public final class ChatClient implements WebSocket.Listener {
                     seenMessageIds.clear();
                     if (!currentTopic.isBlank()) {
                         printSystem("Topic: " + currentTopic);
+                    }
+                    int pinCount = snapshotPins().size();
+                    if (pinCount > 0) {
+                        printSystem("Pinned messages (" + pinCount + ") — type /pins to view.");
                     }
                     if (welcome.expiresAt() != null) {
                         printSystem("This room ends at " + welcome.expiresAt() + ".");
@@ -726,6 +740,19 @@ public final class ChatClient implements WebSocket.Listener {
                     Protocol.TopicPayload topicPayload = mapper.treeToValue(root, Protocol.TopicPayload.class);
                     if (topicPayload != null && (topicPayload.room() == null || topicPayload.room().equals(currentRoom))) {
                         currentTopic = topicPayload.topic() != null ? topicPayload.topic() : "";
+                    }
+                }
+                case "pins" -> {
+                    Protocol.PinsPayload pinsPayload = mapper.treeToValue(root, Protocol.PinsPayload.class);
+                    if (pinsPayload != null && (pinsPayload.room() == null || pinsPayload.room().equals(currentRoom))) {
+                        synchronized (recentMessages) {
+                            pinnedMessages.clear();
+                            if (pinsPayload.pins() != null) {
+                                for (Protocol.MessagePayload pin : pinsPayload.pins()) {
+                                    pinnedMessages.add(pin.normalized());
+                                }
+                            }
+                        }
                     }
                 }
                 case "typing" -> handleTyping(mapper.treeToValue(root, Protocol.TypingPayload.class));
@@ -1020,6 +1047,9 @@ public final class ChatClient implements WebSocket.Listener {
         lastTypingPrinted.clear();
         onlineUsers = List.of();
         currentTopic = "";
+        synchronized (recentMessages) {
+            pinnedMessages.clear();
+        }
         synchronized (whisperLock) {
             whisperTo = null;
             whisperRecipientOffline = false;
@@ -1346,6 +1376,21 @@ public final class ChatClient implements WebSocket.Listener {
                     send(new Protocol.ReactRequest("react", resolveMessageId(parts[1]), parts[2]));
                 }
             }
+            case "/pin" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    System.out.println("Usage: /pin <#num|id>");
+                } else {
+                    send(new Protocol.IdRequest("pin", resolveMessageId(parts[1])));
+                }
+            }
+            case "/unpin" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    System.out.println("Usage: /unpin <#num|id>");
+                } else {
+                    send(new Protocol.IdRequest("unpin", resolveMessageId(parts[1])));
+                }
+            }
+            case "/pins" -> printPins();
             case "/kick", "/mute", "/unmute", "/promote", "/demote", "/transfer" -> {
                 if (parts.length < 2 || parts[1].isBlank()) {
                     System.out.println("Usage: " + parts[0] + " <user>");
@@ -1418,6 +1463,37 @@ public final class ChatClient implements WebSocket.Listener {
         }
         printSystem("Whisper mode: messages now go privately to @" + canonical
                 + ". Type /whisper off to return to #" + currentRoom + ".");
+    }
+
+    private List<Protocol.MessagePayload> snapshotPins() {
+        synchronized (recentMessages) {
+            return List.copyOf(pinnedMessages);
+        }
+    }
+
+    private void printPins() {
+        List<Protocol.MessagePayload> pins = snapshotPins();
+        if (pins.isEmpty()) {
+            printSystem("No pinned messages in #" + currentRoom + ".");
+            return;
+        }
+        printSystem("Pinned messages (" + pins.size() + "):");
+        for (Protocol.MessagePayload pin : pins) {
+            String idTag = shortIdForExisting(pin.id()) > 0
+                    ? ""
+                    : colorize(ANSI_DIM, "[" + pin.id() + "] ");
+            printMessage(pin, idTag, false);
+        }
+    }
+
+    private int shortIdForExisting(String id) {
+        if (id == null || id.isBlank()) {
+            return -1;
+        }
+        synchronized (recentMessages) {
+            Integer existing = idToShort.get(id);
+            return existing != null ? existing : -1;
+        }
     }
 
     private List<Protocol.MessagePayload> snapshotHistory() {

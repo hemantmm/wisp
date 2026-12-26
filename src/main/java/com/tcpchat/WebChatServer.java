@@ -296,6 +296,12 @@ public final class WebChatServer {
             case "topic" -> {
                 if (withinRateLimit(ctx, Username.key(username))) updateTopic(ctx, room, username, nonNull(incoming.text()));
             }
+            case "pin" -> {
+                if (withinRateLimit(ctx, Username.key(username))) pinMessage(ctx, room, username, nonNull(incoming.id()));
+            }
+            case "unpin" -> {
+                if (withinRateLimit(ctx, Username.key(username))) unpinMessage(ctx, room, username, nonNull(incoming.id()));
+            }
             case "users" -> send(ctx, room.usersPayload());
             case "leave" -> departNow(ctx);
             default -> send(ctx, error("Unknown message type."));
@@ -579,6 +585,7 @@ public final class WebChatServer {
                 displayName,
                 reconnect,
                 targetRoom.history().forUser(participantId, displayName),
+                targetRoom.history().pins(),
                 targetRoom.roomFields(),
                 usersPayload,
                 targetRoom.roleOf(displayName));
@@ -728,6 +735,9 @@ public final class WebChatServer {
             Protocol.MessagePayload updated = room.history().attachPreview(messageId, expectedText, preview);
             if (updated != null && room.isOpen()) {
                 deliver(room, updated, true);
+                if (room.history().isPinned(messageId)) {
+                    broadcastPins(room);
+                }
             }
         });
     }
@@ -784,6 +794,9 @@ public final class WebChatServer {
             return;
         }
         deliver(room, updated, true);
+        if (room.history().isPinned(id)) {
+            broadcastPins(room);
+        }
         if (cachedPreview == null) {
             schedulePreview(room, id, message);
         }
@@ -793,6 +806,7 @@ public final class WebChatServer {
         if (!withinRateLimit(ctx, Username.key(username))) {
             return;
         }
+        boolean wasPinned = room.history().isPinned(id);
         Protocol.MessagePayload updated = room.history().delete(id, participantId, username);
         if (updated == null) {
             Protocol.MessagePayload target = room.history().messageForUser(id, participantId, username);
@@ -808,6 +822,9 @@ public final class WebChatServer {
             }
         }
         deliver(room, updated, true);
+        if (wasPinned) {
+            broadcastPins(room);
+        }
     }
 
     private void kickUser(WsContext ctx, Room room, String actor, String targetName) {
@@ -1014,6 +1031,45 @@ public final class WebChatServer {
                 : username + " cleared the room topic."));
     }
 
+    private void pinMessage(WsContext ctx, Room room, String username, String id) {
+        if (!room.canPin(username)) {
+            send(ctx, error(room.isMuted(username)
+                    ? "You are muted in this room."
+                    : "Only the room owner or a moderator can pin messages."));
+            return;
+        }
+        switch (room.history().pin(id)) {
+            case PINNED -> {
+                broadcastPins(room);
+                room.registry().broadcast(system(username + " pinned a message in #" + room.name() + "."));
+            }
+            case NOT_FOUND -> send(ctx, error("Message not found or was deleted."));
+            case PRIVATE_DISALLOWED -> send(ctx, error("Private whispers cannot be pinned."));
+            case ALREADY_PINNED -> send(ctx, error("That message is already pinned."));
+            case LIMIT_REACHED -> send(ctx, error(
+                    "You can pin up to " + RoomHistory.MAX_PINS + " messages per room. Unpin one first."));
+        }
+    }
+
+    private void unpinMessage(WsContext ctx, Room room, String username, String id) {
+        if (!room.canPin(username)) {
+            send(ctx, error(room.isMuted(username)
+                    ? "You are muted in this room."
+                    : "Only the room owner or a moderator can unpin messages."));
+            return;
+        }
+        if (!room.history().unpin(id)) {
+            send(ctx, error("That message is not pinned."));
+            return;
+        }
+        broadcastPins(room);
+        room.registry().broadcast(system(username + " unpinned a message in #" + room.name() + "."));
+    }
+
+    private void broadcastPins(Room room) {
+        room.registry().broadcast(new Protocol.PinsPayload("pins", room.name(), room.history().pins()));
+    }
+
     private void revokeInvite(WsContext ctx, Room room, String username, String invite) {
         if (!room.revokeInvite(username, invite)) {
             send(ctx, error("Only the owner can revoke an active invite."));
@@ -1037,6 +1093,9 @@ public final class WebChatServer {
             return;
         }
         deliver(room, updated, true);
+        if (room.history().isPinned(id)) {
+            broadcastPins(room);
+        }
     }
 
     private void deliver(Room room, Protocol.MessagePayload message, boolean mutation) {

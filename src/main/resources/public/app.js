@@ -107,6 +107,10 @@ const roomTopicBtn = document.getElementById("room-topic-btn");
 const roomTopicBar = document.getElementById("room-topic-bar");
 const roomTopicText = document.getElementById("room-topic-text");
 const editTopicBtn = document.getElementById("edit-topic-btn");
+const roomPinsBar = document.getElementById("room-pins-bar");
+const pinsToggleBtn = document.getElementById("pins-toggle");
+const roomPinsPreview = document.getElementById("room-pins-preview");
+const roomPinsList = document.getElementById("room-pins-list");
 
 const NAME_KEY = "wisp.username";
 const TOKEN_KEY = "wisp.token";
@@ -168,6 +172,8 @@ let pendingLifetime = "1h";
 let joinOnOpen = false;
 let roomExpiresAt = null;
 let roomTopic = "";
+let pinnedMessages = [];
+let pinsExpanded = false;
 let roomPrivate = false;
 let roomHasPassword = false;
 let pendingPrivateRoom = false;
@@ -380,7 +386,10 @@ function handle(data) {
       closeSearchBar({ clear: true, restoreFocus: false });
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       roomTopic = data.topic || "";
+      pinnedMessages = Array.isArray(data.pins) ? data.pins : [];
+      pinsExpanded = false;
       renderRoomTopic();
+      renderPins();
       messages.replaceChildren();
       applyRoom(data);
       updateRoomAccessControls();
@@ -447,6 +456,11 @@ function handle(data) {
       if (data.room && data.room !== currentRoom) break;
       roomTopic = data.topic || "";
       renderRoomTopic();
+      break;
+    case "pins":
+      if (data.room && data.room !== currentRoom) break;
+      pinnedMessages = Array.isArray(data.pins) ? data.pins : [];
+      renderPins();
       break;
     case "kicked":
       if (data.room && data.room !== currentRoom) break;
@@ -645,6 +659,97 @@ async function openTopicModal() {
   send({ type: "topic", text: normalized });
 }
 
+function canManagePins() {
+  return Boolean(joined && (myRole === "owner" || myRole === "moderator"));
+}
+
+function isMessagePinned(id) {
+  return Boolean(id && pinnedMessages.some((pin) => pin.id === id));
+}
+
+function syncMessagePinState(item) {
+  if (!item || !item._msgData) return;
+  const data = item._msgData;
+  const pinned = !data.deleted && isMessagePinned(data.id);
+  item.classList.toggle("pinned", pinned);
+  syncModerationAction(item);
+}
+
+function renderPins() {
+  const count = pinnedMessages.length;
+  if (roomPinsBar) {
+    roomPinsBar.hidden = !joined || count === 0;
+  }
+  if (!count) {
+    pinsExpanded = false;
+  }
+  if (pinsToggleBtn) {
+    pinsToggleBtn.textContent = `📌 Pinned (${count})`;
+    pinsToggleBtn.setAttribute("aria-expanded", String(Boolean(count && pinsExpanded)));
+  }
+  if (roomPinsPreview) {
+    if (count > 0) {
+      const latest = pinnedMessages[count - 1];
+      const snippet = String(latest.text || "").replace(/\s+/g, " ").trim();
+      roomPinsPreview.textContent = `${latest.from || "unknown"}: ${snippet}`;
+    } else {
+      roomPinsPreview.textContent = "";
+    }
+  }
+  if (roomPinsList) {
+    roomPinsList.hidden = !count || !pinsExpanded;
+    roomPinsList.replaceChildren();
+    if (count > 0 && pinsExpanded) {
+      const canUnpin = canManagePins();
+      for (const pin of pinnedMessages) {
+        const li = document.createElement("li");
+        li.className = "pin-item";
+        li.dataset.id = pin.id || "";
+        const copy = document.createElement("div");
+        copy.className = "pin-item-copy";
+        const meta = document.createElement("span");
+        meta.className = "pin-item-meta";
+        const shortId = pin.id ? idToShort.get(pin.id) : null;
+        const idLabel = shortId != null ? `#${shortId} · ` : "";
+        meta.textContent = `${idLabel}${pin.from || "unknown"} · ${formatTime(pin.time)}`;
+        const textEl = document.createElement("span");
+        textEl.className = "pin-item-text";
+        appendTextWithLinks(textEl, pin.text || "");
+        copy.append(meta, textEl);
+        li.append(copy);
+
+        const actions = document.createElement("div");
+        actions.className = "pin-item-actions";
+        if (pin.id && messages.querySelector(`[data-id="${CSS.escape(pin.id)}"]`)) {
+          const jumpBtn = document.createElement("button");
+          jumpBtn.type = "button";
+          jumpBtn.className = "text-btn pin-jump-btn";
+          jumpBtn.textContent = "Jump";
+          jumpBtn.addEventListener("click", () => jumpToMessage(pin.id));
+          actions.append(jumpBtn);
+        }
+        if (canUnpin && pin.id) {
+          const unpinBtn = document.createElement("button");
+          unpinBtn.type = "button";
+          unpinBtn.className = "text-btn danger pin-unpin-btn";
+          unpinBtn.textContent = "Unpin";
+          unpinBtn.addEventListener("click", () => send({ type: "unpin", id: pin.id }));
+          actions.append(unpinBtn);
+        }
+        if (actions.children.length) {
+          li.append(actions);
+        }
+        roomPinsList.append(li);
+      }
+    }
+  }
+  for (const item of messages.children) {
+    if (item.classList?.contains("msg")) {
+      syncMessagePinState(item);
+    }
+  }
+}
+
 function updateRoomAccessControls() {
   roomAccess.hidden = myRole !== "owner";
   privacyToggle.textContent = roomPrivate ? "Make public" : "Make private";
@@ -655,6 +760,7 @@ function updateRoomAccessControls() {
   copyLinkBtn.hidden = roomPrivate && !roomHasPassword;
   if (!roomPrivate) inviteList.replaceChildren();
   syncTopicControls();
+  renderPins();
 }
 
 function inviteUrl(token) {
@@ -1081,8 +1187,14 @@ function resolveMessageTarget(raw) {
     if (mapped) id = mapped;
   }
   const item = messages.querySelector(`[data-id="${CSS.escape(id)}"]`);
-  if (!item || !item._msgData) return null;
-  return { id, item, data: item._msgData };
+  if (item && item._msgData) {
+    return { id, item, data: item._msgData };
+  }
+  const pinned = pinnedMessages.find((pin) => pin.id === id);
+  if (pinned) {
+    return { id, item: null, data: pinned };
+  }
+  return null;
 }
 
 function canDeleteMessage(data) {
@@ -1116,6 +1228,7 @@ function renderMessage(data) {
   item.classList.toggle("theirs", !isMine);
   item.classList.toggle("pm", kind === "pm");
   item.classList.toggle("mentioned", isMention);
+  item.classList.toggle("pinned", !data.deleted && isMessagePinned(data.id));
   item.classList.toggle("edited", Boolean(data.edited && !data.deleted));
   item.dataset.from = data.from || "";
   item.dataset.kind = kind;
@@ -1675,8 +1788,30 @@ function messageToolbar(data, item, shortId = null) {
 
 function syncModerationAction(item) {
   const data = item._msgData;
-  if (data.deleted || messageKind(data) !== "chat" || sameName(data.from, me)) return;
   const bar = item.querySelector(":scope > .msg-toolbar");
+  if (!bar) return;
+
+  const existingPin = bar.querySelector(".pin-toggle");
+  const canPinMsg = !data.deleted && messageKind(data) === "chat" && canManagePins() && Boolean(data.id);
+  if (!canPinMsg) {
+    existingPin?.remove();
+  } else {
+    const pinned = isMessagePinned(data.id);
+    const pinBtn = existingPin || document.createElement("button");
+    if (!existingPin) {
+      pinBtn.type = "button";
+      pinBtn.className = "toolbar-btn pin-toggle";
+      pinBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        closeMessageToolbars();
+        send({ type: isMessagePinned(data.id) ? "unpin" : "pin", id: data.id });
+      });
+      bar.append(pinBtn);
+    }
+    pinBtn.textContent = pinned ? "Unpin" : "Pin";
+  }
+
+  if (data.deleted || messageKind(data) !== "chat" || sameName(data.from, me)) return;
   const existing = bar.querySelector(".mod-delete");
   const allowed = canDeleteMessage(data);
   if (!allowed) {
@@ -2405,7 +2540,10 @@ function resetToJoinScreen(clearText = false) {
   whisperTo = null;
   whisperRecipientOffline = false;
   roomTopic = "";
+  pinnedMessages = [];
+  pinsExpanded = false;
   renderRoomTopic();
+  renderPins();
   if (sendButton) sendButton.disabled = false;
   messages.replaceChildren();
 }
@@ -2943,6 +3081,9 @@ const SLASH_COMMANDS = [
   { name: "/private", usage: "/private [password]", desc: "Make room private", roles: ["owner"] },
   { name: "/public", usage: "/public", desc: "Make room public", roles: ["owner"] },
   { name: "/topic", usage: "/topic [text|clear]", desc: "View or set room topic", roles: ["owner", "moderator", "member"] },
+  { name: "/pin", usage: "/pin <#num|id>", desc: "Pin a public message", roles: ["owner", "moderator"] },
+  { name: "/unpin", usage: "/unpin <#num|id>", desc: "Unpin a message", roles: ["owner", "moderator"] },
+  { name: "/pins", usage: "/pins", desc: "Toggle pinned messages", roles: ["owner", "moderator", "member"] },
   { name: "/invite", usage: "/invite", desc: "Create private invite link", roles: ["owner"] },
   { name: "/invites", usage: "/invites", desc: "List active invite links", roles: ["owner"] },
   { name: "/revokeinvite", usage: "/revokeinvite <token>", desc: "Revoke a private invite link", roles: ["owner"] },
@@ -2977,6 +3118,31 @@ function mentionAtCaret() {
 function messageTargetSuggestions(cmd, rawPrefix) {
   const needle = rawPrefix.replace(/^#/, "").toLowerCase();
   const candidates = [];
+  const pushCandidate = (data, shortId, trailingSpace) => {
+    const token = shortId != null && shortId !== "" ? `#${shortId}` : (data.id || "");
+    if (!token) return;
+    const text = String(data.text || "").replace(/\s+/g, " ").trim();
+    if (needle) {
+      const hay = `${shortId ?? ""} ${data.id || ""} ${data.from || ""} ${text}`.toLowerCase();
+      if (!hay.includes(needle)) return;
+    }
+    const snippet = text.length > 44 ? `${text.slice(0, 41)}…` : text;
+    candidates.push({
+      name: `${cmd} ${token}`,
+      usage: `${token} · ${data.from || "unknown"}`,
+      desc: snippet,
+      insertText: `${cmd} ${token}${trailingSpace ? " " : ""}`
+    });
+  };
+  if (cmd === "/unpin") {
+    for (let i = pinnedMessages.length - 1; i >= 0; i -= 1) {
+      const data = pinnedMessages[i];
+      pushCandidate(data, data.id ? idToShort.get(data.id) : null, false);
+      if (candidates.length >= 8) break;
+    }
+    return candidates;
+  }
+  const trailingSpace = cmd !== "/delete" && cmd !== "/pin";
   for (let i = messages.children.length - 1; i >= 0; i -= 1) {
     const el = messages.children[i];
     if (!el.classList.contains("msg") || !el._msgData) continue;
@@ -2984,21 +3150,8 @@ function messageTargetSuggestions(cmd, rawPrefix) {
     if (data.deleted) continue;
     if (cmd === "/edit" && !sameName(data.from, me)) continue;
     if (cmd === "/delete" && !canDeleteMessage(data)) continue;
-    const shortId = el.dataset.shortId || "";
-    const token = shortId ? `#${shortId}` : (data.id || "");
-    if (!token) continue;
-    const text = String(data.text || "").replace(/\s+/g, " ").trim();
-    if (needle) {
-      const hay = `${shortId} ${data.id || ""} ${data.from || ""} ${text}`.toLowerCase();
-      if (!hay.includes(needle)) continue;
-    }
-    const snippet = text.length > 44 ? `${text.slice(0, 41)}…` : text;
-    candidates.push({
-      name: `${cmd} ${token}`,
-      usage: `${token} · ${data.from || "unknown"}`,
-      desc: snippet,
-      insertText: `${cmd} ${token}${cmd === "/delete" ? "" : " "}`
-    });
+    if (cmd === "/pin" && (messageKind(data) !== "chat" || isMessagePinned(data.id))) continue;
+    pushCandidate(data, el.dataset.shortId, trailingSpace);
     if (candidates.length >= 8) break;
   }
   return candidates;
@@ -3008,7 +3161,7 @@ function updateSuggestions() {
   const value = textInput.value;
   if (!editingId && value.startsWith("/") && !/\s/.test(value)) {
     suggestions = SLASH_COMMANDS.filter(cmd => cmd.roles.includes(myRole) && cmd.name.startsWith(value.toLowerCase()));
-  } else if (!editingId && /^\/(?:reply|edit|delete|react)\s+[^\s]*$/i.test(value)) {
+  } else if (!editingId && /^\/(?:reply|edit|delete|react|pin|unpin)\s+[^\s]*$/i.test(value)) {
     const space = value.indexOf(" ");
     const cmd = value.slice(0, space).toLowerCase();
     const rawPrefix = value.slice(space + 1);
@@ -3300,6 +3453,53 @@ async function runSlashCommand(raw) {
         return false;
       }
       send({ type: "topic", text: normalized });
+      return true;
+    }
+    case "/pin": {
+      if (!parts[1]) {
+        showToast("Usage: /pin <#num|id>", "error");
+        return false;
+      }
+      if (!canManagePins()) {
+        showToast("Only the room owner or a moderator can pin messages.", "error");
+        return false;
+      }
+      const target = resolveMessageTarget(parts[1]);
+      if (!target || target.data.deleted) {
+        showToast("Message not found. Use #num or ID from a recent message.", "error");
+        return false;
+      }
+      if (messageKind(target.data) !== "chat") {
+        showToast("Private whispers cannot be pinned.", "error");
+        return false;
+      }
+      send({ type: "pin", id: target.id });
+      return true;
+    }
+    case "/unpin": {
+      if (!parts[1]) {
+        showToast("Usage: /unpin <#num|id>", "error");
+        return false;
+      }
+      if (!canManagePins()) {
+        showToast("Only the room owner or a moderator can unpin messages.", "error");
+        return false;
+      }
+      const target = resolveMessageTarget(parts[1]);
+      if (!target) {
+        showToast("Pinned message not found.", "error");
+        return false;
+      }
+      send({ type: "unpin", id: target.id });
+      return true;
+    }
+    case "/pins": {
+      if (!pinnedMessages.length) {
+        addSystem(`No pinned messages in #${currentRoom}.`);
+        return true;
+      }
+      pinsExpanded = !pinsExpanded;
+      renderPins();
       return true;
     }
     case "/invite":
@@ -4085,7 +4285,15 @@ if (roomTopicBtn) {
 if (editTopicBtn) {
   editTopicBtn.addEventListener("click", openTopicModal);
 }
+if (pinsToggleBtn) {
+  pinsToggleBtn.addEventListener("click", () => {
+    if (!pinnedMessages.length) return;
+    pinsExpanded = !pinsExpanded;
+    renderPins();
+  });
+}
 renderRoomTopic();
+renderPins();
 syncEndedExportControls();
 closeSearchBar({ clear: true, restoreFocus: false });
 

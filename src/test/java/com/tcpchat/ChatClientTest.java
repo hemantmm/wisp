@@ -867,6 +867,57 @@ class ChatClientTest {
         }
     }
 
+    @Test
+    void pinUnpinAndPinsCommandsTrackAndManagePinnedMessages() throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            RecordingWebSocket ws = new RecordingWebSocket();
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null);
+            client.setWebSocketForTest(ws);
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome",
+                    "room", "general",
+                    "username", "alice",
+                    "role", "owner",
+                    "pins", List.of(Map.of("type", "chat", "id", "old-pin", "from", "alice", "text", "Old rule")),
+                    "users", List.of("alice"),
+                    "history", List.of(
+                            Map.of("type", "chat", "id", "msg-1", "from", "alice", "text", "New note")))));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("Pinned messages (1)"));
+            ws.sent.clear();
+            outBuf.reset();
+
+            // /pins displays pins including rolled-off ones
+            assertFalse(client.handleCommand("/pins"));
+            String pinsOut = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(pinsOut.contains("Old rule"));
+            outBuf.reset();
+
+            // /pin <#num> sends pin request
+            assertFalse(client.handleCommand("/pin #1"));
+            assertEquals("pin", ws.sent.get(0).get("type"));
+            assertEquals("msg-1", ws.sent.get(0).get("id"));
+
+            // Server pins broadcast updates local pins and /unpin resolves rolled-off pin IDs too
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "pins",
+                    "room", "general",
+                    "pins", List.of(
+                            Map.of("type", "chat", "id", "old-pin", "from", "alice", "text", "Old rule"),
+                            Map.of("type", "chat", "id", "msg-1", "from", "alice", "text", "New note")))));
+            ws.sent.clear();
+            assertFalse(client.handleCommand("/unpin old-pin"));
+            assertEquals("unpin", ws.sent.get(0).get("type"));
+            assertEquals("old-pin", ws.sent.get(0).get("id"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
     private static final class ManualWebSocket implements WebSocket {
         private final List<Map<String, Object>> sent = new ArrayList<>();
         private final List<CompletableFuture<WebSocket>> futures = new ArrayList<>();

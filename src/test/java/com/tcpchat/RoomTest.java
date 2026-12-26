@@ -913,4 +913,59 @@ class RoomTest {
             scheduler.shutdownNow();
         }
     }
+
+    @Test
+    void roomHistoryPinsSurviveRingBufferEvictionAndEnforceLimitsAndDeletes() {
+        RoomHistory history = new RoomHistory();
+        Protocol.MessagePayload first = Protocol.MessagePayload.chat(
+                "general", "pin-1", "alice", "owner", "Important announcement", "2026-12-26T10:00:00Z", null, null);
+        history.add(first);
+        history.add(Protocol.MessagePayload.pm(
+                "general", "pm-1", "alice", "owner", "bob", "Private whisper", "2026-12-26T10:00:01Z", null, null));
+
+        // Rejects private whispers and unknown IDs
+        assertEquals(RoomHistory.PinStatus.PRIVATE_DISALLOWED, history.pin("pm-1"));
+        assertEquals(RoomHistory.PinStatus.NOT_FOUND, history.pin("missing"));
+
+        // Pins public message and rejects duplicate pin
+        assertEquals(RoomHistory.PinStatus.PINNED, history.pin("pin-1"));
+        assertEquals(RoomHistory.PinStatus.ALREADY_PINNED, history.pin("pin-1"));
+        assertEquals(1, history.pins().size());
+        assertEquals("Important announcement", history.pins().get(0).text());
+
+        // Editing a pinned message updates the pinned snapshot
+        assertNotNull(history.edit("pin-1", "alice", "Updated announcement", null));
+        assertEquals("Updated announcement", history.pins().get(0).text());
+
+        // Overflowing the 200-message ring buffer evicts pin-1 from recent history but preserves it in pins
+        for (int i = 1; i <= MessageGuard.HISTORY_LIMIT + 10; i++) {
+            history.add(Protocol.MessagePayload.chat(
+                    "general", "msg-" + i, "bob", "member", "Chat " + i, null, null, null));
+        }
+        assertNull(history.messageForUser("pin-1", "alice"));
+        assertEquals(1, history.pins().size());
+        assertEquals("Updated announcement", history.pins().get(0).text());
+
+        // Enforces max 5 pins per room
+        int base = MessageGuard.HISTORY_LIMIT + 1;
+        for (int i = 0; i < RoomHistory.MAX_PINS - 1; i++) {
+            assertEquals(RoomHistory.PinStatus.PINNED, history.pin("msg-" + (base + i)));
+        }
+        assertEquals(RoomHistory.MAX_PINS, history.pins().size());
+        assertEquals(RoomHistory.PinStatus.LIMIT_REACHED, history.pin("msg-" + (base + RoomHistory.MAX_PINS)));
+
+        // Deleting a pinned message still in history automatically unpins it
+        String firstLivePin = "msg-" + base;
+        assertTrue(history.isPinned(firstLivePin));
+        assertNotNull(history.delete(firstLivePin, "bob"));
+        assertFalse(history.isPinned(firstLivePin));
+
+        // Unpin works even for messages that already rolled off the ring buffer
+        assertTrue(history.unpin("pin-1"));
+        assertFalse(history.unpin("pin-1"));
+
+        // clear() wipes all pinned messages too
+        history.clear();
+        assertTrue(history.pins().isEmpty());
+    }
 }

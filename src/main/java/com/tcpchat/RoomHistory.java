@@ -9,6 +9,16 @@ import java.util.List;
 import java.util.Map;
 
 final class RoomHistory {
+    static final int MAX_PINS = 5;
+
+    enum PinStatus {
+        PINNED,
+        NOT_FOUND,
+        PRIVATE_DISALLOWED,
+        ALREADY_PINNED,
+        LIMIT_REACHED
+    }
+
     record Participants(String fromId, String toId) {}
 
     private static final class Entry {
@@ -87,12 +97,14 @@ final class RoomHistory {
     }
 
     private final LinkedHashMap<String, Entry> messages = new LinkedHashMap<>();
+    private final LinkedHashMap<String, Protocol.MessagePayload> pinnedMessages = new LinkedHashMap<>();
     private final Deque<String> publicOrder = new ArrayDeque<>();
     private final Deque<String> privateOrder = new ArrayDeque<>();
     private long publicSeq;
 
     synchronized void clear() {
         messages.clear();
+        pinnedMessages.clear();
         publicOrder.clear();
         privateOrder.clear();
         publicSeq = 0;
@@ -202,7 +214,9 @@ final class RoomHistory {
         message.text = text;
         message.edited = true;
         message.preview = preview;
-        return message.toPayload();
+        Protocol.MessagePayload payload = message.toPayload();
+        syncPinned(id, payload);
+        return payload;
     }
 
     synchronized Protocol.MessagePayload attachPreview(String id, String expectedText, Protocol.LinkPreview preview) {
@@ -214,7 +228,9 @@ final class RoomHistory {
             return null;
         }
         message.preview = preview;
-        return message.toPayload();
+        Protocol.MessagePayload payload = message.toPayload();
+        syncPinned(id, payload);
+        return payload;
     }
 
     synchronized Protocol.MessagePayload delete(String id, String username) {
@@ -251,7 +267,50 @@ final class RoomHistory {
         message.text = "";
         message.preview = null;
         message.reactions = null;
+        pinnedMessages.remove(message.id);
         return message.toPayload();
+    }
+
+    synchronized PinStatus pin(String id) {
+        if (id == null || id.isBlank()) {
+            return PinStatus.NOT_FOUND;
+        }
+        if (pinnedMessages.containsKey(id)) {
+            return PinStatus.ALREADY_PINNED;
+        }
+        Entry message = messages.get(id);
+        if (message == null || message.deleted) {
+            return PinStatus.NOT_FOUND;
+        }
+        if (!"chat".equals(message.type)) {
+            return PinStatus.PRIVATE_DISALLOWED;
+        }
+        if (pinnedMessages.size() >= MAX_PINS) {
+            return PinStatus.LIMIT_REACHED;
+        }
+        pinnedMessages.put(id, message.toPayload());
+        return PinStatus.PINNED;
+    }
+
+    synchronized boolean unpin(String id) {
+        if (id == null || id.isBlank()) {
+            return false;
+        }
+        return pinnedMessages.remove(id) != null;
+    }
+
+    synchronized boolean isPinned(String id) {
+        return id != null && pinnedMessages.containsKey(id);
+    }
+
+    synchronized List<Protocol.MessagePayload> pins() {
+        return List.copyOf(pinnedMessages.values());
+    }
+
+    private void syncPinned(String id, Protocol.MessagePayload updated) {
+        if (pinnedMessages.containsKey(id)) {
+            pinnedMessages.put(id, updated);
+        }
     }
 
     synchronized Protocol.MessagePayload react(String id, String username, String emoji) {
@@ -278,7 +337,9 @@ final class RoomHistory {
         if (message.reactions.isEmpty()) {
             message.reactions = null;
         }
-        return message.toPayload();
+        Protocol.MessagePayload payload = message.toPayload();
+        syncPinned(id, payload);
+        return payload;
     }
 
     record SeenBatch(

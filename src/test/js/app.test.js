@@ -2089,3 +2089,94 @@ test("displays room topic with clickable links and supports owner/moderator /top
     env.cleanup();
   }
 });
+
+test("renders pinned messages bar, supports /pin /unpin /pins, and syncs toolbar permissions", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "member",
+      open: true,
+      users: ["alice", "bob"],
+      roles: { alice: "member", bob: "owner" },
+      pins: [
+        { type: "chat", id: "rolled-pin", from: "bob", text: "Pinned from earlier", time: "2026-12-26T09:00:00Z" }
+      ],
+      history: [
+        { type: "chat", id: "m1", from: "bob", text: "Current announcement", time: "2026-12-26T10:00:00Z" },
+        { type: "pm", id: "pm1", from: "bob", to: "alice", text: "Secret", time: "2026-12-26T10:01:00Z" }
+      ]
+    });
+
+    const pinsBar = env.doc.getElementById("room-pins-bar");
+    const pinsToggle = env.doc.getElementById("pins-toggle");
+    const pinsList = env.doc.getElementById("room-pins-list");
+    const messagesEl = env.doc.getElementById("messages");
+
+    assert.equal(pinsBar.hidden, false);
+    assert.match(pinsToggle.textContent, /1/);
+    assert.equal(pinsList.hidden, true);
+
+    // Expanding pins list shows rolled-off pin; member sees no unpin/pin buttons
+    pinsToggle.click();
+    assert.equal(pinsList.hidden, false);
+    assert.equal(pinsList.children.length, 1);
+    assert.match(pinsList.children[0].textContent, /Pinned from earlier/);
+    assert.equal(pinsList.querySelectorAll(".pin-unpin-btn").length, 0);
+    assert.equal(messagesEl.querySelector('[data-id="m1"] .pin-toggle'), null);
+
+    // Promoting alice reveals Pin button on public chat (not PM) and Unpin button in pins list
+    ws._receive({
+      type: "users",
+      users: ["alice", "bob"],
+      roles: { alice: "moderator", bob: "owner" }
+    });
+    const m1PinBtn = messagesEl.querySelector('[data-id="m1"] .pin-toggle');
+    assert.ok(m1PinBtn);
+    assert.equal(m1PinBtn.textContent, "Pin");
+    assert.equal(messagesEl.querySelector('[data-id="pm1"] .pin-toggle'), null);
+    assert.equal(pinsList.querySelectorAll(".pin-unpin-btn").length, 1);
+
+    // Clicking Pin dispatches pin frame
+    ws.sent.length = 0;
+    m1PinBtn.click();
+    assert.deepEqual(ws.sent, [{ type: "pin", id: "m1" }]);
+
+    // Receiving pins update marks m1 as pinned and updates toolbar + pins list
+    ws._receive({
+      type: "pins",
+      room: "general",
+      pins: [
+        { type: "chat", id: "rolled-pin", from: "bob", text: "Pinned from earlier", time: "2026-12-26T09:00:00Z" },
+        { type: "chat", id: "m1", from: "bob", text: "Current announcement", time: "2026-12-26T10:00:00Z" }
+      ]
+    });
+    assert.match(pinsToggle.textContent, /2/);
+    assert.equal(messagesEl.querySelector('[data-id="m1"]').classList.contains("pinned"), true);
+    assert.equal(m1PinBtn.textContent, "Unpin");
+
+    // /unpin works for rolled-off pins and /pins toggles the list
+    const input = env.doc.getElementById("text");
+    const composer = env.doc.getElementById("composer");
+    ws.sent.length = 0;
+    input.value = "/unpin rolled-pin";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [{ type: "unpin", id: "rolled-pin" }]);
+
+    input.value = "/pins";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pinsList.hidden, true);
+  } finally {
+    env.cleanup();
+  }
+});

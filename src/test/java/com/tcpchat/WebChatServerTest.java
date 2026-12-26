@@ -1,5 +1,6 @@
 package com.tcpchat;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.javalin.websocket.WsContext;
 import org.eclipse.jetty.websocket.api.RemoteEndpoint;
 import org.eclipse.jetty.websocket.api.Session;
@@ -25,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class WebChatServerTest {
+    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private static final class FakeEndpoint {
         final AtomicBoolean open = new AtomicBoolean(true);
@@ -518,6 +520,74 @@ class WebChatServerTest {
             server.handleMessage(alice.ctx, "{\"type\":\"topic\",\"text\":\"\"}");
             assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"type\":\"topic\"")));
             assertTrue(bob.sent.stream().anyMatch(s -> s.contains("alice cleared the room topic.")));
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void pinAndUnpinBroadcastPinsEnforcePermissionsLimitsAndSyncOnDelete() throws Exception {
+        AtomicLong now = new AtomicLong(1_000L);
+        WebChatServer server = new WebChatServer(new MessageGuard(now::get), new LinkPreviews());
+        try {
+            FakeEndpoint alice = new FakeEndpoint("alice");
+            FakeEndpoint bob = new FakeEndpoint("bob");
+
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"lifetime\":\"1h\"}");
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"bob\",\"token\":\"token-bob-123456\"}");
+
+            server.handleMessage(alice.ctx, "{\"type\":\"chat\",\"text\":\"Rule 1\"}");
+            String ruleId = MAPPER.readTree(
+                    alice.sent.stream().filter(s -> s.contains("\"Rule 1\"")).findFirst().orElseThrow()
+            ).get("id").asText();
+
+            // Member cannot pin
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"pin\",\"id\":\"" + ruleId + "\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("Only the room owner or a moderator can pin messages.")));
+
+            // Owner pins; everyone gets pins payload + system notice, and new joiner sees pins in welcome
+            alice.sent.clear();
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"pin\",\"id\":\"" + ruleId + "\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"pins\"") && s.contains("\"Rule 1\"")));
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"type\":\"pins\"") && s.contains("\"Rule 1\"")));
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("alice pinned a message")));
+
+            FakeEndpoint carol = new FakeEndpoint("carol");
+            server.handleMessage(carol.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"carol\",\"token\":\"token-carol-1234\"}");
+            assertTrue(carol.sent.stream().anyMatch(s -> s.contains("\"type\":\"welcome\"") && s.contains("\"pins\":[") && s.contains("\"Rule 1\"")));
+
+            // Deleting the pinned message automatically updates pins
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"delete\",\"id\":\"" + ruleId + "\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"type\":\"pins\"") && s.contains("\"pins\":[]")));
+
+            // Promoted moderator can pin up to MAX_PINS and unpin
+            server.handleMessage(alice.ctx, "{\"type\":\"promote\",\"to\":\"bob\"}");
+            now.addAndGet(5_001L);
+            List<String> ids = new ArrayList<>();
+            for (int i = 1; i <= RoomHistory.MAX_PINS + 1; i++) {
+                alice.sent.clear();
+                server.handleMessage(alice.ctx, "{\"type\":\"chat\",\"text\":\"Pin " + i + "\"}");
+                ids.add(MAPPER.readTree(
+                        alice.sent.stream().filter(s -> s.contains("\"type\":\"chat\"")).findFirst().orElseThrow()
+                ).get("id").asText());
+            }
+            for (int i = 0; i < RoomHistory.MAX_PINS; i++) {
+                server.handleMessage(bob.ctx, "{\"type\":\"pin\",\"id\":\"" + ids.get(i) + "\"}");
+            }
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"pin\",\"id\":\"" + ids.get(RoomHistory.MAX_PINS) + "\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("up to " + RoomHistory.MAX_PINS)));
+
+            alice.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"unpin\",\"id\":\"" + ids.get(0) + "\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"pins\"") && !s.contains("\"Pin 1\"")));
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("bob unpinned a message")));
         } finally {
             server.stop();
         }

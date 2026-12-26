@@ -951,7 +951,7 @@ main {
 }
 
 .room-topic-bar {
-  order: -3;
+  order: -4;
   flex: none;
   display: flex;
   align-items: center;
@@ -960,6 +960,97 @@ main {
   border-bottom: 1px solid var(--line);
   background: color-mix(in srgb, var(--panel) 88%, var(--bg));
   font-size: 0.84rem;
+}
+
+.room-pins-bar {
+  order: -3;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.42rem clamp(0.8rem, 3vw, 1.6rem);
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 92%, var(--bg));
+  font-size: 0.82rem;
+}
+
+.room-pins-summary {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-width: 0;
+}
+
+.pins-toggle-btn {
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--accent-2);
+  padding: 0.18rem 0.62rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pins-toggle-btn:hover {
+  border-color: var(--accent-2);
+  background: var(--accent-soft);
+}
+
+.room-pins-preview {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.room-pins-list {
+  list-style: none;
+  margin: 0.15rem 0 0;
+  padding: 0;
+  display: grid;
+  gap: 0.35rem;
+  max-height: 12rem;
+  overflow-y: auto;
+}
+
+.pin-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.pin-item-copy {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 0.15rem;
+}
+
+.pin-item-meta {
+  color: var(--accent-2);
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.pin-item-text {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.pin-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex: none;
 }
 
 .room-topic-label {
@@ -1677,6 +1768,12 @@ main {
   box-shadow: var(--shadow-sm);
 }
 #messages li.msg.mentioned {
+  box-shadow: inset 3px 0 0 var(--mention-accent);
+}
+#messages li.msg.pinned {
+  box-shadow: inset 3px 0 0 var(--accent-2);
+}
+#messages li.msg.pinned.mentioned {
   box-shadow: inset 3px 0 0 var(--mention-accent);
 }
 #messages .system {

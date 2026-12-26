@@ -196,6 +196,7 @@ public final class Protocol {
             long messageSeq,
             String expiresAt,
             String topic,
+            List<MessagePayload> pins,
             List<String> users,
             Map<String, String> roles,
             List<String> mutedUsers,
@@ -205,6 +206,18 @@ public final class Protocol {
                 String username,
                 boolean reconnected,
                 List<MessagePayload> history,
+                RoomStatus roomStatus,
+                UsersPayload usersPayload,
+                String role) {
+            return of(room, username, reconnected, history, List.of(), roomStatus, usersPayload, role);
+        }
+
+        static WelcomePayload of(
+                String room,
+                String username,
+                boolean reconnected,
+                List<MessagePayload> history,
+                List<MessagePayload> pins,
                 RoomStatus roomStatus,
                 UsersPayload usersPayload,
                 String role) {
@@ -222,6 +235,7 @@ public final class Protocol {
                     roomStatus.messageSeq() != null ? roomStatus.messageSeq() : 0L,
                     roomStatus.expiresAt(),
                     roomStatus.topic(),
+                    pins != null && !pins.isEmpty() ? pins : List.of(),
                     usersPayload.users(),
                     usersPayload.roles(),
                     usersPayload.mutedUsers(),
@@ -272,6 +286,9 @@ public final class Protocol {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     record TopicPayload(String type, String room, String topic, String by) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record PinsPayload(String type, String room, List<MessagePayload> pins) {}
 
     record ErrorResponse(String error) {}
 }

@@ -305,6 +305,10 @@ public final class Room {
         }
     }
 
+    public boolean canPin(String actor) {
+        return canManageTopic(actor);
+    }
+
     static String normalizeTopic(String raw) {
         if (raw == null) {
             return "";
