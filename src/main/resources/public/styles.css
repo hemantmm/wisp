@@ -1464,6 +1464,14 @@ main {
   white-space: nowrap;
   cursor: pointer;
 }
+#messages .toolbar-id {
+  padding: 0 0.35rem 0 0.45rem;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-variant-numeric: tabular-nums;
+  user-select: all;
+}
 #messages .toolbar-btn:hover {
   background: var(--surface-hover);
   color: var(--ink);

@@ -190,6 +190,9 @@ let notifyEnabled = localStorage.getItem(NOTIFY_KEY) === "true"
   && Notification.permission === "granted";
 let audioCtx = null;
 const roomSeenSeq = new Map();
+const idToShort = new Map();
+const shortToId = new Map();
+let nextShortId = 1;
 let latestRooms = [];
 
 function updateDocumentTitle() {
@@ -365,6 +368,9 @@ function handle(data) {
       setTarget(null);
       endedTranscript = null;
       syncEndedExportControls();
+      idToShort.clear();
+      shortToId.clear();
+      nextShortId = 1;
       closeSearchBar({ clear: true, restoreFocus: false });
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       messages.replaceChildren();
@@ -993,6 +999,36 @@ function syncPickerReactions(item, data) {
   }
 }
 
+function shortIdForMessage(id) {
+  if (!id) return null;
+  if (idToShort.has(id)) return idToShort.get(id);
+  const assigned = nextShortId++;
+  idToShort.set(id, assigned);
+  shortToId.set(assigned, id);
+  return assigned;
+}
+
+function resolveMessageTarget(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  const numeric = trimmed.startsWith("#") ? trimmed.slice(1) : trimmed;
+  let id = trimmed;
+  if (/^\d+$/.test(numeric)) {
+    const mapped = shortToId.get(Number(numeric));
+    if (mapped) id = mapped;
+  }
+  const item = messages.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  if (!item || !item._msgData) return null;
+  return { id, item, data: item._msgData };
+}
+
+function canDeleteMessage(data) {
+  if (!data || data.deleted) return false;
+  if (sameName(data.from, me)) return true;
+  return messageKind(data) === "chat"
+    && (myRole === "owner" || (myRole === "moderator" && roleFor(data.from) === "member"));
+}
+
 function renderMessage(data) {
   lastSystem = "";
   const kind = messageKind(data);
@@ -1005,6 +1041,10 @@ function renderMessage(data) {
     item.addEventListener("focusin", () => syncModerationAction(item));
   }
   item._msgData = data;
+  const shortId = shortIdForMessage(data.id);
+  if (shortId != null) {
+    item.dataset.shortId = String(shortId);
+  }
 
   const isMine = sameName(data.from, me);
   const isMention = !isMine && kind === "chat" && !data.deleted && mentionsMe(data.text || "");
@@ -1028,7 +1068,7 @@ function renderMessage(data) {
     toolbar = null;
     item.classList.remove("toolbar-open", "picker-open", "picker-expanded");
   } else if (!toolbar) {
-    toolbar = messageToolbar(data, item);
+    toolbar = messageToolbar(data, item, shortId);
     item.prepend(toolbar);
     syncModerationAction(item);
   } else {
@@ -1146,7 +1186,8 @@ function renderMessage(data) {
   const isoTime = data.time || new Date().toISOString();
   if (time.dateTime !== isoTime) time.dateTime = isoTime;
   if (time.textContent !== timeText) time.textContent = timeText;
-  if (item.title !== timeText) item.title = timeText;
+  const fullTitle = shortId != null ? `#${shortId} · ${timeText}` : timeText;
+  if (item.title !== fullTitle) item.title = fullTitle;
 
   const seen = (data.seen || []).filter((name) => !sameName(name, data.from));
   const seenText = seen.length ? `Seen by ${seen.join(", ")}` : "";
@@ -1388,11 +1429,18 @@ function reactionRow(data) {
   return row;
 }
 
-function messageToolbar(data, item) {
+function messageToolbar(data, item, shortId = null) {
   const bar = document.createElement("div");
   bar.className = "msg-toolbar";
   bar.setAttribute("role", "toolbar");
   bar.setAttribute("aria-label", "Message actions");
+
+  if (shortId != null) {
+    const idBadge = document.createElement("span");
+    idBadge.className = "toolbar-id";
+    idBadge.textContent = `#${shortId}`;
+    bar.append(idBadge);
+  }
 
   const reactBtn = document.createElement("button");
   reactBtn.type = "button";
@@ -1567,7 +1615,7 @@ function syncModerationAction(item) {
   if (data.deleted || messageKind(data) !== "chat" || sameName(data.from, me)) return;
   const bar = item.querySelector(":scope > .msg-toolbar");
   const existing = bar.querySelector(".mod-delete");
-  const allowed = myRole === "owner" || (myRole === "moderator" && roleFor(data.from) === "member");
+  const allowed = canDeleteMessage(data);
   if (!allowed) {
     existing?.remove();
     return;
@@ -1693,6 +1741,11 @@ function pruneMessageElementTracking(el) {
   if (id) {
     pendingSeen.delete(id);
     sentSeenIds.delete(id);
+    const shortId = idToShort.get(id);
+    if (shortId !== undefined) {
+      idToShort.delete(id);
+      shortToId.delete(shortId);
+    }
   }
 }
 
@@ -2274,6 +2327,9 @@ function resetToJoinScreen(clearText = false) {
   stopClock();
   connection.stopTimers();
   resetSeenTracking();
+  idToShort.clear();
+  shortToId.clear();
+  nextShortId = 1;
   typingUntil.clear();
   renderTyping();
   clearComposeContext();
@@ -2804,7 +2860,13 @@ joinForm.addEventListener("submit", (event) => {
 
 const SLASH_COMMANDS = [
   { name: "/msg", usage: "/msg <user> <text>", desc: "Send private whisper", roles: ["owner", "moderator", "member"] },
+  { name: "/reply", usage: "/reply <#num|id> [text]", desc: "Reply to a message", roles: ["owner", "moderator", "member"] },
+  { name: "/edit", usage: "/edit <#num|id> [text]", desc: "Edit your message", roles: ["owner", "moderator", "member"] },
+  { name: "/delete", usage: "/delete <#num|id>", desc: "Delete a message", roles: ["owner", "moderator", "member"] },
+  { name: "/react", usage: "/react <#num|id> <emoji>", desc: "Toggle a reaction", roles: ["owner", "moderator", "member"] },
   { name: "/join", usage: "/join <room> [access]", desc: "Switch or create room", roles: ["owner", "moderator", "member"] },
+  { name: "/room", usage: "/room", desc: "Show current room", roles: ["owner", "moderator", "member"] },
+  { name: "/rooms", usage: "/rooms", desc: "List open public rooms", roles: ["owner", "moderator", "member"] },
   { name: "/kick", usage: "/kick <user>", desc: "Remove user from room", roles: ["owner", "moderator"] },
   { name: "/mute", usage: "/mute <user>", desc: "Mute user in room", roles: ["owner", "moderator"] },
   { name: "/unmute", usage: "/unmute <user>", desc: "Unmute user in room", roles: ["owner", "moderator"] },
@@ -2844,10 +2906,45 @@ function mentionAtCaret() {
   return { prefix: match[1].toLowerCase(), start: caret - match[1].length - 1, end: caret + suffix.length };
 }
 
+function messageTargetSuggestions(cmd, rawPrefix) {
+  const needle = rawPrefix.replace(/^#/, "").toLowerCase();
+  const candidates = [];
+  for (let i = messages.children.length - 1; i >= 0; i -= 1) {
+    const el = messages.children[i];
+    if (!el.classList.contains("msg") || !el._msgData) continue;
+    const data = el._msgData;
+    if (data.deleted) continue;
+    if (cmd === "/edit" && !sameName(data.from, me)) continue;
+    if (cmd === "/delete" && !canDeleteMessage(data)) continue;
+    const shortId = el.dataset.shortId || "";
+    const token = shortId ? `#${shortId}` : (data.id || "");
+    if (!token) continue;
+    const text = String(data.text || "").replace(/\s+/g, " ").trim();
+    if (needle) {
+      const hay = `${shortId} ${data.id || ""} ${data.from || ""} ${text}`.toLowerCase();
+      if (!hay.includes(needle)) continue;
+    }
+    const snippet = text.length > 44 ? `${text.slice(0, 41)}…` : text;
+    candidates.push({
+      name: `${cmd} ${token}`,
+      usage: `${token} · ${data.from || "unknown"}`,
+      desc: snippet,
+      insertText: `${cmd} ${token}${cmd === "/delete" ? "" : " "}`
+    });
+    if (candidates.length >= 8) break;
+  }
+  return candidates;
+}
+
 function updateSuggestions() {
   const value = textInput.value;
   if (!editingId && value.startsWith("/") && !/\s/.test(value)) {
     suggestions = SLASH_COMMANDS.filter(cmd => cmd.roles.includes(myRole) && cmd.name.startsWith(value.toLowerCase()));
+  } else if (!editingId && /^\/(?:reply|edit|delete|react)\s+[^\s]*$/i.test(value)) {
+    const space = value.indexOf(" ");
+    const cmd = value.slice(0, space).toLowerCase();
+    const rawPrefix = value.slice(space + 1);
+    suggestions = messageTargetSuggestions(cmd, rawPrefix);
   } else {
     const mention = mentionAtCaret();
     if (!mention) {
@@ -2894,7 +2991,9 @@ function updateSuggestions() {
 }
 
 function applySuggestion(option) {
-  if (option.name.startsWith("@")) {
+  if (option.insertText !== undefined) {
+    textInput.value = option.insertText;
+  } else if (option.name.startsWith("@")) {
     const mention = mentionAtCaret();
     if (mention && option.name.slice(1).toLowerCase().startsWith(mention.prefix)) {
       const suffix = textInput.value.slice(mention.end);
@@ -2948,6 +3047,129 @@ async function runSlashCommand(raw) {
       const payload = { type: "pm", to: target, text: body };
       if (replyTo) payload.replyTo = replyTo.id;
       send(payload);
+      return true;
+    }
+    case "/reply": {
+      const spaceIdx = rest.indexOf(" ");
+      const idToken = (spaceIdx > 0 ? rest.slice(0, spaceIdx) : rest).trim();
+      const body = spaceIdx > 0 ? rest.slice(spaceIdx + 1).trim() : "";
+      if (!idToken) {
+        showToast("Usage: /reply <#num|id> <text>", "error");
+        return false;
+      }
+      const target = resolveMessageTarget(idToken);
+      if (!target || target.data.deleted) {
+        showToast("Message not found. Use #num or ID from a recent message.", "error");
+        return false;
+      }
+      if (!body) {
+        startReply(target.data);
+        textInput.value = "";
+        resizeComposer();
+        return "keep-context";
+      }
+      if (body.length > MAX_TEXT) {
+        showToast(`Messages can be at most ${MAX_TEXT} characters.`, "error");
+        return false;
+      }
+      if (messageKind(target.data) === "pm") {
+        const recipient = sameName(target.data.from, me) ? target.data.to : target.data.from;
+        if (!recipient) {
+          showToast("Could not determine the recipient for this whisper.", "error");
+          return false;
+        }
+        send({ type: "pm", to: recipient, text: body, replyTo: target.id });
+      } else {
+        send({ type: "chat", text: body, replyTo: target.id });
+      }
+      return true;
+    }
+    case "/edit": {
+      const spaceIdx = rest.indexOf(" ");
+      const idToken = (spaceIdx > 0 ? rest.slice(0, spaceIdx) : rest).trim();
+      const body = spaceIdx > 0 ? rest.slice(spaceIdx + 1).trim() : "";
+      if (!idToken) {
+        showToast("Usage: /edit <#num|id> <text>", "error");
+        return false;
+      }
+      const target = resolveMessageTarget(idToken);
+      if (!target || target.data.deleted) {
+        showToast("Message not found. Use #num or ID from a recent message.", "error");
+        return false;
+      }
+      if (!sameName(target.data.from, me)) {
+        showToast("You can only edit your own messages.", "error");
+        return false;
+      }
+      if (!body) {
+        startEdit(target.data);
+        return "keep-context";
+      }
+      if (body.length > MAX_TEXT) {
+        showToast(`Messages can be at most ${MAX_TEXT} characters.`, "error");
+        return false;
+      }
+      send({ type: "edit", id: target.id, text: body });
+      return true;
+    }
+    case "/delete": {
+      if (!parts[1]) {
+        showToast("Usage: /delete <#num|id>", "error");
+        return false;
+      }
+      const target = resolveMessageTarget(parts[1]);
+      if (!target || target.data.deleted) {
+        showToast("Message not found. Use #num or ID from a recent message.", "error");
+        return false;
+      }
+      if (!canDeleteMessage(target.data)) {
+        showToast("You can only delete your own messages or messages from users you moderate.", "error");
+        return false;
+      }
+      send({ type: "delete", id: target.id });
+      return true;
+    }
+    case "/react": {
+      const spaceIdx = rest.indexOf(" ");
+      if (spaceIdx <= 0) {
+        showToast("Usage: /react <#num|id> <emoji>", "error");
+        return false;
+      }
+      const idToken = rest.slice(0, spaceIdx).trim();
+      const emoji = rest.slice(spaceIdx + 1).trim();
+      if (!idToken || !emoji) {
+        showToast("Usage: /react <#num|id> <emoji>", "error");
+        return false;
+      }
+      const target = resolveMessageTarget(idToken);
+      if (!target || target.data.deleted) {
+        showToast("Message not found. Use #num or ID from a recent message.", "error");
+        return false;
+      }
+      if (emoji.length > 16 || !/[^\x00-\x7F]/.test(emoji)) {
+        showToast("Enter a valid emoji to react.", "error");
+        return false;
+      }
+      send({ type: "react", id: target.id, emoji });
+      return true;
+    }
+    case "/room": {
+      const privacy = roomPrivate ? (roomHasPassword ? "private · password" : "private · invite-only") : "public";
+      const expiry = roomExpiresAt
+        ? (roomExpiresAt <= Date.now() ? "ending" : `ends in ${formatRemaining(roomExpiresAt - Date.now())}`)
+        : "ends when the last person leaves";
+      addSystem(`Current room: #${currentRoom} (${privacy} · ${expiry})`);
+      return true;
+    }
+    case "/rooms": {
+      let open = latestRooms.filter((r) => r.open);
+      if (!open.length) {
+        await refreshActiveRooms();
+        open = latestRooms.filter((r) => r.open);
+      }
+      addSystem(open.length
+        ? `Active public rooms: ${open.map((r) => `#${r.room} (${r.users})`).join(", ")}`
+        : "No active public rooms right now.");
       return true;
     }
     case "/join":
@@ -3060,9 +3282,11 @@ composer.addEventListener("submit", async (event) => {
     closeSuggestions();
     const ok = await runSlashCommand(text);
     if (ok) {
-      textInput.value = "";
-      resizeComposer();
-      clearComposeContext();
+      if (ok !== "keep-context") {
+        textInput.value = "";
+        resizeComposer();
+        clearComposeContext();
+      }
     }
     return;
   }

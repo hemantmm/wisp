@@ -77,6 +77,7 @@ java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient localhost 8080 engineer
 - `/invite` — create an invite link for a private room (owner only)
 - `/invites` / `/revokeinvite <token>` — list or revoke invite links (owner only)
 - `/room` — view current room
+- `/rooms` — list active public rooms
 - `/msg <user> <text>` — send a private whisper
 - `/reply <id> <text>` — reply to a recent message (replies to whispers stay private)
 - `/edit <id> <text>` — edit one of your messages
@@ -92,7 +93,7 @@ java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient localhost 8080 engineer
 - `/help` — display commands
 - `/quit` — disconnect
 
-Message IDs are shown alongside messages; use the full ID with message commands. In the browser, you can mark a new room private when creating it or use the owner-only **Room access** controls to manage privacy and invite links.
+Message IDs (`#num` or full ID) are shown alongside messages in the CLI and in the browser message toolbar; both clients support the same slash commands. In the browser, you can also mark a new room private when creating it or use the owner-only **Room access** controls to manage privacy and invite links.
 
 ## Deploy
 

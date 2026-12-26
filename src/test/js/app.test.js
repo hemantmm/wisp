@@ -1885,3 +1885,131 @@ test("exports room transcript in Markdown and JSON via button and /export slash 
     env.cleanup();
   }
 });
+
+test("supports /reply, /edit, /delete, /react, /room, and /rooms slash commands with #num IDs", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "rooms",
+      rooms: [
+        { room: "general", open: true, users: 2 },
+        { room: "engineering", open: true, users: 4 }
+      ]
+    });
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "member",
+      open: true,
+      users: ["alice", "bob"],
+      roles: { alice: "member", bob: "member" },
+      history: [
+        { type: "chat", id: "msg-1", from: "bob", text: "Hello room", time: "2026-12-26T10:00:00Z" },
+        { type: "chat", id: "msg-2", from: "alice", text: "Original typo", time: "2026-12-26T10:01:00Z" },
+        { type: "pm", id: "msg-3", from: "bob", to: "alice", text: "Secret pm", time: "2026-12-26T10:02:00Z" }
+      ]
+    });
+
+    const messagesEl = env.doc.getElementById("messages");
+    const input = env.doc.getElementById("text");
+    const composer = env.doc.getElementById("composer");
+    const menu = env.doc.getElementById("slash-menu");
+
+    // Short IDs assigned and shown in toolbar
+    assert.equal(messagesEl.querySelector('[data-id="msg-1"] .toolbar-id').textContent, "#1");
+    assert.equal(messagesEl.querySelector('[data-id="msg-2"] .toolbar-id').textContent, "#2");
+    assert.equal(messagesEl.querySelector('[data-id="msg-3"] .toolbar-id').textContent, "#3");
+
+    // Autocomplete suggests new commands and message targets for /edit
+    input.value = "/re";
+    input.selectionStart = input.selectionEnd = input.value.length;
+    input.dispatchEvent({ type: "input" });
+    assert.ok(menu.children.some((li) => li.textContent.includes("/reply")));
+    assert.ok(menu.children.some((li) => li.textContent.includes("/react")));
+
+    input.value = "/edit ";
+    input.selectionStart = input.selectionEnd = input.value.length;
+    input.dispatchEvent({ type: "input" });
+    assert.equal(menu.hidden, false);
+    assert.equal(menu.children.length, 1);
+    assert.match(menu.children[0].textContent, /#2.*Original typo/);
+    input.dispatchEvent({ type: "keydown", key: "Tab" });
+    assert.equal(input.value, "/edit #2 ");
+
+    // /reply <#num> <text> works for public and keeps whisper replies private
+    ws.sent.length = 0;
+    input.value = "/reply #1 Hi Bob!";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [{ type: "chat", text: "Hi Bob!", replyTo: "msg-1" }]);
+
+    ws.sent.length = 0;
+    input.value = "/reply #3 Whisper back";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [{ type: "pm", to: "bob", text: "Whisper back", replyTo: "msg-3" }]);
+
+    // /reply <#num> without text opens interactive reply composer
+    input.value = "/reply #1";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(env.doc.getElementById("compose-context").hidden, false);
+    assert.equal(env.doc.getElementById("compose-label").textContent, "Replying to bob");
+    env.doc.getElementById("compose-cancel").click();
+
+    // /edit <#num> <text> and /edit <#num> without text
+    ws.sent.length = 0;
+    input.value = "/edit #2 Fixed text";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [{ type: "edit", id: "msg-2", text: "Fixed text" }]);
+
+    input.value = "/edit #2";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(input.value, "Original typo");
+    assert.equal(env.doc.getElementById("compose-context").hidden, false);
+    env.doc.getElementById("compose-cancel").click();
+
+    // /react <#num> <emoji>
+    ws.sent.length = 0;
+    input.value = "/react msg-1 👍";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [{ type: "react", id: "msg-1", emoji: "👍" }]);
+
+    // /delete denies member deleting another user's message, allows own
+    ws.sent.length = 0;
+    input.value = "/delete #1";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(ws.sent.length, 0);
+
+    input.value = "/delete #2";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [{ type: "delete", id: "msg-2" }]);
+
+    // /room and /rooms output system notices
+    input.value = "/room";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    const systems1 = messagesEl.querySelectorAll(".system").map((el) => el.textContent);
+    assert.ok(systems1.some((t) => t.includes("Current room: #general")));
+
+    input.value = "/rooms";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    const systems2 = messagesEl.querySelectorAll(".system").map((el) => el.textContent);
+    assert.ok(systems2.some((t) => t.includes("#engineering (4)")));
+  } finally {
+    env.cleanup();
+  }
+});
