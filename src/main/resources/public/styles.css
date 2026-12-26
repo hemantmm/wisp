@@ -306,6 +306,29 @@ h1 {
 
 #room-status { margin-bottom: 0.2rem; }
 
+.ended-export-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin: 0.45rem 0 0.75rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.ended-export-label {
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
+.ended-export-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
 #room-clock {
   margin: 0.15rem 0 0;
   color: var(--accent-2);
@@ -599,10 +622,11 @@ aside {
   margin: 0;
 }
 
-.sidebar-header-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
+.room-export-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.5rem;
 }
 
 .text-btn {

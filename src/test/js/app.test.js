@@ -1858,6 +1858,29 @@ test("exports room transcript in Markdown and JSON via button and /export slash 
     assert.equal(env.downloads.length, 3);
     assert.doesNotMatch(env.downloads[2].content, /### bob/);
     assert.match(env.downloads[2].content, /secret note/);
+
+    // Sidebar JSON button exports full transcript as JSON
+    env.doc.getElementById("export-json-btn").click();
+    assert.equal(env.downloads.length, 4);
+    assert.match(env.downloads[3].download, /^wisp-general-.*\.json$/);
+    assert.equal(JSON.parse(env.downloads[3].content).count, 2);
+
+    // When room expires or is ended by owner, transcript remains downloadable on the join screen
+    const endedWrap = env.doc.getElementById("ended-export-wrap");
+    assert.equal(endedWrap.hidden, true);
+    ws._receive({ type: "ended", room: "general", text: "This room was ended by bob. Every message is gone." });
+    assert.equal(env.doc.getElementById("join-screen").hidden, false);
+    assert.equal(endedWrap.hidden, false);
+    env.doc.getElementById("ended-export-md").click();
+    assert.equal(env.downloads.length, 5);
+    assert.match(env.downloads[4].content, /Hello world/);
+    env.doc.getElementById("ended-export-json").click();
+    assert.equal(env.downloads.length, 6);
+    assert.equal(JSON.parse(env.downloads[5].content).count, 2);
+
+    // Joining another room clears the ended-room snapshot
+    ws._receive({ type: "welcome", room: "lobby", username: "alice", users: ["alice"], history: [] });
+    assert.equal(endedWrap.hidden, true);
   } finally {
     env.cleanup();
   }

@@ -674,6 +674,17 @@ class ChatClientTest {
             assertEquals("general", exported.get("room"));
             assertEquals(5, exported.get("count"));
             assertEquals(5, ((List<?>) exported.get("messages")).size());
+
+            // After room ends (joined becomes false), /export still saves recent messages
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "ended",
+                    "room", "general",
+                    "text", "This room ended.")));
+            assertFalse(client.isJoined());
+            Path afterEndFile = tempDir.resolve("after-end.md");
+            assertFalse(client.processInputLine("/export md " + afterEndFile));
+            assertTrue(Files.exists(afterEndFile));
+            assertTrue(Files.readString(afterEndFile, StandardCharsets.UTF_8).contains("Deploying build v1"));
         } finally {
             System.setOut(origOut);
         }

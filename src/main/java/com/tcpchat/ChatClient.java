@@ -663,6 +663,9 @@ public final class ChatClient implements WebSocket.Listener {
                     joined = false;
                     allowReconnect = false;
                     printSystem(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
+                    if (!snapshotHistory().isEmpty()) {
+                        printSystem("You can still run /export [md|json] [path] to save recent messages.");
+                    }
                 }
                 case "replaced" -> {
                     pendingSwitchRoom.set(null);
@@ -1016,45 +1019,60 @@ public final class ChatClient implements WebSocket.Listener {
                 }
                 break;
             }
-            if (!joined) {
-                if ("/rooms".equalsIgnoreCase(line.trim())) {
-                    listActiveRooms();
-                    continue;
-                }
-                if (line.startsWith("/access ")) {
-                    String credential = line.substring("/access ".length()).trim();
-                    if (credential.isEmpty() || pendingUsername.isBlank()) {
-                        System.out.println("Usage: /access <invite token or password>");
-                        continue;
-                    }
-                    privateAccess = credential;
-                    send(joinPayload(currentRoom, pendingUsername, privateAccess));
-                    continue;
-                }
-                String username = line.trim();
-                if (!Username.isValid(username)) {
-                    System.out.println("Use 1–20 letters, digits, or underscores.");
-                    System.out.println(pendingUsername.isBlank()
-                            ? "Enter username:"
-                            : "Enter /access <invite token or password> to try again, or enter a username.");
-                    continue;
-                }
-                pendingUsername = username;
-                send(joinPayload(currentRoom, pendingUsername, privateAccess));
-                continue;
-            }
-            if (line.isEmpty()) {
-                continue;
-            }
-            if (handleCommand(line)) {
+            if (processInputLine(line)) {
                 userInitiatedClose = true;
-                send(new Protocol.SimpleRequest("leave"));
+                if (joined) {
+                    send(new Protocol.SimpleRequest("leave"));
+                }
                 ws.sendClose(WebSocket.NORMAL_CLOSURE, "quit");
                 break;
             }
         }
         userInitiatedClose = true;
         shutdownClient();
+    }
+
+    boolean processInputLine(String line) throws Exception {
+        if (line == null) {
+            return false;
+        }
+        if (!joined) {
+            String trimmed = line.trim();
+            if ("/rooms".equalsIgnoreCase(trimmed)) {
+                listActiveRooms();
+                return false;
+            }
+            if (line.startsWith("/access ")) {
+                String credential = line.substring("/access ".length()).trim();
+                if (credential.isEmpty() || pendingUsername.isBlank()) {
+                    System.out.println("Usage: /access <invite token or password>");
+                    return false;
+                }
+                privateAccess = credential;
+                send(joinPayload(currentRoom, pendingUsername, privateAccess));
+                return false;
+            }
+            String lowerCmd = trimmed.split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
+            if ("/export".equals(lowerCmd) || "/search".equals(lowerCmd)
+                    || "/filter".equals(lowerCmd) || "/help".equals(lowerCmd)
+                    || "/quit".equals(lowerCmd)) {
+                return handleCommand(line);
+            }
+            if (!Username.isValid(trimmed)) {
+                System.out.println("Use 1–20 letters, digits, or underscores.");
+                System.out.println(pendingUsername.isBlank()
+                        ? "Enter username:"
+                        : "Enter /access <invite token or password> to try again, or enter a username.");
+                return false;
+            }
+            pendingUsername = trimmed;
+            send(joinPayload(currentRoom, pendingUsername, privateAccess));
+            return false;
+        }
+        if (line.isEmpty()) {
+            return false;
+        }
+        return handleCommand(line);
     }
 
     /** @return true if the client should disconnect */

@@ -98,6 +98,11 @@ const filterEmptyTitle = document.getElementById("filter-empty-title");
 const filterEmptyCopy = document.getElementById("filter-empty-copy");
 const filterClearBtn = document.getElementById("filter-clear-btn");
 const exportChatBtn = document.getElementById("export-chat-btn");
+const exportJsonBtn = document.getElementById("export-json-btn");
+const endedExportWrap = document.getElementById("ended-export-wrap");
+const endedExportLabel = document.getElementById("ended-export-label");
+const endedExportMdBtn = document.getElementById("ended-export-md");
+const endedExportJsonBtn = document.getElementById("ended-export-json");
 
 const NAME_KEY = "wisp.username";
 const TOKEN_KEY = "wisp.token";
@@ -178,6 +183,7 @@ let waitingForMentionMatch = false;
 let searchOpen = false;
 let searchQuery = "";
 let activeMessageFilter = "all";
+let endedTranscript = null;
 let soundMuted = localStorage.getItem(SOUND_MUTED_KEY) === "true";
 let notifyEnabled = localStorage.getItem(NOTIFY_KEY) === "true"
   && typeof Notification !== "undefined"
@@ -357,10 +363,9 @@ function handle(data) {
       renderTyping();
       resetSeenTracking();
       setTarget(null);
-      if (modalBackdrop) {
-  modalBackdrop.hidden = true;
-}
-closeSearchBar({ clear: true, restoreFocus: false });
+      endedTranscript = null;
+      syncEndedExportControls();
+      closeSearchBar({ clear: true, restoreFocus: false });
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       messages.replaceChildren();
       applyRoom(data);
@@ -383,6 +388,10 @@ closeSearchBar({ clear: true, restoreFocus: false });
     case "ended":
       if (data.room && data.room !== currentRoom) {
         break;
+      }
+      {
+        const snapshot = collectTranscriptMessages(false);
+        endedTranscript = snapshot.length ? { room: currentRoom, items: snapshot } : null;
       }
       resetToJoinScreen(true);
       showJoinScreen();
@@ -422,6 +431,7 @@ closeSearchBar({ clear: true, restoreFocus: false });
       break;
     case "kicked":
       if (data.room && data.room !== currentRoom) break;
+      endedTranscript = null;
       resetToJoinScreen(true);
       showJoinScreen();
       updateDocumentTitle();
@@ -429,6 +439,7 @@ closeSearchBar({ clear: true, restoreFocus: false });
       break;
     case "replaced":
       if (data.room && data.room !== currentRoom) break;
+      endedTranscript = null;
       resetToJoinScreen(true);
       connection.close();
       showJoinScreen();
@@ -1880,6 +1891,7 @@ function showJoinScreen() {
     resumeCopy.hidden = true;
   }
   refreshRoomOffer();
+  syncEndedExportControls();
   if (!connection.isOpen()) {
     refreshActiveRooms();
   }
@@ -2257,10 +2269,7 @@ function resetToJoinScreen(clearText = false) {
   if (emptyRoomCard) emptyRoomCard.hidden = true;
   if (activeModalCleanup) activeModalCleanup(null);
   closeSuggestions();
-  if (modalBackdrop) {
-  modalBackdrop.hidden = true;
-}
-closeSearchBar({ clear: true, restoreFocus: false });
+  closeSearchBar({ clear: true, restoreFocus: false });
   closePeople();
   stopClock();
   connection.stopTimers();
@@ -2279,6 +2288,7 @@ closeSearchBar({ clear: true, restoreFocus: false });
 }
 
 async function exitRoom() {
+  endedTranscript = null;
   resetToJoinScreen(true);
   if (connection.isOpen()) {
     send({ type: "leave" });
@@ -3680,9 +3690,22 @@ function downloadTranscriptFile(filename, content, mimeType) {
   }
 }
 
-function exportRoomTranscript({ format = "md", filteredOnly = false } = {}) {
-  if (!joined) return;
-  const items = collectTranscriptMessages(filteredOnly);
+function syncEndedExportControls() {
+  if (!endedExportWrap) return;
+  if (!endedTranscript || !endedTranscript.items.length) {
+    endedExportWrap.hidden = true;
+    if (endedExportLabel) endedExportLabel.textContent = "";
+    return;
+  }
+  endedExportWrap.hidden = false;
+  if (endedExportLabel) {
+    const count = endedTranscript.items.length;
+    const countLabel = count === 1 ? "1 message" : `${count} messages`;
+    endedExportLabel.textContent = `Save transcript from #${endedTranscript.room} (${countLabel}) before joining another room:`;
+  }
+}
+
+function downloadTranscriptSnapshot(roomName, items, format = "md", filteredOnly = false) {
   if (!items.length) {
     showToast(filteredOnly ? "No matching messages to export." : "No messages to export yet.", "info");
     return;
@@ -3693,17 +3716,42 @@ function exportRoomTranscript({ format = "md", filteredOnly = false } = {}) {
   const ext = format === "json" ? "json" : "md";
   const mimeType = format === "json" ? "application/json" : "text/markdown";
   const content = format === "json"
-    ? buildJsonTranscript(currentRoom, exportedAt, items)
-    : buildMarkdownTranscript(currentRoom, exportedAt, items, filteredOnly);
-  const filename = `wisp-${currentRoom}-${stamp}.${ext}`;
+    ? buildJsonTranscript(roomName, exportedAt, items)
+    : buildMarkdownTranscript(roomName, exportedAt, items, filteredOnly);
+  const filename = `wisp-${roomName}-${stamp}.${ext}`;
   downloadTranscriptFile(filename, content, mimeType);
   const label = items.length === 1 ? "1 message" : `${items.length} messages`;
   showToast(`Exported ${label} to ${filename}.`, "success");
 }
 
+function exportRoomTranscript({ format = "md", filteredOnly = false } = {}) {
+  if (!joined) return;
+  downloadTranscriptSnapshot(currentRoom, collectTranscriptMessages(filteredOnly), format, filteredOnly);
+}
+
 if (exportChatBtn) {
   exportChatBtn.addEventListener("click", () => {
     exportRoomTranscript({ format: "md", filteredOnly: false });
+  });
+}
+
+if (exportJsonBtn) {
+  exportJsonBtn.addEventListener("click", () => {
+    exportRoomTranscript({ format: "json", filteredOnly: false });
+  });
+}
+
+if (endedExportMdBtn) {
+  endedExportMdBtn.addEventListener("click", () => {
+    if (!endedTranscript) return;
+    downloadTranscriptSnapshot(endedTranscript.room, endedTranscript.items, "md", false);
+  });
+}
+
+if (endedExportJsonBtn) {
+  endedExportJsonBtn.addEventListener("click", () => {
+    if (!endedTranscript) return;
+    downloadTranscriptSnapshot(endedTranscript.room, endedTranscript.items, "json", false);
   });
 }
 
@@ -3716,6 +3764,7 @@ if (searchExportBtn) {
 if (modalBackdrop) {
   modalBackdrop.hidden = true;
 }
+syncEndedExportControls();
 closeSearchBar({ clear: true, restoreFocus: false });
 
 window.addEventListener("storage", (event) => {

@@ -41,6 +41,13 @@
           <input id="join-password" type="password" maxlength="128" autocomplete="current-password">
         </label>
         <p id="room-status" class="lede" hidden></p>
+        <div id="ended-export-wrap" class="ended-export-wrap" hidden>
+          <span id="ended-export-label" class="ended-export-label"></span>
+          <div class="ended-export-actions">
+            <button type="button" id="ended-export-md" class="text-btn">Save .md</button>
+            <button type="button" id="ended-export-json" class="text-btn">Save .json</button>
+          </div>
+        </div>
         <button type="submit" id="join-submit">Join the room</button>
       </form>
       <div id="join-rooms-wrap" class="join-rooms" hidden>
@@ -76,14 +83,15 @@
       <div class="sidebar-section">
         <div class="sidebar-section-header">
           <span class="aside-label">Current room</span>
-          <div class="sidebar-header-actions">
-            <button type="button" id="export-chat-btn" class="text-btn" title="Export room transcript">Export</button>
-            <button type="button" id="copy-link" class="text-btn" title="Copy room invite link">Copy link</button>
-          </div>
+          <button type="button" id="copy-link" class="text-btn" title="Copy room invite link">Copy link</button>
         </div>
         <div class="current-room-badge">
           <span class="hash-mark">#</span>
           <span id="sidebar-room-name">general</span>
+        </div>
+        <div class="room-export-controls">
+          <button type="button" id="export-chat-btn" class="text-btn" title="Export room transcript as Markdown">Export .md</button>
+          <button type="button" id="export-json-btn" class="text-btn" title="Export room transcript as JSON">Export .json</button>
         </div>
       </div>
 
