@@ -371,20 +371,45 @@ function createHarness(options = {}) {
       if (!list) return;
       const idx = list.indexOf(fn);
       if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(event) {
+      event.target = event.target || this;
+      event.preventDefault = event.preventDefault || (() => {});
+      event.stopPropagation = event.stopPropagation || (() => {});
+      for (const fn of [...(this._listeners.get(event.type) || [])]) {
+        fn(event);
+      }
     }
   };
   const root = new MockElement("html", doc);
   root._isRoot = true;
   doc.documentElement = root;
   const body = new MockElement("body", doc);
+  doc.body = body;
   root.append(body);
 
-  const idTags = [...INDEX_HTML.matchAll(/<([a-z0-9]+)[^>]*\sid="([^"]+)"/gi)];
-  for (const [, tag, id] of idTags) {
+  const idTags = [...INDEX_HTML.matchAll(/<([a-z0-9]+)([^>]*\sid="([^"]+)"[^>]*)>/gi)];
+  for (const [, tag, attrs, id] of idTags) {
     const el = doc.createElement(tag);
     el.id = id;
     if (id === "modal-input-wrap") el.classList.add("modal-input-wrap");
+    const filterMatch = attrs.match(/\sdata-filter="([^"]+)"/i);
+    if (filterMatch) {
+      el.dataset.filter = filterMatch[1];
+      el.classList.add("filter-chip");
+    }
+    const pressedMatch = attrs.match(/\saria-pressed="([^"]+)"/i);
+    if (pressedMatch) {
+      el.setAttribute("aria-pressed", pressedMatch[1]);
+    }
     body.append(el);
+  }
+  const filterChipsHost = doc.getElementById("filter-chips");
+  if (filterChipsHost) {
+    for (const id of ["filter-all", "filter-whispers", "filter-mentions", "filter-links"]) {
+      const btn = doc.getElementById(id);
+      if (btn) filterChipsHost.append(btn);
+    }
   }
   const modalInputWrap = doc.createElement("div");
   modalInputWrap.className = "modal-input-wrap";
@@ -490,6 +515,47 @@ function createHarness(options = {}) {
     return { ok: true, json: async () => [] };
   });
 
+  const downloads = [];
+  const objectUrls = new Map();
+  let nextBlobId = 1;
+  class MockBlob {
+    constructor(parts, opts = {}) {
+      this.parts = parts;
+      this.type = opts.type || "";
+      this.text = parts.map((p) => String(p)).join("");
+    }
+  }
+  class MockURL extends URL {
+    static createObjectURL(blob) {
+      const url = `blob:wisp-test-${nextBlobId++}`;
+      objectUrls.set(url, blob);
+      return url;
+    }
+    static revokeObjectURL(url) {
+      objectUrls.delete(url);
+    }
+  }
+  const origCreateElement = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = origCreateElement(tag);
+    if (String(tag).toLowerCase() === "a") {
+      const origClick = el.click.bind(el);
+      el.click = () => {
+        if (el.download) {
+          const blob = objectUrls.get(el.href);
+          downloads.push({
+            download: el.download,
+            href: el.href,
+            content: blob ? blob.text : null,
+            type: blob ? blob.type : null
+          });
+        }
+        origClick();
+      };
+    }
+    return el;
+  };
+
   const windowListeners = new Map();
   const sandbox = {
     console,
@@ -506,7 +572,8 @@ function createHarness(options = {}) {
     Error,
     Promise,
     JSON,
-    URL,
+    Blob: MockBlob,
+    URL: MockURL,
     URLSearchParams,
     AbortController,
     document: doc,
@@ -557,6 +624,7 @@ function createHarness(options = {}) {
     doc,
     sockets,
     observers,
+    downloads,
     location: locationObj,
     cleanup() {
       for (const id of timers) global.clearTimeout(id);
@@ -1579,6 +1647,217 @@ test("completes room mentions at the caret by keyboard or click without sending 
     assert.equal(input.value, "hey @c");
     typeAt("email@ca");
     assert.equal(menu.hidden, true);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("filters room messages by whispers, mentions, links, and search query with Ctrl/Cmd+K", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "member",
+      open: true,
+      users: ["alice", "bob", "carol"],
+      roles: { alice: "member", bob: "member", carol: "member" },
+      history: [
+        { type: "chat", id: "m1", from: "bob", text: "Deploying build v1 now", time: "2026-12-26T10:00:00Z" },
+        { type: "pm", id: "m2", from: "carol", to: "alice", text: "secret deploy key rotated", time: "2026-12-26T10:01:00Z" },
+        { type: "chat", id: "m3", from: "bob", text: "hey @alice check the logs", time: "2026-12-26T10:02:00Z" },
+        { type: "chat", id: "m4", from: "alice", text: "pinging @bob on my side", time: "2026-12-26T10:03:00Z" },
+        {
+          type: "chat",
+          id: "m5",
+          from: "carol",
+          text: "Docs at https://example.com/deploy-guide",
+          time: "2026-12-26T10:04:00Z",
+          preview: { url: "https://example.com/deploy-guide", site: "Example", title: "Deploy Guide" }
+        },
+        { type: "chat", id: "m6", from: "bob", text: "", deleted: true, time: "2026-12-26T10:05:00Z" },
+        {
+          type: "chat",
+          id: "m7",
+          from: "carol",
+          text: "Done!",
+          time: "2026-12-26T10:06:00Z",
+          reply: { id: "m1", from: "bob", text: "Deploying build v1 now" }
+        }
+      ]
+    });
+
+    const messagesEl = env.doc.getElementById("messages");
+    const searchBar = env.doc.getElementById("message-search-bar");
+    const searchToggle = env.doc.getElementById("search-toggle");
+    const searchInput = env.doc.getElementById("search-input");
+    const searchCount = env.doc.getElementById("search-count");
+    const emptyFilter = env.doc.getElementById("filter-empty-state");
+    assert.equal(searchBar.hidden, true);
+    assert.equal(emptyFilter.hidden, true);
+
+    // Ctrl+K opens search bar and focuses input
+    env.doc.dispatchEvent({ type: "keydown", key: "k", ctrlKey: true });
+    assert.equal(searchBar.hidden, false);
+    assert.equal(searchToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(env.doc.activeElement, searchInput);
+
+    const visibleIds = () => messagesEl.children
+      .filter((el) => el.classList.contains("msg") && !el.hidden)
+      .map((el) => el.dataset.id);
+
+    // Filter: Whispers
+    env.doc.getElementById("filter-whispers").click();
+    assert.equal(messagesEl.classList.contains("is-filtering"), true);
+    assert.deepEqual(visibleIds(), ["m2"]);
+    assert.equal(messagesEl.querySelector(".system").hidden, true);
+    assert.equal(searchCount.textContent, "1 match");
+
+    // Filter: Mentions (only incoming mentions of alice, not alice's @bob)
+    env.doc.getElementById("filter-mentions").click();
+    assert.deepEqual(visibleIds(), ["m3"]);
+    assert.equal(searchCount.textContent, "1 match");
+
+    // Filter: Links
+    env.doc.getElementById("filter-links").click();
+    assert.deepEqual(visibleIds(), ["m5"]);
+
+    // Filter: All + text search matches across text, reply quote, and preview, and highlights hits
+    env.doc.getElementById("filter-all").click();
+    searchInput.value = "deploy";
+    searchInput.dispatchEvent({ type: "input" });
+    assert.deepEqual(visibleIds(), ["m1", "m2", "m5", "m7"]);
+    assert.equal(searchCount.textContent, "4 matches");
+    const m1Marks = messagesEl.querySelector('[data-id="m1"] .body').querySelectorAll("mark.search-hit");
+    assert.equal(m1Marks.length, 1);
+    assert.equal(m1Marks[0].textContent, "Deploy");
+
+    // Live incoming message updates active filter without counting hidden items as unread below
+    messagesEl.scrollTop = 0;
+    messagesEl.scrollHeight = 1000;
+    messagesEl.clientHeight = 500;
+    ws._receive({ type: "chat", id: "m8", from: "bob", text: "unrelated chatter", time: "2026-12-26T10:07:00Z" });
+    assert.equal(messagesEl.querySelector('[data-id="m8"]').hidden, true);
+    assert.equal(env.doc.getElementById("new-messages-btn").hidden, true);
+
+    ws._receive({ type: "chat", id: "m9", from: "bob", text: "deploy finished!", time: "2026-12-26T10:08:00Z" });
+    assert.equal(messagesEl.querySelector('[data-id="m9"]').hidden, false);
+    assert.equal(searchCount.textContent, "5 matches");
+
+    // Jumping to a quoted original message while filtered clears filter so the target is visible
+    searchInput.value = "Done!";
+    searchInput.dispatchEvent({ type: "input" });
+    assert.deepEqual(visibleIds(), ["m7"]);
+    messagesEl.querySelector('[data-id="m7"] button.quote').click();
+    assert.equal(messagesEl.querySelector('[data-id="m1"]').hidden, false);
+    assert.equal(messagesEl.classList.contains("is-filtering"), false);
+
+    // No matches shows empty state and Clear filters resets
+    searchInput.value = "nonexistent-needle";
+    searchInput.dispatchEvent({ type: "input" });
+    assert.deepEqual(visibleIds(), []);
+    assert.equal(emptyFilter.hidden, false);
+    assert.equal(searchCount.textContent, "No matches");
+    env.doc.getElementById("filter-clear-btn").click();
+    assert.equal(emptyFilter.hidden, true);
+    assert.equal(searchInput.value, "");
+    assert.equal(messagesEl.querySelector('[data-id="m1"] .body').querySelectorAll("mark.search-hit").length, 0);
+
+    // Escape clears query first, then closes search bar on second Escape
+    searchInput.value = "deploy";
+    searchInput.dispatchEvent({ type: "input" });
+    searchInput.dispatchEvent({ type: "keydown", key: "Escape" });
+    assert.equal(searchInput.value, "");
+    assert.equal(searchBar.hidden, false);
+    searchInput.dispatchEvent({ type: "keydown", key: "Escape" });
+    assert.equal(searchBar.hidden, true);
+    assert.equal(searchToggle.getAttribute("aria-expanded"), "false");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("exports room transcript in Markdown and JSON via button and /export slash command", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "member",
+      open: true,
+      users: ["alice", "bob"],
+      history: []
+    });
+
+    // Empty room refuses export gracefully
+    env.doc.getElementById("export-chat-btn").click();
+    assert.equal(env.downloads.length, 0);
+    assert.match(env.doc.getElementById("toast-region").textContent, /No messages to export/);
+
+    ws._receive({
+      type: "chat",
+      id: "e1",
+      from: "bob",
+      text: "Hello world",
+      time: "2026-12-26T10:00:00Z",
+      reactions: { "👍": ["alice"] }
+    });
+    ws._receive({
+      type: "pm",
+      id: "e2",
+      from: "alice",
+      to: "bob",
+      text: "secret note",
+      time: "2026-12-26T10:01:00Z",
+      reply: { id: "e1", from: "bob", text: "Hello world" }
+    });
+
+    // Sidebar export produces Markdown transcript
+    env.doc.getElementById("export-chat-btn").click();
+    assert.equal(env.downloads.length, 1);
+    assert.match(env.downloads[0].download, /^wisp-general-.*\.md$/);
+    assert.match(env.downloads[0].content, /# #general transcript/);
+    assert.match(env.downloads[0].content, /### bob — `2026-12-26T10:00:00\.000Z`\nHello world/);
+    assert.match(env.downloads[0].content, /whisper to bob/);
+    assert.match(env.downloads[0].content, /> bob: Hello world/);
+    assert.match(env.downloads[0].content, /👍 \(alice\)/);
+
+    // /export json downloads JSON transcript
+    const input = env.doc.getElementById("text");
+    const composer = env.doc.getElementById("composer");
+    input.value = "/export json";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(env.downloads.length, 2);
+    assert.match(env.downloads[1].download, /^wisp-general-.*\.json$/);
+    const parsed = JSON.parse(env.downloads[1].content);
+    assert.equal(parsed.room, "general");
+    assert.equal(parsed.count, 2);
+    assert.equal(parsed.messages.length, 2);
+    assert.equal(parsed.messages[1].type, "pm");
+
+    // /export md filtered exports only visible filtered messages
+    env.doc.getElementById("filter-whispers").click();
+    input.value = "/export md filtered";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(env.downloads.length, 3);
+    assert.doesNotMatch(env.downloads[2].content, /### bob/);
+    assert.match(env.downloads[2].content, /secret note/);
   } finally {
     env.cleanup();
   }

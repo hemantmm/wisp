@@ -85,6 +85,19 @@ const toastRegion = document.getElementById("toast-region");
 const soundToggle = document.getElementById("sound-toggle");
 const notifyToggle = document.getElementById("notify-toggle");
 const headerMuteBtn = document.getElementById("header-mute-btn");
+const searchToggleBtn = document.getElementById("search-toggle");
+const messageSearchBar = document.getElementById("message-search-bar");
+const searchInput = document.getElementById("search-input");
+const searchClearBtn = document.getElementById("search-clear");
+const searchCloseBtn = document.getElementById("search-close");
+const searchCountEl = document.getElementById("search-count");
+const searchExportBtn = document.getElementById("search-export-btn");
+const filterChips = [...document.querySelectorAll("#filter-chips [data-filter]")];
+const filterEmptyState = document.getElementById("filter-empty-state");
+const filterEmptyTitle = document.getElementById("filter-empty-title");
+const filterEmptyCopy = document.getElementById("filter-empty-copy");
+const filterClearBtn = document.getElementById("filter-clear-btn");
+const exportChatBtn = document.getElementById("export-chat-btn");
 
 const NAME_KEY = "wisp.username";
 const TOKEN_KEY = "wisp.token";
@@ -162,6 +175,9 @@ let highlightTimer;
 let suggestions = [];
 let suggestionIndex = 0;
 let waitingForMentionMatch = false;
+let searchOpen = false;
+let searchQuery = "";
+let activeMessageFilter = "all";
 let soundMuted = localStorage.getItem(SOUND_MUTED_KEY) === "true";
 let notifyEnabled = localStorage.getItem(NOTIFY_KEY) === "true"
   && typeof Notification !== "undefined"
@@ -341,6 +357,10 @@ function handle(data) {
       renderTyping();
       resetSeenTracking();
       setTarget(null);
+      if (modalBackdrop) {
+  modalBackdrop.hidden = true;
+}
+closeSearchBar({ clear: true, restoreFocus: false });
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       messages.replaceChildren();
       applyRoom(data);
@@ -354,6 +374,7 @@ function handle(data) {
         noteSeen(item, el);
       }
       replayingHistory = false;
+      refreshSearchSummary();
       scrollToBottom();
       updateEmptyRoomCard();
       textInput.focus();
@@ -869,9 +890,10 @@ function addSystem(text) {
   const item = document.createElement("li");
   item.className = "system";
   item.textContent = text;
+  item.hidden = isFilteringMessages();
   messages.append(item);
   trimRenderedMessages(!shouldScroll);
-  if (shouldScroll) scrollToBottom();
+  if (shouldScroll && !item.hidden) scrollToBottom();
 }
 
 function formatTime(iso) {
@@ -883,10 +905,14 @@ function formatTime(iso) {
 }
 
 function jumpToMessage(id) {
-  const target = messages.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  let target = messages.querySelector(`[data-id="${CSS.escape(id)}"]`);
   if (!target) {
     showToast("The original message is no longer in the displayed history.", "info");
     return;
+  }
+  if (target.hidden && isFilteringMessages()) {
+    resetMessageFilters();
+    target = messages.querySelector(`[data-id="${CSS.escape(id)}"]`) || target;
   }
   clearTimeout(highlightTimer);
   messages.querySelector(".reply-highlight")?.classList.remove("reply-highlight");
@@ -1049,12 +1075,14 @@ function renderMessage(data) {
       body.className = "body deleted";
       body.textContent = "This message was deleted";
       delete item.dataset.rawText;
+      delete item.dataset.highlightQuery;
     }
   } else if (created || body.classList.contains("deleted") || item.dataset.rawText !== text) {
     body.className = "body";
     body.replaceChildren();
     renderFormattedBody(body, text);
     item.dataset.rawText = text;
+    delete item.dataset.highlightQuery;
   }
 
   const hasPreview = !data.deleted && data.preview && /^https?:\/\//.test(data.preview.url || "");
@@ -1129,14 +1157,18 @@ function renderMessage(data) {
     trimRenderedMessages(!shouldScroll);
   }
   refreshGroupingAround(item);
+  applyFilterToMessage(item);
+  if (!replayingHistory) {
+    refreshSearchSummary();
+  }
   if (created) {
     if (!replayingHistory && kind === "chat") {
       roomSeenSeq.set(currentRoom, (roomSeenSeq.get(currentRoom) || 0) + 1);
     }
     updateEmptyRoomCard();
-    if (shouldScroll) {
+    if (shouldScroll && !item.hidden) {
       scrollToBottom();
-    } else if (!replayingHistory) {
+    } else if (!replayingHistory && !item.hidden) {
       unreadBelowCount += 1;
       showNewMessagesPill();
     }
@@ -1712,7 +1744,7 @@ function flushPendingSeen() {
 }
 
 function markMessageElementSeen(el) {
-  if (!el || !el.isConnected || !joined || document.hidden) return;
+  if (!el || el.hidden || !el.isConnected || !joined || document.hidden) return;
   const id = el.dataset.id;
   if (!id || el.dataset.unseen !== "true" || sentSeenIds.has(id)) return;
   delete el.dataset.unseen;
@@ -1726,7 +1758,7 @@ function markMessageElementSeen(el) {
 }
 
 function isElementVisibleInMessages(el) {
-  if (!el || !el.isConnected) return false;
+  if (!el || el.hidden || !el.isConnected) return false;
   const rootRect = messages.getBoundingClientRect();
   const rect = el.getBoundingClientRect();
   return rect.bottom > rootRect.top && rect.top < rootRect.bottom;
@@ -2225,6 +2257,10 @@ function resetToJoinScreen(clearText = false) {
   if (emptyRoomCard) emptyRoomCard.hidden = true;
   if (activeModalCleanup) activeModalCleanup(null);
   closeSuggestions();
+  if (modalBackdrop) {
+  modalBackdrop.hidden = true;
+}
+closeSearchBar({ clear: true, restoreFocus: false });
   closePeople();
   stopClock();
   connection.stopTimers();
@@ -2772,6 +2808,7 @@ const SLASH_COMMANDS = [
   { name: "/revokeinvite", usage: "/revokeinvite <token>", desc: "Revoke a private invite link", roles: ["owner"] },
   { name: "/endroom", usage: "/endroom", desc: "End and wipe room now", roles: ["owner"] },
   { name: "/users", usage: "/users", desc: "Show online users", roles: ["owner", "moderator", "member"] },
+  { name: "/export", usage: "/export [md|json] [filtered]", desc: "Download room transcript", roles: ["owner", "moderator", "member"] },
   { name: "/leave", usage: "/leave", desc: "Leave current room", roles: ["owner", "moderator", "member"] },
   { name: "/help", usage: "/help", desc: "List slash commands", roles: ["owner", "moderator", "member"] }
 ];
@@ -2973,6 +3010,22 @@ async function runSlashCommand(raw) {
       send({ type: "users" });
       addSystem(`Online in #${currentRoom}: ${onlineUsers.join(", ") || "(none)"}`);
       return true;
+    case "/export": {
+      const args = rest.toLowerCase().split(/\s+/).filter(Boolean);
+      let format = "md";
+      let filteredOnly = false;
+      for (const arg of args) {
+        if (arg === "json") format = "json";
+        else if (arg === "md" || arg === "markdown") format = "md";
+        else if (arg === "filtered" || arg === "matches") filteredOnly = true;
+        else {
+          showToast("Usage: /export [md|json] [filtered]", "error");
+          return false;
+        }
+      }
+      exportRoomTranscript({ format, filteredOnly });
+      return true;
+    }
     case "/leave":
     case "/quit":
       exitRoom();
@@ -3238,10 +3291,432 @@ document.addEventListener("click", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
+  if (joined && (!modalBackdrop || modalBackdrop.hidden) && !activeModalCleanup
+      && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
+      && String(event.key || "").toLowerCase() === "k") {
+    event.preventDefault();
+    openSearchBar();
+    return;
+  }
   if (event.key === "Escape") {
+    const insideSearch = Boolean(
+      searchOpen
+      && (document.activeElement === searchInput || event.target?.closest?.("#message-search-bar"))
+    );
+    if (insideSearch) {
+      event.preventDefault();
+      if (searchInput && searchInput.value.trim()) {
+        searchInput.value = "";
+        setSearchQuery("");
+      } else {
+        closeSearchBar({ clear: true, restoreFocus: true });
+      }
+      return;
+    }
     closeMessageToolbars();
   }
 });
+
+function isFilteringMessages() {
+  return activeMessageFilter !== "all" || searchQuery.trim().length > 0;
+}
+
+function hasMessageLink(data) {
+  if (!data || data.deleted) return false;
+  if (data.preview && /^https?:\/\//i.test(data.preview.url || "")) return true;
+  return /https?:\/\/[^\s<]+/i.test(data.text || "");
+}
+
+function matchesMessageFilter(data, filter, normalizedQuery) {
+  if (!data) return false;
+  const filtering = filter !== "all" || normalizedQuery.length > 0;
+  if (filtering && data.deleted) return false;
+  const kind = messageKind(data);
+  if (filter === "whispers" && kind !== "pm") return false;
+  if (filter === "mentions" && (sameName(data.from, me) || !mentionsMe(data.text || ""))) return false;
+  if (filter === "links" && !hasMessageLink(data)) return false;
+  if (!normalizedQuery) return true;
+  const haystack = [
+    data.text || "",
+    data.from || "",
+    kind === "pm" ? (data.to || "") : "",
+    data.reply ? `${data.reply.from || ""} ${data.reply.text || ""}` : "",
+    data.preview ? `${data.preview.title || ""} ${data.preview.site || ""} ${data.preview.url || ""}` : ""
+  ].join("\n").toLowerCase();
+  return haystack.includes(normalizedQuery);
+}
+
+function highlightTextNodes(parent, query) {
+  const needle = query.toLowerCase();
+  if (!needle) return;
+  for (const child of [...parent.childNodes]) {
+    if (child.nodeType === 3) {
+      const value = child.textContent;
+      const lower = value.toLowerCase();
+      let idx = lower.indexOf(needle);
+      if (idx === -1) continue;
+      const replacement = [];
+      let last = 0;
+      while (idx !== -1) {
+        if (idx > last) {
+          replacement.push(document.createTextNode(value.slice(last, idx)));
+        }
+        const mark = document.createElement("mark");
+        mark.className = "search-hit";
+        mark.textContent = value.slice(idx, idx + needle.length);
+        replacement.push(mark);
+        last = idx + needle.length;
+        idx = lower.indexOf(needle, last);
+      }
+      if (last < value.length) {
+        replacement.push(document.createTextNode(value.slice(last)));
+      }
+      const siblings = [...parent.childNodes];
+      const pos = siblings.indexOf(child);
+      if (pos >= 0) {
+        siblings.splice(pos, 1, ...replacement);
+        parent.replaceChildren(...siblings);
+      }
+    } else if (child.nodeType === 1) {
+      highlightTextNodes(child, query);
+    }
+  }
+}
+
+function applyFilterToMessage(item) {
+  if (!item || !item.classList?.contains("msg")) return;
+  const query = searchQuery.trim();
+  const normalizedQuery = query.toLowerCase();
+  const data = item._msgData;
+  const matched = matchesMessageFilter(data, activeMessageFilter, normalizedQuery);
+  item.hidden = !matched;
+
+  const body = item.querySelector(":scope > .body");
+  if (body && data && !data.deleted) {
+    const targetQuery = matched ? query : "";
+    if ((item.dataset.highlightQuery || "") !== targetQuery) {
+      body.replaceChildren();
+      renderFormattedBody(body, data.text || "");
+      if (targetQuery) {
+        highlightTextNodes(body, targetQuery);
+      }
+      item.dataset.highlightQuery = targetQuery;
+    }
+  }
+}
+
+function refreshSearchSummary() {
+  if (!messages) return;
+  const filtering = isFilteringMessages();
+  messages.classList.toggle("is-filtering", filtering);
+  let total = 0;
+  let matched = 0;
+  for (const child of messages.children) {
+    if (child.classList.contains("msg")) {
+      total += 1;
+      if (!child.hidden) matched += 1;
+    }
+  }
+  if (searchClearBtn) {
+    searchClearBtn.hidden = searchQuery.trim().length === 0;
+  }
+  if (searchExportBtn) {
+    searchExportBtn.hidden = !filtering || matched === 0;
+  }
+  if (searchCountEl) {
+    if (filtering) {
+      searchCountEl.textContent = matched === 0
+        ? "No matches"
+        : (matched === 1 ? "1 match" : `${matched} matches`);
+    } else {
+      searchCountEl.textContent = total === 0
+        ? ""
+        : (total === 1 ? "1 message" : `${total} messages`);
+    }
+  }
+  if (filterEmptyState) {
+    const showEmpty = Boolean(joined && filtering && total > 0 && matched === 0);
+    filterEmptyState.hidden = !showEmpty;
+    if (showEmpty && filterEmptyCopy) {
+      const q = searchQuery.trim();
+      const filterNames = { whispers: "whispers", mentions: "mentions", links: "links" };
+      if (q && activeMessageFilter !== "all") {
+        filterEmptyCopy.textContent = `No ${filterNames[activeMessageFilter]} matched "${q}" in #${currentRoom}.`;
+      } else if (q) {
+        filterEmptyCopy.textContent = `Nothing in #${currentRoom} matched "${q}".`;
+      } else {
+        filterEmptyCopy.textContent = `No ${filterNames[activeMessageFilter] || "matching"} messages in #${currentRoom} yet.`;
+      }
+    }
+  }
+}
+
+function applyAllMessageFilters() {
+  const filtering = isFilteringMessages();
+  for (const child of messages.children) {
+    if (child.classList.contains("system")) {
+      child.hidden = filtering;
+    } else if (child.classList.contains("msg")) {
+      applyFilterToMessage(child);
+    }
+  }
+  refreshSearchSummary();
+  if (!filtering && isNearBottom()) {
+    scrollToBottom();
+  }
+  if (!seenObserver) {
+    scanVisibleSeen();
+  }
+}
+
+function setSearchQuery(nextQuery) {
+  searchQuery = String(nextQuery || "");
+  applyAllMessageFilters();
+}
+
+function setMessageFilter(filter) {
+  const valid = ["all", "whispers", "mentions", "links"].includes(filter) ? filter : "all";
+  activeMessageFilter = valid;
+  for (const btn of filterChips) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.filter === valid));
+  }
+  applyAllMessageFilters();
+}
+
+function resetMessageFilters() {
+  searchQuery = "";
+  activeMessageFilter = "all";
+  if (searchInput) searchInput.value = "";
+  for (const btn of filterChips) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.filter === "all"));
+  }
+  applyAllMessageFilters();
+}
+
+function openSearchBar() {
+  if (!joined || !messageSearchBar) return;
+  searchOpen = true;
+  messageSearchBar.hidden = false;
+  if (searchToggleBtn) searchToggleBtn.setAttribute("aria-expanded", "true");
+  refreshSearchSummary();
+  if (searchInput) {
+    searchInput.focus();
+    searchInput.select();
+  }
+}
+
+function closeSearchBar({ clear = true, restoreFocus = false } = {}) {
+  searchOpen = false;
+  if (messageSearchBar) messageSearchBar.hidden = true;
+  if (searchToggleBtn) searchToggleBtn.setAttribute("aria-expanded", "false");
+  if (clear) {
+    resetMessageFilters();
+  } else {
+    refreshSearchSummary();
+  }
+  if (restoreFocus && joined && textInput) {
+    textInput.focus();
+  }
+}
+
+if (searchToggleBtn) {
+  searchToggleBtn.addEventListener("click", () => {
+    if (searchOpen) {
+      closeSearchBar({ clear: true, restoreFocus: true });
+    } else {
+      openSearchBar();
+    }
+  });
+}
+
+if (searchInput) {
+  searchInput.addEventListener("input", () => {
+    setSearchQuery(searchInput.value);
+  });
+  searchInput.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (searchInput.value.trim()) {
+        searchInput.value = "";
+        setSearchQuery("");
+      } else {
+        closeSearchBar({ clear: true, restoreFocus: true });
+      }
+    }
+  });
+}
+
+if (searchClearBtn) {
+  searchClearBtn.addEventListener("click", () => {
+    if (searchInput) {
+      searchInput.value = "";
+      searchInput.focus();
+    }
+    setSearchQuery("");
+  });
+}
+
+if (searchCloseBtn) {
+  searchCloseBtn.addEventListener("click", () => {
+    closeSearchBar({ clear: true, restoreFocus: true });
+  });
+}
+
+for (const chip of filterChips) {
+  chip.addEventListener("click", () => {
+    setMessageFilter(chip.dataset.filter || "all");
+  });
+}
+
+if (filterClearBtn) {
+  filterClearBtn.addEventListener("click", () => {
+    resetMessageFilters();
+    if (searchOpen && searchInput) {
+      searchInput.focus();
+    }
+  });
+}
+
+function collectTranscriptMessages(filteredOnly) {
+  const items = [];
+  for (const child of messages.children) {
+    if (!child.classList.contains("msg") || !child._msgData) continue;
+    if (filteredOnly && child.hidden) continue;
+    items.push(child._msgData);
+  }
+  return items;
+}
+
+function formatTranscriptTimestamp(iso) {
+  const date = iso ? new Date(iso) : null;
+  if (!date || Number.isNaN(date.getTime())) return iso || "";
+  return date.toISOString();
+}
+
+function buildMarkdownTranscript(roomName, exportedAt, items, filteredOnly) {
+  const lines = [
+    `# #${roomName} transcript`,
+    "",
+    `- **Exported:** ${exportedAt}`,
+    `- **Messages:** ${items.length}${filteredOnly ? " (filtered)" : ""}`,
+    "",
+    "---",
+    ""
+  ];
+  for (const data of items) {
+    const kind = messageKind(data);
+    const stamp = formatTranscriptTimestamp(data.time);
+    const audience = kind === "pm"
+      ? (sameName(data.from, me) ? ` *(whisper to ${data.to})*` : ` *(whisper from ${data.from})*`)
+      : "";
+    const edited = data.edited && !data.deleted ? " *(edited)*" : "";
+    lines.push(`### ${data.from || "unknown"}${audience}${edited}${stamp ? ` — \`${stamp}\`` : ""}`);
+    if (data.reply) {
+      const quoteText = String(data.reply.text || "").replace(/\r?\n/g, "\n> ");
+      lines.push(`> ${data.reply.from}: ${quoteText}`);
+      lines.push("");
+    }
+    if (data.deleted) {
+      lines.push("_[This message was deleted]_");
+    } else {
+      lines.push(data.text || "");
+    }
+    if (!data.deleted && data.preview?.url) {
+      const label = data.preview.title || data.preview.site || data.preview.url;
+      lines.push("", `- Link: [${label}](${data.preview.url})`);
+    }
+    if (!data.deleted && data.reactions && Object.keys(data.reactions).length) {
+      const rx = Object.entries(data.reactions)
+        .filter(([, users]) => Array.isArray(users) && users.length)
+        .map(([emoji, users]) => `${emoji} (${users.join(", ")})`)
+        .join(", ");
+      if (rx) lines.push("", `- Reactions: ${rx}`);
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+function buildJsonTranscript(roomName, exportedAt, items) {
+  return JSON.stringify({
+    room: roomName,
+    exportedAt,
+    count: items.length,
+    messages: items.map((data) => ({
+      id: data.id || null,
+      type: messageKind(data),
+      from: data.from || null,
+      to: data.to || null,
+      text: data.text || "",
+      time: data.time || null,
+      edited: Boolean(data.edited && !data.deleted),
+      deleted: Boolean(data.deleted),
+      reply: data.reply || null,
+      preview: data.preview || null,
+      reactions: data.reactions || null,
+      seen: data.seen || null
+    }))
+  }, null, 2);
+}
+
+function downloadTranscriptFile(filename, content, mimeType) {
+  const link = document.createElement("a");
+  let objectUrl = "";
+  if (typeof Blob !== "undefined" && typeof URL.createObjectURL === "function") {
+    const blob = new Blob([content], { type: mimeType });
+    objectUrl = URL.createObjectURL(blob);
+    link.href = objectUrl;
+  } else {
+    link.href = `data:${mimeType};charset=utf-8,${encodeURIComponent(content)}`;
+  }
+  link.download = filename;
+  link.hidden = true;
+  const host = document.body || document.documentElement;
+  host?.append(link);
+  link.click();
+  link.remove();
+  if (objectUrl && typeof URL.revokeObjectURL === "function") {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+}
+
+function exportRoomTranscript({ format = "md", filteredOnly = false } = {}) {
+  if (!joined) return;
+  const items = collectTranscriptMessages(filteredOnly);
+  if (!items.length) {
+    showToast(filteredOnly ? "No matching messages to export." : "No messages to export yet.", "info");
+    return;
+  }
+  const now = new Date();
+  const exportedAt = now.toISOString();
+  const stamp = exportedAt.replace(/[:.]/g, "-").slice(0, 19);
+  const ext = format === "json" ? "json" : "md";
+  const mimeType = format === "json" ? "application/json" : "text/markdown";
+  const content = format === "json"
+    ? buildJsonTranscript(currentRoom, exportedAt, items)
+    : buildMarkdownTranscript(currentRoom, exportedAt, items, filteredOnly);
+  const filename = `wisp-${currentRoom}-${stamp}.${ext}`;
+  downloadTranscriptFile(filename, content, mimeType);
+  const label = items.length === 1 ? "1 message" : `${items.length} messages`;
+  showToast(`Exported ${label} to ${filename}.`, "success");
+}
+
+if (exportChatBtn) {
+  exportChatBtn.addEventListener("click", () => {
+    exportRoomTranscript({ format: "md", filteredOnly: false });
+  });
+}
+
+if (searchExportBtn) {
+  searchExportBtn.addEventListener("click", () => {
+    exportRoomTranscript({ format: "md", filteredOnly: true });
+  });
+}
+
+if (modalBackdrop) {
+  modalBackdrop.hidden = true;
+}
+closeSearchBar({ clear: true, restoreFocus: false });
 
 window.addEventListener("storage", (event) => {
   if (event.key === THEME_KEY) {

@@ -76,7 +76,10 @@
       <div class="sidebar-section">
         <div class="sidebar-section-header">
           <span class="aside-label">Current room</span>
-          <button type="button" id="copy-link" class="text-btn" title="Copy room invite link">Copy link</button>
+          <div class="sidebar-header-actions">
+            <button type="button" id="export-chat-btn" class="text-btn" title="Export room transcript">Export</button>
+            <button type="button" id="copy-link" class="text-btn" title="Copy room invite link">Copy link</button>
+          </div>
         </div>
         <div class="current-room-badge">
           <span class="hash-mark">#</span>
@@ -135,6 +138,9 @@
           <p id="room-clock">Ends when the last person leaves</p>
           <p id="room-hint">Messages go to everyone in #general.</p>
         </div>
+        <button type="button" id="search-toggle" class="pill search-pill" aria-expanded="false" aria-controls="message-search-bar" aria-label="Search messages" title="Search and filter messages (Ctrl/Cmd+K)">
+          <span aria-hidden="true">🔍</span><span class="pill-label">Search</span>
+        </button>
         <button type="button" id="header-mute-btn" class="pill notify-pill" aria-pressed="false" aria-label="Mute notification chime" title="Mute chime">🔔</button>
         <button type="button" id="leave" class="pill leave">Leave</button>
         <button type="button" id="online-pill" class="pill" aria-label="Open people list">
@@ -143,6 +149,23 @@
         </button>
       </header>
       <div class="messages-stage">
+        <div id="message-search-bar" class="message-search-bar" role="search" aria-label="Search and filter room messages" hidden>
+          <div class="search-input-wrap">
+            <input id="search-input" type="search" autocomplete="off" spellcheck="false" placeholder="Search messages, @user, or links…" aria-label="Search messages in room">
+            <button type="button" id="search-clear" class="text-btn search-clear-btn" aria-label="Clear search" hidden>Clear</button>
+          </div>
+          <div id="filter-chips" class="filter-chips" role="group" aria-label="Filter messages">
+            <button type="button" id="filter-all" class="filter-chip" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" id="filter-whispers" class="filter-chip" data-filter="whispers" aria-pressed="false">Whispers</button>
+            <button type="button" id="filter-mentions" class="filter-chip" data-filter="mentions" aria-pressed="false">Mentions</button>
+            <button type="button" id="filter-links" class="filter-chip" data-filter="links" aria-pressed="false">Links</button>
+          </div>
+          <div class="search-meta-actions">
+            <span id="search-count" class="search-count" aria-live="polite"></span>
+            <button type="button" id="search-export-btn" class="text-btn search-export-btn" title="Export matching messages" hidden>Export matches</button>
+            <button type="button" id="search-close" class="search-close-btn" aria-label="Close search">✕</button>
+          </div>
+        </div>
         <ol id="messages"></ol>
         <section id="empty-room-card" class="empty-room-card" hidden>
           <p class="eyebrow" id="empty-room-eyebrow">Room ready</p>
@@ -153,6 +176,14 @@
             <button type="button" id="empty-copy-cli" class="modal-btn secondary">Copy CLI command</button>
           </div>
           <code id="empty-cli-cmd" class="empty-cli-cmd"></code>
+        </section>
+        <section id="filter-empty-state" class="empty-room-card filter-empty-state" role="status" hidden>
+          <p class="eyebrow">Filtered view</p>
+          <h3 id="filter-empty-title">No matching messages</h3>
+          <p id="filter-empty-copy" class="lede"></p>
+          <div class="empty-room-actions">
+            <button type="button" id="filter-clear-btn" class="modal-btn secondary">Clear filters</button>
+          </div>
         </section>
         <button type="button" id="new-messages-btn" class="new-messages-btn" hidden>↓ New messages</button>
         <p id="typing" class="typing" hidden></p>

@@ -46,6 +46,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 public final class ChatClient implements WebSocket.Listener {
     private static final TypeReference<List<Protocol.RoomSummary>> ROOM_SUMMARIES_TYPE = new TypeReference<>() {};
@@ -101,9 +102,13 @@ public final class ChatClient implements WebSocket.Listener {
               /access <credential> join a private room with an invite token or password
               /room                show current room
               /users               list online users in room
+              /search <query>      search recent messages locally
+              /filter <mode>       filter messages (all|whispers|mentions|links)
+              /export [md|json] [path]  export recent transcript to a file
               /help                show this help
               /quit                disconnect""";
 
+    private static final Pattern HTTP_URL = Pattern.compile("https?://[^\\s<]+", Pattern.CASE_INSENSITIVE);
     private final ObjectMapper mapper = new ObjectMapper();
     private final StringBuilder fragments = new StringBuilder();
     private final Object fragmentsLock = new Object();
@@ -604,10 +609,12 @@ public final class ChatClient implements WebSocket.Listener {
                     createPrivate = false;
                     createPassword = "";
                     printSystem("Welcome, " + me + " to #" + currentRoom + " (" + role + "). Type /help for commands.");
-                    recentMessages.clear();
-                    idToShort.clear();
-                    shortToId.clear();
-                    nextShortId = 1;
+                    synchronized (recentMessages) {
+                        recentMessages.clear();
+                        idToShort.clear();
+                        shortToId.clear();
+                        nextShortId = 1;
+                    }
                     seenMessageIds.clear();
                     if (welcome.expiresAt() != null) {
                         printSystem("This room ends at " + welcome.expiresAt() + ".");
@@ -715,7 +722,13 @@ public final class ChatClient implements WebSocket.Listener {
     }
 
     private void printMessage(Protocol.MessagePayload data, String prefix) {
-        remember(data);
+        printMessage(data, prefix, true);
+    }
+
+    private void printMessage(Protocol.MessagePayload data, String prefix, boolean record) {
+        if (record) {
+            remember(data);
+        }
         String from = data.from() != null ? data.from() : "unknown";
         String fromRole = data.fromRole() != null ? data.fromRole() : "member";
         String roleTag = ("owner".equals(fromRole) || "moderator".equals(fromRole))
@@ -831,14 +844,16 @@ public final class ChatClient implements WebSocket.Listener {
             return;
         }
         String id = message.id();
-        shortIdFor(id);
-        recentMessages.put(id, message.normalized());
-        while (recentMessages.size() > MessageGuard.HISTORY_LIMIT) {
-            String oldest = recentMessages.keySet().iterator().next();
-            recentMessages.remove(oldest);
-            Integer oldShort = idToShort.remove(oldest);
-            if (oldShort != null) {
-                shortToId.remove(oldShort);
+        synchronized (recentMessages) {
+            shortIdFor(id);
+            recentMessages.put(id, message.normalized());
+            while (recentMessages.size() > MessageGuard.HISTORY_LIMIT) {
+                String oldest = recentMessages.keySet().iterator().next();
+                recentMessages.remove(oldest);
+                Integer oldShort = idToShort.remove(oldest);
+                if (oldShort != null) {
+                    shortToId.remove(oldShort);
+                }
             }
         }
     }
@@ -847,14 +862,16 @@ public final class ChatClient implements WebSocket.Listener {
         if (id == null || id.isBlank()) {
             return -1;
         }
-        Integer existing = idToShort.get(id);
-        if (existing != null) {
-            return existing;
+        synchronized (recentMessages) {
+            Integer existing = idToShort.get(id);
+            if (existing != null) {
+                return existing;
+            }
+            int assigned = nextShortId++;
+            idToShort.put(id, assigned);
+            shortToId.put(assigned, id);
+            return assigned;
         }
-        int assigned = nextShortId++;
-        idToShort.put(id, assigned);
-        shortToId.put(assigned, id);
-        return assigned;
     }
 
     String resolveMessageId(String raw) {
@@ -865,9 +882,11 @@ public final class ChatClient implements WebSocket.Listener {
         String numeric = trimmed.startsWith("#") ? trimmed.substring(1) : trimmed;
         if (!numeric.isEmpty() && isNumeric(numeric)) {
             try {
-                String resolved = shortToId.get(Integer.parseInt(numeric));
-                if (resolved != null) {
-                    return resolved;
+                synchronized (recentMessages) {
+                    String resolved = shortToId.get(Integer.parseInt(numeric));
+                    if (resolved != null) {
+                        return resolved;
+                    }
                 }
             } catch (NumberFormatException ignored) {
             }
@@ -911,7 +930,10 @@ public final class ChatClient implements WebSocket.Listener {
         if (id == null || id.isBlank()) {
             return true;
         }
-        Protocol.MessagePayload previous = recentMessages.get(id);
+        Protocol.MessagePayload previous;
+        synchronized (recentMessages) {
+            previous = recentMessages.get(id);
+        }
         if (previous == null) {
             return true;
         }
@@ -927,18 +949,20 @@ public final class ChatClient implements WebSocket.Listener {
         if (user.isBlank() || data.ids() == null) {
             return;
         }
-        for (String id : data.ids()) {
-            if (id == null) {
-                continue;
-            }
-            Protocol.MessagePayload message = recentMessages.get(id);
-            if (message == null || Username.same(message.from(), user)) {
-                continue;
-            }
-            List<String> seen = message.seen() != null ? new ArrayList<>(message.seen()) : new ArrayList<>();
-            if (seen.stream().noneMatch(name -> Username.same(name, user))) {
-                seen.add(user);
-                recentMessages.put(id, message.withSeen(List.copyOf(seen)));
+        synchronized (recentMessages) {
+            for (String id : data.ids()) {
+                if (id == null) {
+                    continue;
+                }
+                Protocol.MessagePayload message = recentMessages.get(id);
+                if (message == null || Username.same(message.from(), user)) {
+                    continue;
+                }
+                List<String> seen = message.seen() != null ? new ArrayList<>(message.seen()) : new ArrayList<>();
+                if (seen.stream().noneMatch(name -> Username.same(name, user))) {
+                    seen.add(user);
+                    recentMessages.put(id, message.withSeen(List.copyOf(seen)));
+                }
             }
         }
     }
@@ -1109,7 +1133,10 @@ public final class ChatClient implements WebSocket.Listener {
                     System.out.println("Usage: /reply <#num|id> <text>");
                 } else {
                     String targetId = resolveMessageId(parts[1]);
-                    Protocol.MessagePayload original = recentMessages.get(targetId);
+                    Protocol.MessagePayload original;
+                    synchronized (recentMessages) {
+                        original = recentMessages.get(targetId);
+                    }
                     if (original == null) {
                         System.out.println("Message not found. Use the #num or ID shown with a recent message.");
                     } else if (parts[2].length() > MessageGuard.MAX_TEXT) {
@@ -1156,9 +1183,246 @@ public final class ChatClient implements WebSocket.Listener {
                     send(new Protocol.ModerationRequest(type, parts[1]));
                 }
             }
+            case "/search" -> {
+                int space = line.indexOf(' ');
+                String query = space > 0 ? line.substring(space + 1).trim() : "";
+                if (query.isEmpty()) {
+                    System.out.println("Usage: /search <query>");
+                } else {
+                    searchHistory(query);
+                }
+            }
+            case "/filter" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    System.out.println("Usage: /filter <all|whispers|mentions|links>");
+                } else {
+                    filterHistory(parts[1].trim().toLowerCase(Locale.ROOT));
+                }
+            }
+            case "/export" -> {
+                int space = line.indexOf(' ');
+                String argText = space > 0 ? line.substring(space + 1).trim() : "";
+                exportHistory(argText);
+            }
             default -> System.out.println("Unknown command. Type /help.");
         }
         return false;
+    }
+
+    private List<Protocol.MessagePayload> snapshotHistory() {
+        synchronized (recentMessages) {
+            return List.copyOf(recentMessages.values());
+        }
+    }
+
+    private void searchHistory(String query) {
+        String needle = query.toLowerCase(Locale.ROOT);
+        List<Protocol.MessagePayload> matches = snapshotHistory().stream()
+                .filter(msg -> matchesQuery(msg, needle))
+                .toList();
+        if (matches.isEmpty()) {
+            printSystem("No matching messages in recent history.");
+            return;
+        }
+        printSystem("Matches for \"" + query + "\" (" + matches.size() + "):");
+        for (Protocol.MessagePayload msg : matches) {
+            printMessage(msg, "", false);
+        }
+    }
+
+    private void filterHistory(String mode) {
+        List<Protocol.MessagePayload> history = snapshotHistory();
+        List<Protocol.MessagePayload> matches;
+        switch (mode) {
+            case "all" -> matches = history;
+            case "whispers" -> matches = history.stream()
+                    .filter(msg -> !Boolean.TRUE.equals(msg.deleted()) && "pm".equals(msg.effectiveType()))
+                    .toList();
+            case "mentions" -> matches = history.stream()
+                    .filter(msg -> !Boolean.TRUE.equals(msg.deleted())
+                            && !Username.same(msg.from(), me)
+                            && mentionsMe(msg.text()))
+                    .toList();
+            case "links" -> matches = history.stream()
+                    .filter(this::hasLink)
+                    .toList();
+            default -> {
+                System.out.println("Usage: /filter <all|whispers|mentions|links>");
+                return;
+            }
+        }
+        if (matches.isEmpty()) {
+            printSystem("No matching messages in recent history.");
+            return;
+        }
+        printSystem("Filter \"" + mode + "\" (" + matches.size() + "):");
+        for (Protocol.MessagePayload msg : matches) {
+            printMessage(msg, "", false);
+        }
+    }
+
+    private boolean matchesQuery(Protocol.MessagePayload msg, String needle) {
+        if (msg == null || Boolean.TRUE.equals(msg.deleted())) {
+            return false;
+        }
+        StringBuilder haystack = new StringBuilder();
+        if (msg.text() != null) haystack.append(msg.text()).append('\n');
+        if (msg.from() != null) haystack.append(msg.from()).append('\n');
+        if ("pm".equals(msg.effectiveType()) && msg.to() != null) haystack.append(msg.to()).append('\n');
+        if (msg.reply() != null) {
+            if (msg.reply().from() != null) haystack.append(msg.reply().from()).append('\n');
+            if (msg.reply().text() != null) haystack.append(msg.reply().text()).append('\n');
+        }
+        if (msg.preview() != null) {
+            if (msg.preview().title() != null) haystack.append(msg.preview().title()).append('\n');
+            if (msg.preview().site() != null) haystack.append(msg.preview().site()).append('\n');
+            if (msg.preview().url() != null) haystack.append(msg.preview().url()).append('\n');
+        }
+        return haystack.toString().toLowerCase(Locale.ROOT).contains(needle);
+    }
+
+    private boolean mentionsMe(String text) {
+        if (me == null || me.isBlank() || text == null || text.isBlank()) {
+            return false;
+        }
+        Pattern pattern = Pattern.compile(
+                "(?:^|[^A-Za-z0-9_])@" + Pattern.quote(me) + "(?=$|[^A-Za-z0-9_])",
+                Pattern.CASE_INSENSITIVE);
+        return pattern.matcher(text).find();
+    }
+
+    private boolean hasLink(Protocol.MessagePayload msg) {
+        if (msg == null || Boolean.TRUE.equals(msg.deleted())) {
+            return false;
+        }
+        if (msg.preview() != null && msg.preview().url() != null
+                && (msg.preview().url().startsWith("http://") || msg.preview().url().startsWith("https://"))) {
+            return true;
+        }
+        return msg.text() != null && HTTP_URL.matcher(msg.text()).find();
+    }
+
+    private void exportHistory(String argText) {
+        List<Protocol.MessagePayload> items = snapshotHistory();
+        if (items.isEmpty()) {
+            printSystem("No messages to export.");
+            return;
+        }
+        String format = null;
+        String pathArg = null;
+        if (!argText.isBlank()) {
+            String[] tokens = argText.split("\\s+", 2);
+            String first = tokens[0].toLowerCase(Locale.ROOT);
+            if ("md".equals(first) || "markdown".equals(first)) {
+                format = "md";
+                pathArg = tokens.length > 1 ? tokens[1].trim() : null;
+            } else if ("json".equals(first)) {
+                format = "json";
+                pathArg = tokens.length > 1 ? tokens[1].trim() : null;
+            } else {
+                pathArg = argText;
+                format = argText.toLowerCase(Locale.ROOT).endsWith(".json") ? "json" : "md";
+            }
+        }
+        if (format == null) {
+            format = "md";
+        }
+        Instant now = Instant.now();
+        String exportedAt = now.toString();
+        String stamp = DateTimeFormatter.ofPattern("yyyy-MM-dd-HHmmss")
+                .withZone(ZoneId.systemDefault())
+                .format(now);
+        Path target = pathArg != null && !pathArg.isBlank()
+                ? Path.of(pathArg)
+                : Path.of("wisp-" + currentRoom + "-" + stamp + "." + format);
+        try {
+            Path parent = target.toAbsolutePath().getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            String content = "json".equals(format)
+                    ? buildJsonTranscript(exportedAt, items)
+                    : buildMarkdownTranscript(exportedAt, items);
+            Files.writeString(target, content, StandardCharsets.UTF_8);
+            printSystem("Exported " + items.size() + (items.size() == 1 ? " message" : " messages") + " to " + target);
+        } catch (IOException e) {
+            printError("Failed to export transcript: " + errorDetail(e));
+        }
+    }
+
+    private String buildMarkdownTranscript(String exportedAt, List<Protocol.MessagePayload> items) {
+        StringBuilder out = new StringBuilder();
+        out.append("# #").append(currentRoom).append(" transcript\n\n");
+        out.append("- **Exported:** ").append(exportedAt).append('\n');
+        out.append("- **Messages:** ").append(items.size()).append("\n\n---\n\n");
+        for (Protocol.MessagePayload data : items) {
+            String kind = data.effectiveType();
+            String from = data.from() != null ? data.from() : "unknown";
+            String audience = "";
+            if ("pm".equals(kind)) {
+                audience = Username.same(from, me)
+                        ? " *(whisper to " + data.to() + ")*"
+                        : " *(whisper from " + from + ")*";
+            }
+            boolean deleted = Boolean.TRUE.equals(data.deleted());
+            String edited = Boolean.TRUE.equals(data.edited()) && !deleted ? " *(edited)*" : "";
+            String time = data.time() != null && !data.time().isBlank() ? " — `" + data.time() + "`" : "";
+            out.append("### ").append(from).append(audience).append(edited).append(time).append('\n');
+            if (data.reply() != null) {
+                String quoteText = data.reply().text() != null ? data.reply().text().replace("\n", "\n> ") : "";
+                out.append("> ").append(data.reply().from()).append(": ").append(quoteText).append("\n\n");
+            }
+            if (deleted) {
+                out.append("_[This message was deleted]_\n");
+            } else {
+                out.append(data.text() != null ? data.text() : "").append('\n');
+            }
+            if (!deleted && data.preview() != null && data.preview().url() != null && !data.preview().url().isBlank()) {
+                String label = nonBlank(data.preview().title());
+                if (label.isEmpty()) label = nonBlank(data.preview().site());
+                if (label.isEmpty()) label = data.preview().url();
+                out.append("\n- Link: [").append(label).append("](").append(data.preview().url()).append(")\n");
+            }
+            if (!deleted && data.reactions() != null && !data.reactions().isEmpty()) {
+                List<String> parts = new ArrayList<>();
+                for (Map.Entry<String, List<String>> entry : data.reactions().entrySet()) {
+                    if (entry.getValue() != null && !entry.getValue().isEmpty()) {
+                        parts.add(entry.getKey() + " (" + String.join(", ", entry.getValue()) + ")");
+                    }
+                }
+                if (!parts.isEmpty()) {
+                    out.append("\n- Reactions: ").append(String.join(", ", parts)).append('\n');
+                }
+            }
+            out.append('\n');
+        }
+        return out.toString();
+    }
+
+    private String buildJsonTranscript(String exportedAt, List<Protocol.MessagePayload> items) throws IOException {
+        List<Map<String, Object>> normalized = new ArrayList<>(items.size());
+        for (Protocol.MessagePayload data : items) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("id", data.id());
+            item.put("type", data.effectiveType());
+            item.put("from", data.from());
+            item.put("to", data.to());
+            item.put("text", data.text() != null ? data.text() : "");
+            item.put("time", data.time());
+            item.put("edited", Boolean.TRUE.equals(data.edited()) && !Boolean.TRUE.equals(data.deleted()));
+            item.put("deleted", Boolean.TRUE.equals(data.deleted()));
+            item.put("reply", data.reply());
+            item.put("preview", data.preview());
+            item.put("reactions", data.reactions());
+            item.put("seen", data.seen());
+            normalized.add(item);
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("room", currentRoom);
+        payload.put("exportedAt", exportedAt);
+        payload.put("count", normalized.size());
+        payload.put("messages", normalized);
+        return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(payload);
     }
 
     void setWebSocketForTest(WebSocket webSocket) {

@@ -3,6 +3,7 @@ package com.tcpchat;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -12,6 +13,8 @@ import java.net.URI;
 import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -577,6 +580,100 @@ class ChatClientTest {
             assertFalse(client.handleCommand("third"));
             assertEquals(1, ws2.sent.size());
             assertEquals("third", ws2.sent.get(0).get("text"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
+    @Test
+    void searchFilterAndExportCommandsWorkAcrossRecentMessages(@TempDir Path tempDir) throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            RecordingWebSocket ws = new RecordingWebSocket();
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null);
+            client.setWebSocketForTest(ws);
+
+            // Empty history refuses export gracefully
+            Path emptyExport = tempDir.resolve("empty.md");
+            assertFalse(client.handleCommand("/export md " + emptyExport));
+            assertFalse(Files.exists(emptyExport));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("No messages to export"));
+            outBuf.reset();
+
+            String welcome = MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome",
+                    "room", "general",
+                    "username", "alice",
+                    "role", "member",
+                    "users", List.of("alice", "bob", "carol"),
+                    "history", List.of(
+                            Map.of("type", "chat", "id", "c1", "from", "bob",
+                                    "text", "Deploying build v1", "time", "2026-12-26T10:00:00Z"),
+                            Map.of("type", "pm", "id", "c2", "from", "carol", "to", "alice",
+                                    "text", "secret deploy token", "time", "2026-12-26T10:01:00Z"),
+                            Map.of("type", "chat", "id", "c3", "from", "bob",
+                                    "text", "hey @alice check this", "time", "2026-12-26T10:02:00Z"),
+                            Map.of("type", "chat", "id", "c4", "from", "alice",
+                                    "text", "pinging @bob", "time", "2026-12-26T10:03:00Z"),
+                            Map.of("type", "chat", "id", "c5", "from", "carol",
+                                    "text", "Guide at https://example.com/guide", "time", "2026-12-26T10:04:00Z")
+                    )));
+            client.handle(welcome);
+            outBuf.reset();
+
+            // /search filters case-insensitively
+            assertFalse(client.handleCommand("/search deploy"));
+            String searchOut = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(searchOut.contains("Matches for \"deploy\" (2)"));
+            assertTrue(searchOut.contains("[#1] [bob] Deploying build v1"));
+            assertTrue(searchOut.contains("[#2] [PM from carol] secret deploy token"));
+            assertFalse(searchOut.contains("hey @alice check this"));
+            outBuf.reset();
+
+            // /filter whispers
+            assertFalse(client.handleCommand("/filter whispers"));
+            String whisperOut = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(whisperOut.contains("[#2] [PM from carol] secret deploy token"));
+            assertFalse(whisperOut.contains("Deploying build v1"));
+            outBuf.reset();
+
+            // /filter mentions (only incoming mentions of alice)
+            assertFalse(client.handleCommand("/filter mentions"));
+            String mentionOut = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(mentionOut.contains("[#3] [bob] hey @alice check this"));
+            assertFalse(mentionOut.contains("pinging @bob"));
+            outBuf.reset();
+
+            // /filter links
+            assertFalse(client.handleCommand("/filter links"));
+            String linksOut = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(linksOut.contains("[#5] [carol] Guide at https://example.com/guide"));
+            assertFalse(linksOut.contains("Deploying build v1"));
+            outBuf.reset();
+
+            // /export Markdown
+            Path mdFile = tempDir.resolve("transcript.md");
+            assertFalse(client.handleCommand("/export md " + mdFile));
+            assertTrue(Files.exists(mdFile));
+            String md = Files.readString(mdFile, StandardCharsets.UTF_8);
+            assertTrue(md.contains("# #general transcript"));
+            assertTrue(md.contains("### bob"));
+            assertTrue(md.contains("Deploying build v1"));
+            assertTrue(md.contains("whisper from carol"));
+            assertTrue(md.contains("secret deploy token"));
+
+            // /export JSON
+            Path jsonFile = tempDir.resolve("transcript.json");
+            assertFalse(client.handleCommand("/export json " + jsonFile));
+            assertTrue(Files.exists(jsonFile));
+            Map<String, Object> exported = MAPPER.readValue(Files.readString(jsonFile, StandardCharsets.UTF_8), MAP_TYPE);
+            assertEquals("general", exported.get("room"));
+            assertEquals(5, exported.get("count"));
+            assertEquals(5, ((List<?>) exported.get("messages")).size());
         } finally {
             System.setOut(origOut);
         }

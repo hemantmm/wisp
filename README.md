@@ -19,6 +19,7 @@ https://github.com/user-attachments/assets/043593fe-f134-4a96-a733-5575784bb8b8
 ## Features
 
 - **Real-time messaging:** Instant WebSocket communication with typing indicators, read receipts, and link previews.
+- **In-room search, filters & transcript export:** Search messages locally (`Ctrl/Cmd+K` in the browser or `/search`), filter by whispers, mentions, or links, and export transcripts as Markdown or JSON.
 - **Multi-room chat & URL routing:** Independent channels with separate history and presence, accessible via `/#room` or `/r/room`.
 - **Browser + CLI clients:** Full feature parity across modern web browsers and the Java terminal client.
 - **Private conversations:** Direct whispers (`pm`), quoted reply snapshots, message editing, and live emoji reactions.
@@ -85,6 +86,9 @@ java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient localhost 8080 engineer
 - `/mute <user>` / `/unmute <user>` — mute until unmuted or the room ends
 - `/promote <user>` / `/demote <user>` — manage moderators (owner only)
 - `/users` — list users in the current room
+- `/search <query>` — search recent messages locally
+- `/filter <all|whispers|mentions|links>` — filter recent messages
+- `/export [md|json] [path]` — export recent room transcript to Markdown or JSON
 - `/help` — display commands
 - `/quit` — disconnect
 

@@ -599,6 +599,12 @@ aside {
   margin: 0;
 }
 
+.sidebar-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
 .text-btn {
   background: transparent;
   border: 1px solid var(--line);
@@ -766,6 +772,12 @@ aside {
   color: var(--muted);
 }
 
+.pill.search-pill[aria-expanded="true"] {
+  color: var(--accent-2);
+  border-color: color-mix(in srgb, var(--accent-2) 60%, var(--line));
+  background: var(--accent-soft);
+}
+
 .room-user-badge {
   font-size: 0.7rem;
   font-variant-numeric: tabular-nums;
@@ -912,6 +924,115 @@ main {
 
 .messages-stage #messages {
   flex: 1;
+}
+
+.message-search-bar {
+  order: -2;
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.65rem;
+  padding: 0.55rem clamp(0.8rem, 3vw, 1.6rem);
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 92%, var(--bg));
+  backdrop-filter: blur(10px);
+}
+
+.search-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex: 1 1 13rem;
+  min-width: 0;
+}
+
+#search-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 2.15rem;
+  padding: 0.32rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 0.65rem;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 0.85rem;
+  transition: border-color 0.15s ease;
+}
+
+#search-input:focus {
+  border-color: var(--accent-2);
+}
+
+.filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.filter-chip {
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 0.26rem 0.68rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.filter-chip:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
+  filter: none;
+}
+
+.filter-chip[aria-pressed="true"] {
+  color: var(--accent-2);
+  border-color: color-mix(in srgb, var(--accent-2) 65%, var(--line));
+  background: var(--accent-soft);
+}
+
+.search-meta-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-left: auto;
+}
+
+.search-count {
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.search-close-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: var(--bg);
+  color: var(--muted);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.search-close-btn:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
+  filter: none;
+}
+
+.filter-empty-state {
+  margin-top: 1.5rem;
 }
 
 .empty-room-card {
@@ -1106,6 +1227,28 @@ main {
 
 #messages li.msg.grouped-continued:not(.edited) .time {
   display: none;
+}
+
+#messages.is-filtering li.msg.grouped {
+  margin-top: 0.65rem;
+  border-top-right-radius: 1rem;
+  border-top-left-radius: 1rem;
+}
+
+#messages.is-filtering li.msg.grouped .meta {
+  display: block;
+}
+
+#messages.is-filtering li.msg.grouped-continued:not(.edited) .time {
+  display: block;
+}
+
+#messages mark.search-hit {
+  background: var(--mention-self-bg);
+  color: var(--mention-self-ink);
+  padding: 0 0.14rem;
+  border-radius: 0.22rem;
+  font-weight: 600;
 }
 
 #messages li.msg:hover,
@@ -1669,6 +1812,8 @@ main {
 
 @media (max-width: 520px) {
   #room-hint { display: none; }
+  .pill.search-pill { padding: 0 0.6rem; }
+  .pill.search-pill .pill-label { display: none; }
   #composer { flex-wrap: nowrap; }
   #composer button { padding-inline: 0.95rem; }
   #messages li { max-width: 92%; }
