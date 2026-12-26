@@ -2180,3 +2180,188 @@ test("renders pinned messages bar, supports /pin /unpin /pins, and syncs toolbar
     env.cleanup();
   }
 });
+
+test("supports room ban controls, banned users sidebar list, and /ban /unban /bans commands", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "owner",
+      open: true,
+      bannedUsers: ["mallory"],
+      users: ["alice", "bob"],
+      roles: { alice: "owner", bob: "member" }
+    });
+
+    const modSection = env.doc.getElementById("room-moderation");
+    const bannedWrap = env.doc.getElementById("banned-users-wrap");
+    const bannedList = env.doc.getElementById("banned-list");
+    assert.equal(modSection.hidden, false);
+    assert.equal(bannedWrap.hidden, false);
+    assert.equal(bannedList.children.length, 1);
+    assert.match(bannedList.children[0].textContent, /mallory/);
+
+    // Clicking Unban in sidebar sends unban frame
+    ws.sent.length = 0;
+    const unbanBtn = bannedList.querySelector("button");
+    assert.ok(unbanBtn);
+    unbanBtn.click();
+    assert.deepEqual(ws.sent, [{ type: "unban", to: "mallory" }]);
+
+    // Receiving updated empty bans list hides wrap
+    ws._receive({ type: "bans", room: "general", bannedUsers: [] });
+    assert.equal(bannedWrap.hidden, true);
+
+    // Sidebar user item has Ban button that confirms via modal and sends ban
+    const userList = env.doc.getElementById("user-list");
+    const bobItem = [...userList.children].find((li) => li.dataset.target === "bob");
+    assert.ok(bobItem);
+    const banBtn = [...bobItem.querySelectorAll(".user-moderation button")].find((b) => b.textContent === "Ban");
+    assert.ok(banBtn);
+    banBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(env.doc.getElementById("modal-backdrop").hidden, false);
+    ws.sent.length = 0;
+    env.doc.getElementById("modal-form").requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [{ type: "ban", to: "bob" }]);
+
+    // Slash commands /ban, /unban, /bans work and log /bans result
+    const input = env.doc.getElementById("text");
+    const composer = env.doc.getElementById("composer");
+    ws.sent.length = 0;
+    input.value = "/ban bob";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    input.value = "/unban bob";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    input.value = "/bans";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [
+      { type: "ban", to: "bob" },
+      { type: "unban", to: "bob" },
+      { type: "bans" }
+    ]);
+
+    ws._receive({ type: "bans", room: "general", bannedUsers: ["mallory"] });
+    const messagesEl = env.doc.getElementById("messages");
+    assert.match(messagesEl.textContent, /Banned users in #general: mallory/);
+
+    // Receiving a banned notice returns user to join screen with error
+    ws._receive({ type: "banned", room: "general", text: "You were banned from #general by owner." });
+    assert.equal(env.doc.getElementById("chat-screen").hidden, true);
+    assert.equal(env.doc.getElementById("join-screen").hidden, false);
+    assert.equal(env.doc.getElementById("join-error").hidden, false);
+    assert.match(env.doc.getElementById("join-error").textContent, /banned from #general/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("enforces read-only lock and slow mode UI state, header badges, and staff controls", async () => {
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async () => ({ ok: true, json: async () => ({ room: "general", open: true }) })
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "member",
+      open: true,
+      slowModeSeconds: 10,
+      locked: true,
+      users: ["alice", "bob"],
+      roles: { alice: "member", bob: "owner" }
+    });
+
+    const modSection = env.doc.getElementById("room-moderation");
+    const badges = env.doc.getElementById("room-mode-badges");
+    const lockBadge = env.doc.getElementById("room-lock-badge");
+    const slowBadge = env.doc.getElementById("room-slow-badge");
+    const composer = env.doc.getElementById("composer");
+    const textInput = env.doc.getElementById("text");
+    const lockBtn = env.doc.getElementById("room-lock-btn");
+    const slowBtn = env.doc.getElementById("room-slow-btn");
+
+    // Member sees read-only composer + badges and cannot see staff moderation controls
+    assert.equal(modSection.hidden, true);
+    assert.equal(badges.hidden, false);
+    assert.equal(lockBadge.hidden, false);
+    assert.equal(slowBadge.hidden, false);
+    assert.match(slowBadge.textContent, /10s/);
+    assert.equal(textInput.disabled, true);
+    assert.equal(composer.classList.contains("room-locked"), true);
+
+    // Receiving unlock + slow=0 clears lock & hides badges
+    ws._receive({ type: "room-settings", room: "general", slowModeSeconds: 0, locked: false, by: "bob" });
+    assert.equal(textInput.disabled, false);
+    assert.equal(composer.classList.contains("room-locked"), false);
+    assert.equal(badges.hidden, true);
+
+    // Promoted moderator gains access to Lock & Slow Mode sidebar controls
+    ws._receive({
+      type: "users",
+      users: ["alice", "bob"],
+      roles: { alice: "moderator", bob: "owner" }
+    });
+    assert.equal(modSection.hidden, false);
+
+    ws.sent.length = 0;
+    lockBtn.click();
+    assert.deepEqual(ws.sent, [{ type: "lock" }]);
+
+    // Even when locked, moderator's composer remains enabled
+    ws._receive({ type: "room-settings", room: "general", slowModeSeconds: 15, locked: true, by: "alice" });
+    assert.equal(textInput.disabled, false);
+    assert.equal(lockBtn.getAttribute("aria-pressed"), "true");
+    assert.match(slowBtn.textContent, /15s/);
+
+    // Slow mode prompt modal sends numeric seconds
+    slowBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(env.doc.getElementById("modal-backdrop").hidden, false);
+    env.doc.getElementById("modal-input").value = "30";
+    ws.sent.length = 0;
+    env.doc.getElementById("modal-form").requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [{ type: "slow", seconds: 30 }]);
+
+    // Slash commands /slow, /slow off, /lock, /unlock dispatch expected frames
+    ws.sent.length = 0;
+    textInput.value = "/slow 20";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    textInput.value = "/slow off";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    textInput.value = "/unlock";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    textInput.value = "/lock";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(ws.sent, [
+      { type: "slow", seconds: 20 },
+      { type: "slow", seconds: 0 },
+      { type: "unlock" },
+      { type: "lock" }
+    ]);
+  } finally {
+    env.cleanup();
+  }
+});

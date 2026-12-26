@@ -108,6 +108,18 @@
         <ul id="invite-list" class="invite-list"></ul>
       </div>
 
+      <div id="room-moderation" class="sidebar-section" hidden>
+        <span class="aside-label">Moderation</span>
+        <div class="room-access-controls">
+          <button type="button" id="room-lock-btn" class="text-btn" aria-pressed="false">Lock room</button>
+          <button type="button" id="room-slow-btn" class="text-btn" aria-pressed="false">Slow mode: Off</button>
+        </div>
+        <div id="banned-users-wrap" class="banned-users-wrap" hidden>
+          <span class="aside-sublabel">Banned (<span id="banned-count">0</span>)</span>
+          <ul id="banned-list" class="banned-list"></ul>
+        </div>
+      </div>
+
       <div class="sidebar-section">
         <div class="sidebar-section-header">
           <span class="aside-label">Channels</span>
@@ -143,7 +155,13 @@
       <header class="room-header">
         <button type="button" id="people-toggle" class="icon-btn" aria-label="Open people list">☰</button>
         <div class="room-copy">
-          <h2 id="room-title">#general</h2>
+          <div class="room-title-row">
+            <h2 id="room-title">#general</h2>
+            <div id="room-mode-badges" class="room-mode-badges" hidden>
+              <span id="room-lock-badge" class="room-mode-badge lock" hidden>Locked</span>
+              <span id="room-slow-badge" class="room-mode-badge slow" hidden>Slow mode</span>
+            </div>
+          </div>
           <p id="room-clock">Ends when the last person leaves</p>
           <p id="room-hint">Messages go to everyone in #general.</p>
         </div>

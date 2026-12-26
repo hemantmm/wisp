@@ -23,6 +23,7 @@ import javax.crypto.spec.PBEKeySpec;
 public final class Room {
     public static final String DEFAULT_ROOM = "general";
     static final int MAX_TOPIC = 200;
+    public static final int MAX_SLOW_MODE_SECONDS = 300;
     static final long DEFAULT_IDLE_EMPTY_MS = TimeUnit.MINUTES.toMillis(15);
     private static final Pattern ROOM_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,30}$");
     private static final int PASSWORD_ITERATIONS = 120_000;
@@ -34,6 +35,8 @@ public final class Room {
 
     record AuthSnapshot(boolean closed, boolean open, boolean privateRoom, byte[] passwordSalt, byte[] passwordHash) {}
 
+    private record BanEntry(String displayName, String token, String clientIp) {}
+
     private final String name;
     private final ClientRegistry registry = new ClientRegistry();
     private final RoomHistory history = new RoomHistory();
@@ -43,6 +46,9 @@ public final class Room {
     private final Object lock = new Object();
     private final Set<String> moderators = new LinkedHashSet<>();
     private final Set<String> mutedUsers = new LinkedHashSet<>();
+    private final Map<String, BanEntry> bannedUsers = new LinkedHashMap<>();
+    private final Map<String, String> knownIps = new LinkedHashMap<>();
+    private final Map<String, Long> lastSlowModeSentAt = new LinkedHashMap<>();
     private final Map<String, String> authorizedUsers = new LinkedHashMap<>();
     private final Set<String> inviteTokens = new LinkedHashSet<>();
 
@@ -50,6 +56,8 @@ public final class Room {
     private Instant expiresAt;
     private String creator;
     private String topic;
+    private int slowModeSeconds;
+    private boolean locked;
     private boolean privateRoom;
     private boolean closed;
     private byte[] passwordSalt;
@@ -189,6 +197,75 @@ public final class Room {
         }
     }
 
+    public void recordClientIp(String username, String clientIp) {
+        String normalizedIp = normalizeIp(clientIp);
+        if (!Username.isValid(username) || normalizedIp == null) {
+            return;
+        }
+        synchronized (lock) {
+            knownIps.put(Username.key(username), normalizedIp);
+        }
+    }
+
+    public boolean ban(String actor, String target, ChatConnection connection) {
+        synchronized (lock) {
+            if (closed || lifetime == null || !canModerateUserLocked(actor, target)) {
+                return false;
+            }
+            String key = Username.key(target);
+            String displayName = registry.displayName(target);
+            if (displayName == null) {
+                displayName = target.trim();
+            }
+            String token = registry.tokenOf(target);
+            if (token == null) {
+                token = authorizedUsers.get(key);
+            }
+            String clientIp = knownIps.remove(key);
+            if (!registry.release(target, connection)) {
+                return false;
+            }
+            moderators.remove(key);
+            mutedUsers.remove(key);
+            authorizedUsers.remove(key);
+            lastSlowModeSentAt.remove(key);
+            bannedUsers.put(key, new BanEntry(displayName, token, clientIp));
+            scheduleIdleTaskIfEmptyLocked();
+            return true;
+        }
+    }
+
+    public boolean unban(String actor, String target) {
+        synchronized (lock) {
+            if (!canManageTopicLocked(actor) || !Username.isValid(target)) {
+                return false;
+            }
+            return bannedUsers.remove(Username.key(target)) != null;
+        }
+    }
+
+    public List<String> bannedUsers() {
+        synchronized (lock) {
+            List<String> list = new ArrayList<>(bannedUsers.size());
+            for (BanEntry entry : bannedUsers.values()) {
+                list.add(entry.displayName());
+            }
+            return List.copyOf(list);
+        }
+    }
+
+    public boolean isBanned(String username, String deviceToken, String clientIp) {
+        synchronized (lock) {
+            return isBannedLocked(username, deviceToken, clientIp);
+        }
+    }
+
+    public boolean canViewBans(String actor) {
+        synchronized (lock) {
+            return !closed && lifetime != null && Username.isValid(actor) && !"member".equals(roleOfLocked(actor));
+        }
+    }
+
     public Protocol.UsersPayload usersPayload() {
         Protocol.UsersPayload base = registry.usersPayload();
         Map<String, String> roles = new LinkedHashMap<>();
@@ -264,6 +341,11 @@ public final class Room {
             }
             moderators.clear();
             mutedUsers.clear();
+            bannedUsers.clear();
+            knownIps.clear();
+            lastSlowModeSentAt.clear();
+            slowModeSeconds = 0;
+            locked = false;
             authorizedUsers.clear();
             inviteTokens.clear();
             if (privateRoom) {
@@ -307,6 +389,102 @@ public final class Room {
 
     public boolean canPin(String actor) {
         return canManageTopic(actor);
+    }
+
+    public boolean canModerateRoom(String actor) {
+        return canManageTopic(actor);
+    }
+
+    public int slowModeSeconds() {
+        synchronized (lock) {
+            return slowModeSeconds;
+        }
+    }
+
+    public boolean setSlowMode(String actor, int seconds) {
+        if (seconds < 0 || seconds > MAX_SLOW_MODE_SECONDS) {
+            return false;
+        }
+        synchronized (lock) {
+            if (!canManageTopicLocked(actor)) {
+                return false;
+            }
+            slowModeSeconds = seconds;
+            if (seconds == 0) {
+                lastSlowModeSentAt.clear();
+            }
+            return true;
+        }
+    }
+
+    static Integer parseSlowModeSeconds(String rawArg) {
+        String raw = rawArg == null ? "" : rawArg.trim().toLowerCase(Locale.ROOT);
+        if (raw.isEmpty()) {
+            return null;
+        }
+        if ("off".equals(raw) || "none".equals(raw) || "0".equals(raw)) {
+            return 0;
+        }
+        if (raw.endsWith("s")) {
+            raw = raw.substring(0, raw.length() - 1).trim();
+        }
+        try {
+            int parsed = Integer.parseInt(raw);
+            return parsed >= 0 && parsed <= MAX_SLOW_MODE_SECONDS ? parsed : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    public long slowModeRetryAfterSeconds(String username, long nowMs) {
+        synchronized (lock) {
+            if (closed || lifetime == null || slowModeSeconds <= 0 || !"member".equals(roleOfLocked(username))) {
+                return 0L;
+            }
+            Long lastSent = lastSlowModeSentAt.get(Username.key(username));
+            if (lastSent == null) {
+                return 0L;
+            }
+            long elapsedMs = nowMs - lastSent;
+            long windowMs = slowModeSeconds * 1000L;
+            if (elapsedMs >= windowMs) {
+                return 0L;
+            }
+            return Math.max(1L, (windowMs - elapsedMs + 999L) / 1000L);
+        }
+    }
+
+    public void recordSlowModeSend(String username, long nowMs) {
+        if (!Username.isValid(username)) {
+            return;
+        }
+        synchronized (lock) {
+            if (!closed && lifetime != null && slowModeSeconds > 0 && "member".equals(roleOfLocked(username))) {
+                lastSlowModeSentAt.put(Username.key(username), nowMs);
+            }
+        }
+    }
+
+    public boolean isLocked() {
+        synchronized (lock) {
+            return locked;
+        }
+    }
+
+    public boolean isLockedFor(String username) {
+        synchronized (lock) {
+            return !closed && lifetime != null && locked && "member".equals(roleOfLocked(username));
+        }
+    }
+
+    public boolean setLocked(String actor, boolean locked) {
+        synchronized (lock) {
+            if (!canManageTopicLocked(actor)) {
+                return false;
+            }
+            this.locked = locked;
+            return true;
+        }
     }
 
     static String normalizeTopic(String raw) {
@@ -436,8 +614,15 @@ public final class Room {
     }
 
     public boolean canJoin(String username, String deviceToken, String invite, String password) {
+        return canJoin(username, deviceToken, null, invite, password);
+    }
+
+    public boolean canJoin(String username, String deviceToken, String clientIp, String invite, String password) {
         AuthSnapshot snapshot;
         synchronized (lock) {
+            if (isBannedLocked(username, deviceToken, clientIp)) {
+                return false;
+            }
             if (!privateRoom) {
                 return true;
             }
@@ -452,6 +637,33 @@ public final class Room {
             }
         }
         return matchesSnapshot(snapshot, password);
+    }
+
+    private boolean isBannedLocked(String username, String deviceToken, String clientIp) {
+        if (closed || lifetime == null || bannedUsers.isEmpty()) {
+            return false;
+        }
+        String userKey = Username.isValid(username) ? Username.key(username) : null;
+        if (userKey != null && bannedUsers.containsKey(userKey)) {
+            return true;
+        }
+        String normalizedIp = normalizeIp(clientIp);
+        for (BanEntry entry : bannedUsers.values()) {
+            if (deviceToken != null && !deviceToken.isEmpty() && deviceToken.equals(entry.token())) {
+                return true;
+            }
+            if (normalizedIp != null && normalizedIp.equals(entry.clientIp())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeIp(String clientIp) {
+        if (clientIp == null || clientIp.isBlank() || "unknown".equals(clientIp)) {
+            return null;
+        }
+        return clientIp.trim();
     }
 
     public boolean hasInvite(String invite) {
@@ -534,7 +746,9 @@ public final class Room {
                     passwordHash != null,
                     history.publicSequence(),
                     expiresAt != null ? expiresAt.toString() : null,
-                    topic);
+                    topic,
+                    slowModeSeconds,
+                    locked);
         }
     }
 
@@ -632,11 +846,16 @@ public final class Room {
         expiresAt = null;
         creator = null;
         topic = null;
+        slowModeSeconds = 0;
+        locked = false;
         privateRoom = false;
         passwordSalt = null;
         passwordHash = null;
         moderators.clear();
         mutedUsers.clear();
+        bannedUsers.clear();
+        knownIps.clear();
+        lastSlowModeSentAt.clear();
         authorizedUsers.clear();
         inviteTokens.clear();
         if (expiryTask != null) {

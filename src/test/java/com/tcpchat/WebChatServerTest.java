@@ -8,6 +8,7 @@ import org.eclipse.jetty.websocket.api.WriteCallback;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
+import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -40,6 +41,10 @@ class WebChatServerTest {
         final WsContext ctx;
 
         FakeEndpoint(String id) {
+            this(id, null);
+        }
+
+        FakeEndpoint(String id, InetSocketAddress remoteAddress) {
             RemoteEndpoint remote = (RemoteEndpoint) Proxy.newProxyInstance(
                     RemoteEndpoint.class.getClassLoader(),
                     new Class<?>[]{RemoteEndpoint.class},
@@ -66,6 +71,7 @@ class WebChatServerTest {
                     (proxy, method, args) -> switch (method.getName()) {
                         case "isOpen" -> open.get();
                         case "getRemote" -> remote;
+                        case "getRemoteAddress" -> remoteAddress;
                         case "close" -> {
                             open.set(false);
                             if (args != null && args.length == 2) {
@@ -588,6 +594,177 @@ class WebChatServerTest {
             server.handleMessage(bob.ctx, "{\"type\":\"unpin\",\"id\":\"" + ids.get(0) + "\"}");
             assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"pins\"") && !s.contains("\"Pin 1\"")));
             assertTrue(alice.sent.stream().anyMatch(s -> s.contains("bob unpinned a message")));
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void banUnbanAndBansListBlockDeviceTokenAndClientIpRejoins() throws Exception {
+        AtomicLong now = new AtomicLong(1_000L);
+        WebChatServer server = new WebChatServer(new MessageGuard(now::get), new LinkPreviews());
+        try {
+            FakeEndpoint alice = new FakeEndpoint("alice", new InetSocketAddress("198.51.100.1", 50001));
+            FakeEndpoint bob = new FakeEndpoint("bob", new InetSocketAddress("198.51.100.2", 50002));
+            FakeEndpoint carol = new FakeEndpoint("carol", new InetSocketAddress("198.51.100.3", 50003));
+
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"lifetime\":\"1h\"}");
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"bob\",\"token\":\"token-bob-123456\"}");
+            server.handleMessage(carol.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"carol\",\"token\":\"token-carol-1234\"}");
+
+            // Members do not see bannedUsers in welcome or access /bans
+            assertFalse(carol.sent.stream().anyMatch(s -> s.contains("\"bannedUsers\"")));
+            carol.sent.clear();
+            server.handleMessage(carol.ctx, "{\"type\":\"bans\"}");
+            assertTrue(carol.sent.stream().anyMatch(s -> s.contains("Only the room owner or moderators can view banned users.")));
+
+            // Banning bob disconnects bob with banned notice and updates owner with bans payload
+            alice.sent.clear();
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"ban\",\"to\":\"bob\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"type\":\"banned\"") && s.contains("banned from #general")));
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("bob was banned from the room by alice")));
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"bans\"") && s.contains("\"bob\"")));
+
+            // Rejoin blocked by device token (even with new name & different IP) and by client IP (even with new token)
+            FakeEndpoint bobNewIp = new FakeEndpoint("bob2", new InetSocketAddress("203.0.113.50", 50004));
+            server.handleMessage(bobNewIp.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"bob2\",\"token\":\"token-bob-123456\"}");
+            assertTrue(bobNewIp.sent.stream().anyMatch(s -> s.contains("You are banned from #general.")));
+
+            FakeEndpoint sameIpDifferentToken = new FakeEndpoint("bob3", new InetSocketAddress("198.51.100.2", 50005));
+            server.handleMessage(sameIpDifferentToken.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"bob3\",\"token\":\"token-fresh-9999\"}");
+            assertTrue(sameIpDifferentToken.sent.stream().anyMatch(s -> s.contains("You are banned from #general.")));
+
+            // Promoted moderator sees banned users in /bans and can unban
+            server.handleMessage(alice.ctx, "{\"type\":\"promote\",\"to\":\"carol\"}");
+            carol.sent.clear();
+            server.handleMessage(carol.ctx, "{\"type\":\"bans\"}");
+            assertTrue(carol.sent.stream().anyMatch(s -> s.contains("\"type\":\"bans\"") && s.contains("\"bob\"")));
+
+            alice.sent.clear();
+            server.handleMessage(carol.ctx, "{\"type\":\"unban\",\"to\":\"bob\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("bob was unbanned by carol.")));
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"bans\"") && s.contains("\"bannedUsers\":[]")));
+
+            // Bob can rejoin once unbanned
+            FakeEndpoint bobReturn = new FakeEndpoint("bobReturn", new InetSocketAddress("198.51.100.2", 50006));
+            server.handleMessage(bobReturn.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"bob\",\"token\":\"token-bob-123456\"}");
+            assertTrue(bobReturn.sent.stream().anyMatch(s -> s.contains("\"type\":\"welcome\"")));
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void slowModeAndReadOnlyLockThrottleAndRestrictMembersWhileAllowingStaff() throws Exception {
+        AtomicLong now = new AtomicLong(1_000L);
+        WebChatServer server = new WebChatServer(new MessageGuard(now::get), new LinkPreviews());
+        try {
+            FakeEndpoint alice = new FakeEndpoint("alice");
+            FakeEndpoint bob = new FakeEndpoint("bob");
+            FakeEndpoint carol = new FakeEndpoint("carol");
+
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"lifetime\":\"1h\"}");
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"bob\",\"token\":\"token-bob-123456\"}");
+            server.handleMessage(carol.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"carol\",\"token\":\"token-carol-1234\"}");
+            server.handleMessage(alice.ctx, "{\"type\":\"promote\",\"to\":\"carol\"}");
+
+            // Member cannot toggle slow mode or lock
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"slow\",\"seconds\":15}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("Only the room owner or a moderator can change slow mode.")));
+
+            // Owner enables 15s slow mode
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"slow\",\"seconds\":15}");
+            assertTrue(bob.sent.stream().anyMatch(s ->
+                    s.contains("\"type\":\"room-settings\"") && s.contains("\"slowModeSeconds\":15") && s.contains("\"locked\":false")));
+
+            // Member's 1st message succeeds; 2nd at +5s waits 10s (both chat and pm)
+            alice.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"chat\",\"text\":\"First\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"First\"")));
+            String bobMsgId = MAPPER.readTree(
+                    alice.sent.stream().filter(s -> s.contains("\"First\"")).findFirst().orElseThrow()
+            ).get("id").asText();
+
+            now.addAndGet(5_000L);
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"chat\",\"text\":\"Second\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("Slow mode is enabled. Wait 10s before sending again.")));
+
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"pm\",\"to\":\"alice\",\"text\":\"Whisper blocked by slow mode\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("Slow mode is enabled. Wait 10s before sending again.")));
+
+            // Moderator is exempt from slow mode
+            alice.sent.clear();
+            server.handleMessage(carol.ctx, "{\"type\":\"chat\",\"text\":\"Mod 1\"}");
+            server.handleMessage(carol.ctx, "{\"type\":\"chat\",\"text\":\"Mod 2\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"Mod 2\"")));
+
+            // After 15s total, member can send again; then owner disables slow mode with text "off"
+            now.addAndGet(10_000L);
+            alice.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"chat\",\"text\":\"Second\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"Second\"")));
+
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"slow\",\"text\":\"off\"}");
+            assertTrue(bob.sent.stream().anyMatch(s ->
+                    s.contains("\"type\":\"room-settings\"") && s.contains("\"slowModeSeconds\":0")));
+
+            // Moderator locks room: blocks member chat, pm, edit, react, and typing; owner & mod can still send
+            bob.sent.clear();
+            alice.sent.clear();
+            server.handleMessage(carol.ctx, "{\"type\":\"lock\"}");
+            assertTrue(bob.sent.stream().anyMatch(s ->
+                    s.contains("\"type\":\"room-settings\"") && s.contains("\"locked\":true")));
+
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"chat\",\"text\":\"Blocked chat\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("This room is locked.")));
+
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"pm\",\"to\":\"alice\",\"text\":\"Blocked pm\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("This room is locked.")));
+
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"edit\",\"id\":\"" + bobMsgId + "\",\"text\":\"Edited while locked\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("This room is locked.")));
+
+            bob.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"react\",\"id\":\"" + bobMsgId + "\",\"emoji\":\"👍\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("This room is locked.")));
+
+            alice.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"typing\"}");
+            assertFalse(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"typing\"")));
+
+            server.handleMessage(alice.ctx, "{\"type\":\"chat\",\"text\":\"Owner while locked\"}");
+            server.handleMessage(carol.ctx, "{\"type\":\"chat\",\"text\":\"Mod while locked\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"Mod while locked\"")));
+
+            // New joiner sees locked=true and slowModeSeconds=0 in welcome payload
+            FakeEndpoint dave = new FakeEndpoint("dave");
+            server.handleMessage(dave.ctx,
+                    "{\"type\":\"join\",\"room\":\"general\",\"username\":\"dave\",\"token\":\"token-dave-1234\"}");
+            assertTrue(dave.sent.stream().anyMatch(s -> s.contains("\"type\":\"welcome\"") && s.contains("\"locked\":true")));
+
+            // Unlock lets member chat again
+            server.handleMessage(alice.ctx, "{\"type\":\"unlock\"}");
+            alice.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"chat\",\"text\":\"After unlock\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"After unlock\"")));
         } finally {
             server.stop();
         }

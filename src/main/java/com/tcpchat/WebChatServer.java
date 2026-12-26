@@ -13,6 +13,7 @@ import java.net.SocketAddress;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -261,7 +262,23 @@ public final class WebChatServer {
             case "delete" -> deleteMessage(ctx, room, username, participantId, nonNull(incoming.id()));
             case "react" -> react(ctx, room, username, participantId, nonNull(incoming.id()), nonNull(incoming.emoji()));
             case "kick" -> {
-                if (withinRateLimit(ctx, Username.key(username))) kickUser(ctx, room, username, nonNull(incoming.to()));
+                if (withinRateLimit(ctx, Username.key(username))) removeUser(ctx, room, username, nonNull(incoming.to()), false);
+            }
+            case "ban" -> {
+                if (withinRateLimit(ctx, Username.key(username))) removeUser(ctx, room, username, nonNull(incoming.to()), true);
+            }
+            case "unban" -> {
+                if (withinRateLimit(ctx, Username.key(username))) unbanUser(ctx, room, username, nonNull(incoming.to()));
+            }
+            case "bans" -> listBans(ctx, room, username);
+            case "slow" -> {
+                if (withinRateLimit(ctx, Username.key(username))) updateSlowMode(ctx, room, username, incoming);
+            }
+            case "lock" -> {
+                if (withinRateLimit(ctx, Username.key(username))) updateRoomLock(ctx, room, username, true);
+            }
+            case "unlock" -> {
+                if (withinRateLimit(ctx, Username.key(username))) updateRoomLock(ctx, room, username, false);
             }
             case "mute" -> {
                 if (withinRateLimit(ctx, Username.key(username))) setUserMuted(ctx, room, username, nonNull(incoming.to()), true);
@@ -497,7 +514,7 @@ public final class WebChatServer {
                     send(ctx, error("You're creating rooms too fast. Wait a moment."));
                     return;
                 }
-                outcome = joinRoomLocked(ctx, targetRoom, username, token, requestedLifetime, privateRoom,
+                outcome = joinRoomLocked(ctx, targetRoom, username, token, clientIp, requestedLifetime, privateRoom,
                         effectivePassword, effectiveInvite, passwordVerified, precomputed, authKey);
                 if (outcome == null) {
                     roomManager.removeIfUnopened(targetRoom);
@@ -510,11 +527,15 @@ public final class WebChatServer {
     }
 
     private JoinOutcome joinRoomLocked(WsContext ctx, Room targetRoom, String username, String token,
-                                       String requestedLifetime, boolean privateRoom, String password,
+                                       String clientIp, String requestedLifetime, boolean privateRoom, String password,
                                        String invite, boolean passwordVerified,
                                        Room.PasswordCredentials precomputed, String authKey) {
+        if (targetRoom.isOpen() && targetRoom.isBanned(username, token, clientIp)) {
+            send(ctx, error("You are banned from #" + targetRoom.name() + "."));
+            return null;
+        }
         if (targetRoom.isOpen() && targetRoom.isPrivate()) {
-            if (!passwordVerified && !targetRoom.canJoin(username, token, invite, null)) {
+            if (!passwordVerified && !targetRoom.canJoin(username, token, clientIp, invite, null)) {
                 long lockedFor = guard.recordAuthFailure(authKey);
                 send(ctx, error(lockedFor > 0
                         ? "Too many failed attempts. Try again in " + lockedFor + "s."
@@ -552,6 +573,7 @@ public final class WebChatServer {
         targetRoom.markOccupied();
         targetRoom.authorize(displayName);
         targetRoom.claimOwnerIfVacant(displayName);
+        targetRoom.recordClientIp(displayName, clientIp);
 
         Session existingSession = sessions.get(ctx);
         Session departedOtherRoomSession = null;
@@ -588,7 +610,8 @@ public final class WebChatServer {
                 targetRoom.history().pins(),
                 targetRoom.roomFields(),
                 usersPayload,
-                targetRoom.roleOf(displayName));
+                targetRoom.roleOf(displayName),
+                targetRoom.canViewBans(displayName) ? targetRoom.bannedUsers() : null);
 
         return new JoinOutcome(
                 targetRoom,
@@ -625,13 +648,33 @@ public final class WebChatServer {
         return value != null && !value.isEmpty();
     }
 
-    private void broadcastChat(WsContext ctx, Room room, String from, String fromId, String text, String replyTo) {
-        if (room.isMuted(from)) {
+    private boolean ensureCanWrite(WsContext ctx, Room room, String username) {
+        if (room.isMuted(username)) {
             send(ctx, error("You are muted in this room."));
+            return false;
+        }
+        if (room.isLockedFor(username)) {
+            send(ctx, error("This room is locked. Only the owner and moderators can send messages."));
+            return false;
+        }
+        return true;
+    }
+
+    private boolean checkSlowMode(WsContext ctx, Room room, String username) {
+        long waitSeconds = room.slowModeRetryAfterSeconds(username, guard.nowMillis());
+        if (waitSeconds > 0) {
+            send(ctx, error("Slow mode is enabled. Wait " + waitSeconds + "s before sending again."));
+            return false;
+        }
+        return true;
+    }
+
+    private void broadcastChat(WsContext ctx, Room room, String from, String fromId, String text, String replyTo) {
+        if (!ensureCanWrite(ctx, room, from)) {
             return;
         }
-        String message = checkedText(ctx, from, text);
-        if (message == null) {
+        String message = validatedText(ctx, text);
+        if (message == null || !checkSlowMode(ctx, room, from) || !withinRateLimit(ctx, Username.key(from))) {
             return;
         }
         if (room.history().isPrivateReplyOutsideConversation(replyTo, fromId, from, null, null)) {
@@ -651,6 +694,7 @@ public final class WebChatServer {
             send(ctx, error("This room has ended."));
             return;
         }
+        room.recordSlowModeSend(from, guard.nowMillis());
         room.registry().broadcast(payload);
         if (!room.isPrivate()) {
             scheduleRoomSequenceUpdate(room);
@@ -661,8 +705,7 @@ public final class WebChatServer {
     }
 
     private void sendPrivate(WsContext ctx, Room room, String from, String fromId, String to, String text, String replyTo) {
-        if (room.isMuted(from)) {
-            send(ctx, error("You are muted in this room."));
+        if (!ensureCanWrite(ctx, room, from)) {
             return;
         }
         String target = to == null ? "" : to.trim();
@@ -670,8 +713,8 @@ public final class WebChatServer {
             send(ctx, error("Private messages need a user and some text."));
             return;
         }
-        String message = checkedText(ctx, from, text);
-        if (message == null) {
+        String message = validatedText(ctx, text);
+        if (message == null || !checkSlowMode(ctx, room, from) || !withinRateLimit(ctx, Username.key(from))) {
             return;
         }
         if (Username.same(target, from)) {
@@ -703,13 +746,14 @@ public final class WebChatServer {
             send(ctx, error("This room has ended."));
             return;
         }
+        room.recordSlowModeSend(from, guard.nowMillis());
         deliver(room, payload, false);
         if (payload.preview() == null) {
             schedulePreview(room, payload.id(), message);
         }
     }
 
-    private String checkedText(WsContext ctx, String from, String text) {
+    private String validatedText(WsContext ctx, String text) {
         String message = text == null ? "" : text.trim();
         if (message.isEmpty()) {
             return null;
@@ -718,7 +762,12 @@ public final class WebChatServer {
             send(ctx, error("Messages can be at most " + MessageGuard.MAX_TEXT + " characters."));
             return null;
         }
-        if (!withinRateLimit(ctx, Username.key(from))) {
+        return message;
+    }
+
+    private String checkedText(WsContext ctx, String from, String text) {
+        String message = validatedText(ctx, text);
+        if (message == null || !withinRateLimit(ctx, Username.key(from))) {
             return null;
         }
         return message;
@@ -746,7 +795,7 @@ public final class WebChatServer {
         if (guard.typingTooSoon(Username.key(username) + ":typing")) {
             return;
         }
-        if (room.isMuted(username)) {
+        if (room.isMuted(username) || room.isLockedFor(username)) {
             return;
         }
         if (Username.isValid(to)) {
@@ -779,8 +828,7 @@ public final class WebChatServer {
     }
 
     private void editMessage(WsContext ctx, Room room, String username, String participantId, String id, String text) {
-        if (room.isMuted(username)) {
-            send(ctx, error("You are muted in this room."));
+        if (!ensureCanWrite(ctx, room, username)) {
             return;
         }
         String message = checkedText(ctx, username, text);
@@ -827,8 +875,8 @@ public final class WebChatServer {
         }
     }
 
-    private void kickUser(WsContext ctx, Room room, String actor, String targetName) {
-        String target = validModerationTarget(ctx, room, actor, targetName, true);
+    private void removeUser(WsContext ctx, Room room, String actor, String targetName, boolean ban) {
+        String target = validModerationTarget(ctx, room, actor, targetName, !ban);
         if (target == null) {
             return;
         }
@@ -838,32 +886,80 @@ public final class WebChatServer {
                     .filter(entry -> entry.getValue().room() == room
                             && Username.same(entry.getValue().username(), target))
                     .findFirst().orElse(null);
+            ChatConnection targetConnection = targetSession != null
+                    ? targetSession.getValue().connection()
+                    : room.registry().connectionOf(target);
+            if (targetConnection == null) {
+                send(ctx, error("That user is no longer in this room."));
+                return;
+            }
+            boolean removed = ban
+                    ? room.ban(actor, target, targetConnection)
+                    : room.onKicked(target, targetConnection);
+            if (!removed) {
+                send(ctx, error("That user is no longer in this room."));
+                return;
+            }
             if (targetSession != null) {
-                if (!sessions.remove(targetSession.getKey(), targetSession.getValue())
-                        || !room.onKicked(target, targetSession.getValue().connection())) {
-                    send(ctx, error("That user is no longer in this room."));
-                    return;
-                }
-            } else {
-                ChatConnection graceConnection = room.registry().connectionOf(target);
-                if (graceConnection == null || !room.onKicked(target, graceConnection)) {
-                    send(ctx, error("That user is no longer in this room."));
-                    return;
-                }
+                sessions.remove(targetSession.getKey(), targetSession.getValue());
             }
         }
 
         if (targetSession != null) {
             send(targetSession.getKey(), new Protocol.NoticePayload(
-                    "kicked",
+                    ban ? "banned" : "kicked",
                     room.name(),
-                    "You were removed from #" + room.name() + " by " + actor + ". You may rejoin."));
+                    ban
+                            ? "You were banned from #" + room.name() + " by " + actor + "."
+                            : "You were removed from #" + room.name() + " by " + actor + ". You may rejoin."));
             guard.forget(targetSession.getKey());
         }
-        room.registry().broadcast(system(target + " was removed from the room by " + actor + "."));
+        room.registry().broadcast(system(target + (ban
+                ? " was banned from the room by "
+                : " was removed from the room by ") + actor + "."));
         room.registry().broadcast(room.usersPayload());
+        if (ban) {
+            broadcastBansToStaff(room);
+        }
         if (!room.isPrivate()) {
             scheduleRoomsBroadcast();
+        }
+    }
+
+    private void unbanUser(WsContext ctx, Room room, String actor, String rawTarget) {
+        if (!room.canModerateRoom(actor)) {
+            send(ctx, error(room.isMuted(actor)
+                    ? "You are muted in this room."
+                    : "Only the room owner or a moderator can unban users."));
+            return;
+        }
+        String target = rawTarget == null ? "" : rawTarget.trim();
+        if (!Username.isValid(target)) {
+            send(ctx, error("Choose a valid username."));
+            return;
+        }
+        if (!room.unban(actor, target)) {
+            send(ctx, error("That user is not banned in this room."));
+            return;
+        }
+        room.registry().broadcast(system(target + " was unbanned by " + actor + "."));
+        broadcastBansToStaff(room);
+    }
+
+    private void listBans(WsContext ctx, Room room, String actor) {
+        if (!room.canViewBans(actor)) {
+            send(ctx, error("Only the room owner or moderators can view banned users."));
+            return;
+        }
+        send(ctx, new Protocol.BansPayload("bans", room.name(), room.bannedUsers()));
+    }
+
+    private void broadcastBansToStaff(Room room) {
+        Protocol.BansPayload payload = new Protocol.BansPayload("bans", room.name(), room.bannedUsers());
+        for (String name : room.registry().usernames()) {
+            if (room.canViewBans(name)) {
+                room.registry().sendTo(name, payload);
+            }
         }
     }
 
@@ -904,6 +1000,7 @@ public final class WebChatServer {
                 ? " was promoted to moderator by "
                 : " was removed as moderator by ") + actor + "."));
         room.registry().broadcast(room.usersPayload());
+        broadcastBansToStaff(room);
     }
 
     private void transferOwnership(WsContext ctx, Room room, String actor, String rawTarget) {
@@ -927,6 +1024,7 @@ public final class WebChatServer {
         }
         room.registry().broadcast(system(canonicalTarget + " is now the room owner."));
         room.registry().broadcast(room.usersPayload());
+        broadcastBansToStaff(room);
     }
 
     private String validModerationTarget(WsContext ctx, Room room, String actor, String rawTarget, boolean requireOnline) {
@@ -1070,6 +1168,58 @@ public final class WebChatServer {
         room.registry().broadcast(new Protocol.PinsPayload("pins", room.name(), room.history().pins()));
     }
 
+    private void updateSlowMode(WsContext ctx, Room room, String actor, Protocol.IncomingMessage incoming) {
+        if (!room.canModerateRoom(actor)) {
+            send(ctx, error(room.isMuted(actor)
+                    ? "You are muted in this room."
+                    : "Only the room owner or a moderator can change slow mode."));
+            return;
+        }
+        Integer seconds = parseSlowModeSeconds(incoming);
+        if (seconds == null || seconds < 0 || seconds > Room.MAX_SLOW_MODE_SECONDS) {
+            send(ctx, error("Slow mode must be off or 1–" + Room.MAX_SLOW_MODE_SECONDS + " seconds."));
+            return;
+        }
+        if (!room.setSlowMode(actor, seconds)) {
+            send(ctx, error("Only the room owner or a moderator can change slow mode."));
+            return;
+        }
+        room.registry().broadcast(new Protocol.RoomSettingsPayload(
+                "room-settings", room.name(), room.slowModeSeconds(), room.isLocked(), actor));
+        room.registry().broadcast(system(seconds > 0
+                ? actor + " set slow mode to " + seconds + "s."
+                : actor + " turned off slow mode."));
+    }
+
+    private static Integer parseSlowModeSeconds(Protocol.IncomingMessage incoming) {
+        if (incoming.seconds() != null) {
+            return incoming.seconds();
+        }
+        return Room.parseSlowModeSeconds(incoming.text());
+    }
+
+    private void updateRoomLock(WsContext ctx, Room room, String actor, boolean locked) {
+        if (!room.canModerateRoom(actor)) {
+            send(ctx, error(room.isMuted(actor)
+                    ? "You are muted in this room."
+                    : "Only the room owner or a moderator can lock or unlock this room."));
+            return;
+        }
+        if (room.isLocked() == locked) {
+            send(ctx, error(locked ? "This room is already locked." : "This room is not locked."));
+            return;
+        }
+        if (!room.setLocked(actor, locked)) {
+            send(ctx, error("Only the room owner or a moderator can lock or unlock this room."));
+            return;
+        }
+        room.registry().broadcast(new Protocol.RoomSettingsPayload(
+                "room-settings", room.name(), room.slowModeSeconds(), room.isLocked(), actor));
+        room.registry().broadcast(system(locked
+                ? actor + " locked the room. Only moderators can send messages."
+                : actor + " unlocked the room."));
+    }
+
     private void revokeInvite(WsContext ctx, Room room, String username, String invite) {
         if (!room.revokeInvite(username, invite)) {
             send(ctx, error("Only the owner can revoke an active invite."));
@@ -1080,8 +1230,7 @@ public final class WebChatServer {
     }
 
     private void react(WsContext ctx, Room room, String username, String participantId, String id, String emoji) {
-        if (room.isMuted(username)) {
-            send(ctx, error("You are muted in this room."));
+        if (!ensureCanWrite(ctx, room, username)) {
             return;
         }
         if (!withinRateLimit(ctx, Username.key(username))) {

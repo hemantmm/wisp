@@ -45,6 +45,10 @@ final class MessageGuard {
         this.clock = clock;
     }
 
+    long nowMillis() {
+        return clock.getAsLong();
+    }
+
     boolean tooLargeFrame(String raw) {
         return raw != null && raw.length() > MAX_FRAME;
     }

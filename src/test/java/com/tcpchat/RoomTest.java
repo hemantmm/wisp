@@ -968,4 +968,134 @@ class RoomTest {
         history.clear();
         assertTrue(history.pins().isEmpty());
     }
+
+    @Test
+    void roomBansBlockUsernameTokenAndClientIpUntilUnbannedAndClearOnClose() {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Room room = new Room("ban-room", scheduler, null);
+            ChatConnection aliceConn = payload -> {};
+            ChatConnection bobConn = payload -> {};
+            ChatConnection carolConn = payload -> {};
+            room.registry().claim("alice", "token-alice-1234", aliceConn);
+            room.registry().claim("bob", "token-bob-123456", bobConn);
+            room.registry().claim("carol", "token-carol-1234", carolConn);
+            assertTrue(room.open("alice", "1h"));
+            assertTrue(room.promote("alice", "bob"));
+
+            room.recordClientIp("alice", "198.51.100.1");
+            room.recordClientIp("bob", "198.51.100.2");
+            room.recordClientIp("carol", "198.51.100.3");
+            room.recordClientIp("carol", "unknown"); // must not overwrite valid IP or ban "unknown"
+
+            // Permissions: members cannot ban; mods cannot ban owner or themselves
+            assertFalse(room.ban("carol", "bob", bobConn));
+            assertFalse(room.ban("bob", "alice", aliceConn));
+            assertFalse(room.ban("bob", "bob", bobConn));
+
+            // Moderator/owner can ban regular member
+            assertTrue(room.ban("bob", "carol", carolConn));
+            assertFalse(room.registry().isKnown("carol"));
+            assertEquals(List.of("carol"), room.bannedUsers());
+
+            // Blocks matching username, device token, and non-unknown IP (even in private room w/ password or invite)
+            assertTrue(room.isBanned("CAROL", "other-token-999", "203.0.113.10"));
+            assertTrue(room.isBanned("carol2", "token-carol-1234", "203.0.113.10"));
+            assertTrue(room.isBanned("eve", "token-eve-123456", "198.51.100.3"));
+            assertFalse(room.isBanned("eve", "token-eve-123456", "203.0.113.10"));
+            assertFalse(room.isBanned("dave", "token-dave-1234", "unknown"));
+
+            assertTrue(room.configurePrivacy("alice", true, "secretpass99"));
+            String invite = room.createInvite("alice");
+            assertFalse(room.canJoin("eve", "token-eve-123456", "198.51.100.3", invite, "secretpass99"));
+            assertTrue(room.canJoin("eve", "token-eve-123456", "203.0.113.10", invite, null));
+
+            // Non-mod cannot unban; owner/unmuted mod can unban
+            assertFalse(room.unban("eve", "carol"));
+            assertTrue(room.unban("alice", "CAROL"));
+            assertTrue(room.bannedUsers().isEmpty());
+            assertFalse(room.isBanned("carol", "token-carol-1234", "198.51.100.3"));
+            assertTrue(room.canJoin("carol", "token-carol-1234", "198.51.100.3", invite, null));
+
+            // Re-ban and verify endRoom wipes bans cleanly
+            room.registry().claim("carol", "token-carol-1234", carolConn);
+            room.recordClientIp("carol", "198.51.100.3");
+            assertTrue(room.ban("alice", "carol", carolConn));
+            assertEquals(List.of("carol"), room.bannedUsers());
+            room.endRoom(false);
+            assertTrue(room.bannedUsers().isEmpty());
+            assertFalse(room.isBanned("carol", "token-carol-1234", "198.51.100.3"));
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void slowModeAndReadOnlyLockEnforceCooldownsPermissionsAndPrivacyRedaction() {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Room room = new Room("control-room", scheduler, null);
+            ChatConnection conn = payload -> {};
+            room.registry().claim("alice", "token-alice-1234", conn);
+            room.registry().claim("bob", "token-bob-123456", conn);
+            room.registry().claim("carol", "token-carol-1234", conn);
+            assertTrue(room.open("alice", "1h"));
+            assertTrue(room.promote("alice", "bob"));
+
+            // Member and muted mod cannot change slow mode or lock
+            assertFalse(room.setSlowMode("carol", 10));
+            assertFalse(room.setLocked("carol", true));
+            assertTrue(room.setMuted("alice", "bob", true));
+            assertFalse(room.setSlowMode("bob", 10));
+            assertFalse(room.setLocked("bob", true));
+            assertTrue(room.setMuted("alice", "bob", false));
+
+            // Invalid slow mode values rejected
+            assertFalse(room.setSlowMode("alice", -1));
+            assertFalse(room.setSlowMode("alice", Room.MAX_SLOW_MODE_SECONDS + 1));
+
+            // Unmuted moderator can configure slow mode and lock
+            assertTrue(room.setSlowMode("bob", 10));
+            assertEquals(10, room.slowModeSeconds());
+            assertTrue(room.setLocked("bob", true));
+            assertTrue(room.isLocked());
+
+            // Slow mode throttles members but exempts owner & moderators
+            long now = 50_000L;
+            assertEquals(0L, room.slowModeRetryAfterSeconds("carol", now));
+            room.recordSlowModeSend("carol", now);
+            assertEquals(8L, room.slowModeRetryAfterSeconds("carol", now + 2_000L));
+            assertEquals(0L, room.slowModeRetryAfterSeconds("carol", now + 10_000L));
+            assertEquals(0L, room.slowModeRetryAfterSeconds("alice", now + 2_000L));
+            assertEquals(0L, room.slowModeRetryAfterSeconds("bob", now + 2_000L));
+
+            // Read-only lock blocks members only
+            assertTrue(room.isLockedFor("carol"));
+            assertFalse(room.isLockedFor("alice"));
+            assertFalse(room.isLockedFor("bob"));
+
+            // Public status exposes settings; private room status redacts them while keeping roomFields intact
+            Protocol.RoomStatus publicStatus = room.roomStatus();
+            assertEquals(10, publicStatus.slowModeSeconds());
+            assertEquals(Boolean.TRUE, publicStatus.locked());
+
+            assertTrue(room.configurePrivacy("alice", true, "secretpass99"));
+            assertNull(room.roomStatus().slowModeSeconds());
+            assertNull(room.roomStatus().locked());
+            assertEquals(10, room.roomFields().slowModeSeconds());
+            assertEquals(Boolean.TRUE, room.roomFields().locked());
+
+            // Turning off slow mode clears pending cooldown immediately
+            assertTrue(room.setSlowMode("alice", 0));
+            assertEquals(0, room.slowModeSeconds());
+            assertEquals(0L, room.slowModeRetryAfterSeconds("carol", now + 2_000L));
+
+            // Ending the room resets both settings
+            room.endRoom(false);
+            assertEquals(0, room.slowModeSeconds());
+            assertFalse(room.isLocked());
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
 }

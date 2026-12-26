@@ -87,7 +87,10 @@ java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient localhost 8080 engineer
 - `/delete <id>` — delete your message or a public message you are allowed to moderate
 - `/react <id> <emoji>` — toggle a reaction on a message
 - `/kick <user>` — remove a user (they may rejoin)
+- `/ban <user>` / `/unban <user>` / `/bans` — ban a user's account, device, and IP until unbanned, or list banned users (owner/moderators)
 - `/mute <user>` / `/unmute <user>` — mute until unmuted or the room ends
+- `/slow [seconds|off]` — view or set per-room slow mode cooldown (`0`–`300` seconds; moderators exempt)
+- `/lock` / `/unlock` — toggle read-only room lock so only owner and moderators can send messages
 - `/promote <user>` / `/demote <user>` — manage moderators (owner only)
 - `/users` — list users in the current room
 - `/search <query>` — search recent messages locally

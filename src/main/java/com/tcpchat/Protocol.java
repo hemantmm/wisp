@@ -28,7 +28,8 @@ public final class Protocol {
             String id,
             String emoji,
             List<String> ids,
-            Boolean resume) {}
+            Boolean resume,
+            Integer seconds) {}
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     record JoinRequest(
@@ -76,6 +77,8 @@ public final class Protocol {
     record SeenRequest(String type, List<String> ids) {}
 
     record SimpleRequest(String type) {}
+
+    record SlowModeRequest(String type, int seconds) {}
 
     record TopicRequest(String type, String text) {}
 
@@ -151,13 +154,15 @@ public final class Protocol {
             Boolean hasPassword,
             Long messageSeq,
             String expiresAt,
-            String topic) {
+            String topic,
+            Integer slowModeSeconds,
+            Boolean locked) {
         static RoomStatus closed(String room) {
-            return new RoomStatus(room, false, null, null, null, null, null, null, null);
+            return new RoomStatus(room, false, null, null, null, null, null, null, null, null, null);
         }
 
         static RoomStatus privateSummary(String room, boolean hasPassword) {
-            return new RoomStatus(room, true, null, null, Boolean.TRUE, hasPassword, null, null, null);
+            return new RoomStatus(room, true, null, null, Boolean.TRUE, hasPassword, null, null, null, null, null);
         }
     }
 
@@ -200,7 +205,10 @@ public final class Protocol {
             List<String> users,
             Map<String, String> roles,
             List<String> mutedUsers,
-            String role) {
+            String role,
+            int slowModeSeconds,
+            boolean locked,
+            List<String> bannedUsers) {
         static WelcomePayload of(
                 String room,
                 String username,
@@ -209,7 +217,7 @@ public final class Protocol {
                 RoomStatus roomStatus,
                 UsersPayload usersPayload,
                 String role) {
-            return of(room, username, reconnected, history, List.of(), roomStatus, usersPayload, role);
+            return of(room, username, reconnected, history, List.of(), roomStatus, usersPayload, role, null);
         }
 
         static WelcomePayload of(
@@ -221,6 +229,19 @@ public final class Protocol {
                 RoomStatus roomStatus,
                 UsersPayload usersPayload,
                 String role) {
+            return of(room, username, reconnected, history, pins, roomStatus, usersPayload, role, null);
+        }
+
+        static WelcomePayload of(
+                String room,
+                String username,
+                boolean reconnected,
+                List<MessagePayload> history,
+                List<MessagePayload> pins,
+                RoomStatus roomStatus,
+                UsersPayload usersPayload,
+                String role,
+                List<String> bannedUsers) {
             return new WelcomePayload(
                     "welcome",
                     room,
@@ -239,7 +260,10 @@ public final class Protocol {
                     usersPayload.users(),
                     usersPayload.roles(),
                     usersPayload.mutedUsers(),
-                    role);
+                    role,
+                    roomStatus.slowModeSeconds() != null ? roomStatus.slowModeSeconds() : 0,
+                    Boolean.TRUE.equals(roomStatus.locked()),
+                    bannedUsers);
         }
     }
 
@@ -289,6 +313,12 @@ public final class Protocol {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     record PinsPayload(String type, String room, List<MessagePayload> pins) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record RoomSettingsPayload(String type, String room, int slowModeSeconds, boolean locked, String by) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record BansPayload(String type, String room, List<String> bannedUsers) {}
 
     record ErrorResponse(String error) {}
 }

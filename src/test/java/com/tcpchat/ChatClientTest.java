@@ -918,6 +918,87 @@ class ChatClientTest {
         }
     }
 
+    @Test
+    void banSlowModeAndLockCommandsHandleRequestsAndServerBroadcasts() throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            RecordingWebSocket ws = new RecordingWebSocket();
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null);
+            client.setWebSocketForTest(ws);
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome",
+                    "room", "general",
+                    "username", "alice",
+                    "role", "owner",
+                    "slowModeSeconds", 10,
+                    "locked", true,
+                    "users", List.of("alice", "bob"))));
+            String welcomeOut = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(welcomeOut.contains("Slow mode is enabled (10s"));
+            assertTrue(welcomeOut.contains("This room is locked"));
+            ws.sent.clear();
+            outBuf.reset();
+
+            // /ban, /unban, /bans
+            assertFalse(client.handleCommand("/ban bob"));
+            assertEquals("ban", ws.sent.get(0).get("type"));
+            assertEquals("bob", ws.sent.get(0).get("to"));
+            assertFalse(client.handleCommand("/bans"));
+            assertEquals("bans", ws.sent.get(1).get("type"));
+            assertFalse(client.handleCommand("/unban bob"));
+            assertEquals("unban", ws.sent.get(2).get("type"));
+            assertEquals("bob", ws.sent.get(2).get("to"));
+
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "bans",
+                    "room", "general",
+                    "bannedUsers", List.of("bob", "mallory"))));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("Banned users in #general: bob, mallory"));
+
+            // /slow inspect, set, off, and /lock /unlock
+            ws.sent.clear();
+            outBuf.reset();
+            assertFalse(client.handleCommand("/slow"));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("10s"));
+            assertFalse(client.handleCommand("/slow 25"));
+            assertEquals("slow", ws.sent.get(0).get("type"));
+            assertEquals(25, ((Number) ws.sent.get(0).get("seconds")).intValue());
+            assertFalse(client.handleCommand("/slow off"));
+            assertEquals("slow", ws.sent.get(1).get("type"));
+            assertEquals(0, ((Number) ws.sent.get(1).get("seconds")).intValue());
+            assertFalse(client.handleCommand("/lock"));
+            assertEquals("lock", ws.sent.get(2).get("type"));
+            assertFalse(client.handleCommand("/unlock"));
+            assertEquals("unlock", ws.sent.get(3).get("type"));
+
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "room-settings",
+                    "room", "general",
+                    "slowModeSeconds", 0,
+                    "locked", false,
+                    "by", "alice")));
+            outBuf.reset();
+            assertFalse(client.handleCommand("/slow"));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("off"));
+
+            // Receiving a banned notice does not prompt to rejoin
+            outBuf.reset();
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "banned",
+                    "room", "general",
+                    "text", "You were banned from #general by mod.")));
+            String banOut = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(banOut.contains("You were banned from #general by mod."));
+            assertFalse(banOut.contains("Enter username to rejoin:"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
     private static final class ManualWebSocket implements WebSocket {
         private final List<Map<String, Object>> sent = new ArrayList<>();
         private final List<CompletableFuture<WebSocket>> futures = new ArrayList<>();

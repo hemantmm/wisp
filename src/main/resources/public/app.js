@@ -43,6 +43,15 @@ const makePrivateInput = document.getElementById("make-private");
 const joinPasswordWrap = document.getElementById("join-password-wrap");
 const joinPasswordInput = document.getElementById("join-password");
 const roomAccess = document.getElementById("room-access");
+const roomModerationSection = document.getElementById("room-moderation");
+const roomLockBtn = document.getElementById("room-lock-btn");
+const roomSlowBtn = document.getElementById("room-slow-btn");
+const bannedUsersWrap = document.getElementById("banned-users-wrap");
+const bannedCountEl = document.getElementById("banned-count");
+const bannedListEl = document.getElementById("banned-list");
+const roomModeBadges = document.getElementById("room-mode-badges");
+const roomLockBadge = document.getElementById("room-lock-badge");
+const roomSlowBadge = document.getElementById("room-slow-badge");
 const privacyToggle = document.getElementById("privacy-toggle");
 const changePasswordButton = document.getElementById("change-password");
 const createInviteButton = document.getElementById("create-invite");
@@ -122,6 +131,7 @@ const USERNAME_PATTERN = /^[A-Za-z0-9_]{1,20}$/;
 const ROOM_PATTERN = /^[A-Za-z0-9_-]{1,30}$/;
 const MAX_TEXT = 2000;
 const MAX_TOPIC = 200;
+const MAX_SLOW_MODE_SECONDS = 300;
 const MAX_RENDERED_MESSAGES = 400; // Matches RoomHistory limit (200 public + 200 private)
 let maxRenderedMessages = MAX_RENDERED_MESSAGES;
 const REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
@@ -172,6 +182,10 @@ let pendingLifetime = "1h";
 let joinOnOpen = false;
 let roomExpiresAt = null;
 let roomTopic = "";
+let roomSlowModeSeconds = 0;
+let roomLocked = false;
+let bannedUsersList = [];
+let pendingBansSystemLog = false;
 let pinnedMessages = [];
 let pinsExpanded = false;
 let roomPrivate = false;
@@ -386,6 +400,10 @@ function handle(data) {
       closeSearchBar({ clear: true, restoreFocus: false });
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       roomTopic = data.topic || "";
+      roomSlowModeSeconds = Math.max(0, Number(data.slowModeSeconds || 0));
+      roomLocked = Boolean(data.locked);
+      bannedUsersList = Array.isArray(data.bannedUsers) ? data.bannedUsers : [];
+      pendingBansSystemLog = false;
       pinnedMessages = Array.isArray(data.pins) ? data.pins : [];
       pinsExpanded = false;
       renderRoomTopic();
@@ -462,13 +480,38 @@ function handle(data) {
       pinnedMessages = Array.isArray(data.pins) ? data.pins : [];
       renderPins();
       break;
-    case "kicked":
+    case "room-settings":
       if (data.room && data.room !== currentRoom) break;
-      endedTranscript = null;
+      roomSlowModeSeconds = Math.max(0, Number(data.slowModeSeconds || 0));
+      roomLocked = Boolean(data.locked);
+      syncRoomModeUi();
+      break;
+    case "bans":
+      if (data.room && data.room !== currentRoom) break;
+      bannedUsersList = Array.isArray(data.bannedUsers) ? data.bannedUsers : [];
+      renderBannedUsers();
+      if (pendingBansSystemLog) {
+        pendingBansSystemLog = false;
+        addSystem(bannedUsersList.length
+          ? `Banned users in #${currentRoom}: ${bannedUsersList.join(", ")}`
+          : `No banned users in #${currentRoom}.`);
+      }
+      break;
+    case "kicked":
+    case "banned":
+      if (data.room && data.room !== currentRoom) break;
+      if (data.type === "banned") {
+        const snapshot = collectTranscriptMessages(false);
+        endedTranscript = snapshot.length ? { room: currentRoom, items: snapshot } : null;
+      } else {
+        endedTranscript = null;
+      }
       resetToJoinScreen(true);
       showJoinScreen();
       updateDocumentTitle();
-      showJoinError(data.text || "You were removed from this room.");
+      showJoinError(data.text || (data.type === "banned"
+        ? "You were banned from this room."
+        : "You were removed from this room."));
       break;
     case "replaced":
       if (data.room && data.room !== currentRoom) break;
@@ -761,6 +804,99 @@ function updateRoomAccessControls() {
   if (!roomPrivate) inviteList.replaceChildren();
   syncTopicControls();
   renderPins();
+  syncRoomModeUi();
+}
+
+function isReadOnlyLocked() {
+  return Boolean(joined && roomLocked && myRole === "member");
+}
+
+function parseSlowModeInput(raw) {
+  const text = String(raw ?? "").trim().toLowerCase();
+  if (!text) return null;
+  if (text === "off" || text === "none" || text === "0") return 0;
+  const cleaned = text.endsWith("s") ? text.slice(0, -1).trim() : text;
+  if (!/^\d+$/.test(cleaned)) return null;
+  const parsed = Number.parseInt(cleaned, 10);
+  return parsed >= 0 && parsed <= MAX_SLOW_MODE_SECONDS ? parsed : null;
+}
+
+function renderBannedUsers() {
+  const canView = Boolean(joined && (myRole === "owner" || myRole === "moderator"));
+  if (!bannedUsersWrap || !bannedListEl || !bannedCountEl) return;
+  bannedListEl.replaceChildren();
+  if (!canView || !bannedUsersList.length) {
+    bannedUsersWrap.hidden = true;
+    bannedCountEl.textContent = "0";
+    return;
+  }
+  bannedCountEl.textContent = String(bannedUsersList.length);
+  bannedUsersWrap.hidden = false;
+  for (const name of bannedUsersList) {
+    const li = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = name;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Unban";
+    btn.addEventListener("click", () => send({ type: "unban", to: name }));
+    li.append(label, btn);
+    bannedListEl.append(li);
+  }
+}
+
+function syncRoomModeUi() {
+  const canModerate = Boolean(joined && (myRole === "owner" || myRole === "moderator"));
+  if (roomModerationSection) {
+    roomModerationSection.hidden = !canModerate;
+  }
+  if (roomLockBtn) {
+    roomLockBtn.textContent = roomLocked ? "Unlock room" : "Lock room";
+    roomLockBtn.setAttribute("aria-pressed", String(roomLocked));
+  }
+  if (roomSlowBtn) {
+    roomSlowBtn.textContent = roomSlowModeSeconds > 0
+      ? `Slow mode: ${roomSlowModeSeconds}s`
+      : "Slow mode: Off";
+    roomSlowBtn.setAttribute("aria-pressed", String(roomSlowModeSeconds > 0));
+  }
+  if (roomLockBadge) {
+    roomLockBadge.hidden = !joined || !roomLocked;
+  }
+  if (roomSlowBadge) {
+    roomSlowBadge.hidden = !joined || roomSlowModeSeconds <= 0;
+    if (roomSlowModeSeconds > 0) {
+      roomSlowBadge.textContent = `${roomSlowModeSeconds}s slow`;
+    }
+  }
+  if (roomModeBadges) {
+    roomModeBadges.hidden = !joined || (!roomLocked && roomSlowModeSeconds <= 0);
+  }
+  if (!canModerate) {
+    bannedUsersList = [];
+  }
+  renderBannedUsers();
+  syncComposerTarget();
+}
+
+async function openSlowModeModal() {
+  if (myRole !== "owner" && myRole !== "moderator") return;
+  const raw = await promptModal({
+    title: "Slow mode",
+    message: `Set a cooldown between messages (1–${MAX_SLOW_MODE_SECONDS} seconds) or "off" to disable. Moderators are exempt.`,
+    label: "Cooldown (seconds or off)",
+    value: roomSlowModeSeconds > 0 ? String(roomSlowModeSeconds) : "0",
+    placeholder: "e.g. 15 or off",
+    confirmLabel: "Save",
+    validate: (val) => parseSlowModeInput(val) === null
+      ? `Enter "off" or 0–${MAX_SLOW_MODE_SECONDS} seconds.`
+      : ""
+  });
+  if (raw === null) return;
+  const seconds = parseSlowModeInput(raw);
+  if (seconds !== null) {
+    send({ type: "slow", seconds });
+  }
 }
 
 function inviteUrl(token) {
@@ -829,6 +965,12 @@ function addModerationControls(item, name, userRole, isMuted) {
     confirmLabel: "Kick",
     danger: true
   });
+  addControl("Ban", "ban", {
+    title: `Ban ${name}?`,
+    message: `Ban ${name} from #${currentRoom}? They will be removed and blocked from rejoining until unbanned.`,
+    confirmLabel: "Ban",
+    danger: true
+  });
   addControl(isMuted ? "Unmute" : "Mute", isMuted ? "unmute" : "mute");
   if (myRole === "owner") {
     addControl(userRole === "moderator" ? "Demote" : "Promote", userRole === "moderator" ? "demote" : "promote");
@@ -844,9 +986,11 @@ function addModerationControls(item, name, userRole, isMuted) {
 
 function syncComposerTarget() {
   const offline = Boolean(whisperTo && whisperRecipientOffline);
+  const locked = isReadOnlyLocked();
   if (composer) {
     composer.classList.toggle("whispering", Boolean(whisperTo));
     composer.classList.toggle("whisper-offline", offline);
+    composer.classList.toggle("room-locked", locked);
   }
   if (whisperBanner && whisperChipLabel) {
     whisperBanner.hidden = !whisperTo;
@@ -860,20 +1004,29 @@ function syncComposerTarget() {
   }
   if (whisperTo) {
     roomTitle.textContent = whisperTo;
-    roomHint.textContent = offline
-      ? `${whisperTo} is no longer in #${currentRoom} · sending paused.`
-      : `Private · only ${whisperTo} will see this.`;
-    textInput.placeholder = offline
-      ? `${whisperTo} left — choose a new audience`
-      : `Whisper to @${whisperTo}`;
+    roomHint.textContent = locked
+      ? "This room is locked. Only the owner and moderators can send messages."
+      : (offline
+        ? `${whisperTo} is no longer in #${currentRoom} · sending paused.`
+        : `Private · only ${whisperTo} will see this.`);
+    textInput.placeholder = locked
+      ? "Room is locked · read-only"
+      : (offline ? `${whisperTo} left — choose a new audience` : `Whisper to @${whisperTo}`);
   } else {
     roomTitle.textContent = `#${currentRoom}`;
-    roomHint.textContent = `Messages go to everyone in #${currentRoom}.`;
-    textInput.placeholder = `Message #${currentRoom}`;
+    roomHint.textContent = locked
+      ? "This room is locked. Only the owner and moderators can send messages."
+      : (roomSlowModeSeconds > 0
+        ? `Slow mode active (${roomSlowModeSeconds}s between messages in #${currentRoom}).`
+        : `Messages go to everyone in #${currentRoom}.`);
+    textInput.placeholder = locked
+      ? "Room is locked · only owner and moderators can send messages"
+      : `Message #${currentRoom}`;
   }
+  textInput.disabled = locked;
   if (sendButton && !editingId) {
     sendButton.textContent = whisperTo ? "Whisper" : "Send";
-    sendButton.disabled = offline;
+    sendButton.disabled = offline || locked;
   }
 }
 
@@ -2540,10 +2693,15 @@ function resetToJoinScreen(clearText = false) {
   whisperTo = null;
   whisperRecipientOffline = false;
   roomTopic = "";
+  roomSlowModeSeconds = 0;
+  roomLocked = false;
+  bannedUsersList = [];
+  pendingBansSystemLog = false;
   pinnedMessages = [];
   pinsExpanded = false;
   renderRoomTopic();
   renderPins();
+  syncRoomModeUi();
   if (sendButton) sendButton.disabled = false;
   messages.replaceChildren();
 }
@@ -2941,6 +3099,19 @@ if (endRoomButton) {
   });
 }
 
+if (roomLockBtn) {
+  roomLockBtn.addEventListener("click", () => {
+    if (myRole !== "owner" && myRole !== "moderator") return;
+    send({ type: roomLocked ? "unlock" : "lock" });
+  });
+}
+
+if (roomSlowBtn) {
+  roomSlowBtn.addEventListener("click", () => {
+    openSlowModeModal();
+  });
+}
+
 peopleToggle.addEventListener("click", openPeople);
 onlinePill.addEventListener("click", openPeople);
 sidebarClose.addEventListener("click", closePeople);
@@ -3073,8 +3244,14 @@ const SLASH_COMMANDS = [
   { name: "/room", usage: "/room", desc: "Show current room", roles: ["owner", "moderator", "member"] },
   { name: "/rooms", usage: "/rooms", desc: "List open public rooms", roles: ["owner", "moderator", "member"] },
   { name: "/kick", usage: "/kick <user>", desc: "Remove user from room", roles: ["owner", "moderator"] },
+  { name: "/ban", usage: "/ban <user>", desc: "Ban user from room", roles: ["owner", "moderator"] },
+  { name: "/unban", usage: "/unban <user>", desc: "Unban a user", roles: ["owner", "moderator"] },
+  { name: "/bans", usage: "/bans", desc: "List banned users", roles: ["owner", "moderator"] },
   { name: "/mute", usage: "/mute <user>", desc: "Mute user in room", roles: ["owner", "moderator"] },
   { name: "/unmute", usage: "/unmute <user>", desc: "Unmute user in room", roles: ["owner", "moderator"] },
+  { name: "/slow", usage: "/slow [sec|off]", desc: "Set or check slow mode", roles: ["owner", "moderator", "member"] },
+  { name: "/lock", usage: "/lock", desc: "Lock room for members", roles: ["owner", "moderator"] },
+  { name: "/unlock", usage: "/unlock", desc: "Unlock room for everyone", roles: ["owner", "moderator"] },
   { name: "/promote", usage: "/promote <user>", desc: "Make user a moderator", roles: ["owner"] },
   { name: "/demote", usage: "/demote <user>", desc: "Remove moderator role", roles: ["owner"] },
   { name: "/transfer", usage: "/transfer <user>", desc: "Transfer room ownership", roles: ["owner"] },
@@ -3409,6 +3586,8 @@ async function runSlashCommand(raw) {
       return true;
     }
     case "/kick":
+    case "/ban":
+    case "/unban":
     case "/mute":
     case "/unmute":
     case "/promote":
@@ -3419,6 +3598,41 @@ async function runSlashCommand(raw) {
         return false;
       }
       send({ type: cmd.slice(1), to: parts[1] });
+      return true;
+    }
+    case "/bans": {
+      if (myRole !== "owner" && myRole !== "moderator") {
+        showToast("Only the room owner or moderators can view banned users.", "error");
+        return false;
+      }
+      pendingBansSystemLog = true;
+      send({ type: "bans" });
+      return true;
+    }
+    case "/slow": {
+      if (!rest) {
+        addSystem(`Slow mode in #${currentRoom}: ${roomSlowModeSeconds > 0 ? `${roomSlowModeSeconds}s` : "off"}.`);
+        return true;
+      }
+      if (myRole !== "owner" && myRole !== "moderator") {
+        showToast("Only the room owner or a moderator can change slow mode.", "error");
+        return false;
+      }
+      const seconds = parseSlowModeInput(parts[1]);
+      if (seconds === null) {
+        showToast(`Usage: /slow <seconds|off> (0–${MAX_SLOW_MODE_SECONDS}s)`, "error");
+        return false;
+      }
+      send({ type: "slow", seconds });
+      return true;
+    }
+    case "/lock":
+    case "/unlock": {
+      if (myRole !== "owner" && myRole !== "moderator") {
+        showToast("Only the room owner or a moderator can lock or unlock this room.", "error");
+        return false;
+      }
+      send({ type: cmd.slice(1) });
       return true;
     }
     case "/private": {
@@ -3569,6 +3783,10 @@ composer.addEventListener("submit", async (event) => {
     return;
   }
   if (!text) return;
+  if (isReadOnlyLocked() && !(text.startsWith("/") && /^\/(leave|room|rooms|export|pins|topic|help|users|slow)\b/i.test(text))) {
+    showToast("This room is locked. Only the owner and moderators can send messages.", "error");
+    return;
+  }
   if (!editingId && text.startsWith("/")) {
     closeSuggestions();
     const ok = await runSlashCommand(text);

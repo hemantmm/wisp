@@ -910,6 +910,89 @@ aside {
   filter: none;
 }
 
+.banned-users-wrap {
+  margin: 0.55rem 0.55rem 0;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.aside-sublabel {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.banned-list {
+  display: grid;
+  gap: 0.3rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.banned-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.25rem 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  background: var(--bg);
+  font-size: 0.76rem;
+}
+
+.banned-list button {
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: transparent;
+  color: var(--ink);
+  padding: 0.14rem 0.45rem;
+  font-size: 0.68rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.banned-list button:hover {
+  border-color: var(--accent-2);
+  background: var(--accent-soft);
+}
+
+.room-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.room-mode-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.room-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.room-mode-badge.lock {
+  background: color-mix(in srgb, var(--error) 14%, var(--bg));
+  border: 1px solid color-mix(in srgb, var(--error) 45%, var(--line));
+  color: var(--error);
+}
+
+.room-mode-badge.slow {
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent-2) 50%, var(--line));
+  color: var(--accent-2);
+}
+
 .avatar {
   width: 1.85rem;
   height: 1.85rem;
@@ -1811,10 +1894,16 @@ main {
   border-color: var(--mention-accent);
 }
 
-#composer.whisper-offline .compose-row button:disabled {
+#composer.whisper-offline .compose-row button:disabled,
+#composer.room-locked .compose-row button:disabled {
   background: var(--surface-active);
   color: var(--muted);
   box-shadow: none;
+}
+
+#composer.room-locked textarea:disabled {
+  opacity: 0.72;
+  cursor: not-allowed;
 }
 
 .whisper-banner {

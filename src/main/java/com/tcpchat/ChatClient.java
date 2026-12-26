@@ -89,8 +89,14 @@ public final class ChatClient implements WebSocket.Listener {
               /delete <id>         delete your message or one you moderate
               /react <id> <emoji>  toggle a reaction
               /kick <user>         remove a user from the room
+              /ban <user>          ban a user's account, device, and IP
+              /unban <user>        unban a user (owner/mod)
+              /bans                list banned users (owner/mod)
               /mute <user>         mute a user until unmuted or room end
               /unmute <user>       remove a user's mute
+              /slow <sec|off>      set or check slow mode cooldown (owner/mod)
+              /lock                lock room for regular members (owner/mod)
+              /unlock              unlock room for everyone (owner/mod)
               /promote <user>      make a user a moderator (owner only)
               /demote <user>       remove a moderator role (owner only)
               /transfer <user>     transfer room ownership (owner only)
@@ -152,6 +158,8 @@ public final class ChatClient implements WebSocket.Listener {
     private volatile String role = "member";
     private volatile String currentRoom;
     private volatile String currentTopic = "";
+    private volatile int currentSlowModeSeconds;
+    private volatile boolean currentLocked;
     private volatile List<String> onlineUsers = List.of();
     private volatile String whisperTo;
     private volatile boolean whisperRecipientOffline;
@@ -637,6 +645,8 @@ public final class ChatClient implements WebSocket.Listener {
                     printSystem("Welcome, " + me + " to #" + currentRoom + " (" + role + "). Type /help for commands.");
                     clearSessionTransientState();
                     currentTopic = welcome.topic() != null ? welcome.topic() : "";
+                    currentSlowModeSeconds = Math.max(0, welcome.slowModeSeconds());
+                    currentLocked = welcome.locked();
                     synchronized (recentMessages) {
                         recentMessages.clear();
                         pinnedMessages.clear();
@@ -652,6 +662,12 @@ public final class ChatClient implements WebSocket.Listener {
                     seenMessageIds.clear();
                     if (!currentTopic.isBlank()) {
                         printSystem("Topic: " + currentTopic);
+                    }
+                    if (currentSlowModeSeconds > 0) {
+                        printSystem("Slow mode is enabled (" + currentSlowModeSeconds + "s between messages).");
+                    }
+                    if (currentLocked) {
+                        printSystem("This room is locked (read-only for regular members).");
                     }
                     int pinCount = snapshotPins().size();
                     if (pinCount > 0) {
@@ -723,6 +739,17 @@ public final class ChatClient implements WebSocket.Listener {
                     printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
                     System.out.println("Enter username to rejoin:");
                 }
+                case "banned" -> {
+                    pendingSwitchRoom.set(null);
+                    joined = false;
+                    allowReconnect = false;
+                    clearSessionTransientState();
+                    printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
+                    if (!snapshotHistory().isEmpty()) {
+                        printSystem("You can still run /export [md|json] [path] to save recent messages.");
+                    }
+                    System.out.println("Switch to another room with /join <room> or quit with /quit.");
+                }
                 case "privacy" -> {
                     Protocol.PrivacyPayload privacy = mapper.treeToValue(root, Protocol.PrivacyPayload.class);
                     privateRoom = privacy.isPrivate();
@@ -755,6 +782,14 @@ public final class ChatClient implements WebSocket.Listener {
                         }
                     }
                 }
+                case "room-settings" -> {
+                    Protocol.RoomSettingsPayload settings = mapper.treeToValue(root, Protocol.RoomSettingsPayload.class);
+                    if (settings != null && (settings.room() == null || settings.room().equals(currentRoom))) {
+                        currentSlowModeSeconds = Math.max(0, settings.slowModeSeconds());
+                        currentLocked = settings.locked();
+                    }
+                }
+                case "bans" -> printBans(mapper.treeToValue(root, Protocol.BansPayload.class));
                 case "typing" -> handleTyping(mapper.treeToValue(root, Protocol.TypingPayload.class));
                 case "pong", "rooms", "room-seq" -> {
                 }
@@ -1047,6 +1082,8 @@ public final class ChatClient implements WebSocket.Listener {
         lastTypingPrinted.clear();
         onlineUsers = List.of();
         currentTopic = "";
+        currentSlowModeSeconds = 0;
+        currentLocked = false;
         synchronized (recentMessages) {
             pinnedMessages.clear();
         }
@@ -1255,7 +1292,15 @@ public final class ChatClient implements WebSocket.Listener {
                 return true;
             }
             case "/help" -> System.out.println(HELP_TEXT);
-            case "/room" -> printSystem("Current room: #" + currentRoom);
+            case "/room" -> {
+                printSystem("Current room: #" + currentRoom);
+                if (currentLocked) {
+                    printSystem("Room is locked (read-only for regular members).");
+                }
+                if (currentSlowModeSeconds > 0) {
+                    printSystem("Slow mode: " + currentSlowModeSeconds + "s between messages.");
+                }
+            }
             case "/rooms" -> listActiveRooms();
             case "/users" -> send(new Protocol.SimpleRequest("users"));
             case "/join", "/switch" -> {
@@ -1391,7 +1436,23 @@ public final class ChatClient implements WebSocket.Listener {
                 }
             }
             case "/pins" -> printPins();
-            case "/kick", "/mute", "/unmute", "/promote", "/demote", "/transfer" -> {
+            case "/bans" -> send(new Protocol.SimpleRequest("bans"));
+            case "/lock" -> send(new Protocol.SimpleRequest("lock"));
+            case "/unlock" -> send(new Protocol.SimpleRequest("unlock"));
+            case "/slow" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    printSystem("Slow mode in #" + currentRoom + ": "
+                            + (currentSlowModeSeconds > 0 ? currentSlowModeSeconds + "s" : "off") + ".");
+                } else {
+                    Integer seconds = Room.parseSlowModeSeconds(parts[1]);
+                    if (seconds == null) {
+                        System.out.println("Usage: /slow <seconds|off> (0–" + Room.MAX_SLOW_MODE_SECONDS + "s)");
+                    } else {
+                        send(new Protocol.SlowModeRequest("slow", seconds));
+                    }
+                }
+            }
+            case "/kick", "/ban", "/unban", "/mute", "/unmute", "/promote", "/demote", "/transfer" -> {
                 if (parts.length < 2 || parts[1].isBlank()) {
                     System.out.println("Usage: " + parts[0] + " <user>");
                 } else {
@@ -1948,6 +2009,15 @@ public final class ChatClient implements WebSocket.Listener {
         for (String invite : invites) {
             System.out.println(inviteUrl(invite));
         }
+    }
+
+    private void printBans(Protocol.BansPayload payload) {
+        List<String> banned = payload != null && payload.bannedUsers() != null ? payload.bannedUsers() : List.of();
+        if (banned.isEmpty()) {
+            printSystem("No banned users in #" + currentRoom + ".");
+            return;
+        }
+        printSystem("Banned users in #" + currentRoom + ": " + String.join(", ", banned));
     }
 
     private static String deviceToken() {
