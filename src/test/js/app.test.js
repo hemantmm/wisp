@@ -37,6 +37,12 @@ function matchSelector(el, selector) {
 
 function matchSimple(el, sel) {
   if (!el || el.nodeType !== 1) return false;
+  if (sel.endsWith(":hover") && !el.hovered) return false;
+  if (sel.endsWith(":focus-within")) {
+    let focused = el.ownerDocument.activeElement;
+    while (focused && focused !== el) focused = focused.parentElement;
+    if (!focused) return false;
+  }
   let rest = sel;
   if (rest.startsWith(":scope")) {
     rest = rest.slice(":scope".length).trim();
@@ -319,6 +325,8 @@ class MockElement extends MockNode {
   }
 
   dispatchEvent(event) {
+    if (event.type === "mouseenter") this.hovered = true;
+    if (event.type === "mouseleave") this.hovered = false;
     event.target = event.target || this;
     event.preventDefault = event.preventDefault || (() => {});
     event.stopPropagation = event.stopPropagation || (() => {});
@@ -1169,6 +1177,59 @@ test("ignores superseded room lookups when responses arrive out of order", async
     });
     await new Promise((r) => setImmediate(r));
     assert.ok(env.doc.getElementById("room-status").textContent.includes("#room-two"));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("updates moderation actions on existing messages when either user's role changes", async () => {
+  const env = createHarness();
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    const ws = env.sockets[0];
+    ws._open();
+    const users = ["alice", "bob"];
+    ws._receive({
+      type: "welcome", room: "general", username: "alice", users,
+      roles: { alice: "member", bob: "member" },
+      history: [
+        { type: "chat", id: "public", from: "bob", text: "hello" },
+        { type: "pm", id: "private", from: "bob", to: "alice", text: "hi" },
+        { type: "chat", id: "own", from: "alice", text: "hello" }
+      ]
+    });
+    const messages = env.doc.getElementById("messages");
+    const row = messages.querySelector('[data-id="public"]');
+    const setRoles = (alice, bob) => ws._receive({ type: "users", users, roles: { alice, bob } });
+    const openRow = (item) => messages.dispatchEvent({ type: "click", target: item });
+    assert.equal(row.querySelector(".mod-delete"), null);
+
+    setRoles("moderator", "member");
+    openRow(row);
+    const action = row.querySelector(".mod-delete");
+    assert.ok(action);
+    row.dispatchEvent({ type: "mouseenter" });
+    assert.equal(row.querySelectorAll(".mod-delete").length, 1);
+    action.click();
+    assert.deepEqual(ws.sent.at(-1), { type: "delete", id: "public" });
+
+    setRoles("moderator", "owner");
+    assert.equal(row.querySelector(".mod-delete"), null);
+    row.dispatchEvent({ type: "mouseleave" });
+    setRoles("owner", "moderator");
+    row.dispatchEvent({ type: "mouseenter" });
+    assert.ok(row.querySelector(".mod-delete"));
+    setRoles("member", "moderator");
+    assert.equal(row.querySelector(".mod-delete"), null);
+
+    setRoles("owner", "member");
+    const whisper = messages.querySelector('[data-id="private"]');
+    openRow(whisper);
+    assert.equal(whisper.querySelector(".danger"), null);
+    const own = messages.querySelector('[data-id="own"]');
+    openRow(own);
+    assert.equal(own.querySelector(".danger").textContent, "Delete");
+    assert.equal(own.querySelector(".mod-delete"), null);
   } finally {
     env.cleanup();
   }

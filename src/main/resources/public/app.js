@@ -491,6 +491,9 @@ function renderUsers(users, roles = {}, muted = []) {
   userRoles = roles && typeof roles === "object" ? roles : {};
   mutedUsers = new Set((muted || []).map((name) => String(name).toLowerCase()));
   myRole = roleFor(me);
+  for (const item of messages.querySelectorAll("li.msg.toolbar-open, li.msg:hover, li.msg:focus-within")) {
+    syncModerationAction(item);
+  }
   if (whisperTo && !safeUsers.some((name) => sameName(name, whisperTo))) {
     const hasDraft = Boolean(textInput && textInput.value.trim()) || Boolean(replyTo && replyTo.kind === "pm");
     if (hasDraft) {
@@ -941,6 +944,8 @@ function renderMessage(data) {
   if (!item) {
     item = document.createElement("li");
     if (data.id) item.dataset.id = data.id;
+    item.addEventListener("mouseenter", () => syncModerationAction(item));
+    item.addEventListener("focusin", () => syncModerationAction(item));
   }
   item._msgData = data;
 
@@ -968,6 +973,7 @@ function renderMessage(data) {
   } else if (!toolbar) {
     toolbar = messageToolbar(data, item);
     item.prepend(toolbar);
+    syncModerationAction(item);
   } else {
     syncPickerReactions(item, data);
   }
@@ -1331,6 +1337,7 @@ function messageToolbar(data, item) {
     event.stopPropagation();
     const opening = !item.classList.contains("picker-open");
     closeMessageToolbars(item);
+    if (opening) syncModerationAction(item);
     item.classList.toggle("picker-open", opening);
     item.classList.toggle("toolbar-open", opening);
     if (!opening) item.classList.remove("picker-expanded");
@@ -1484,20 +1491,31 @@ function messageToolbar(data, item) {
       send({ type: "delete", id: data.id });
     });
     bar.append(edit, remove);
-  } else if (messageKind(data) === "chat"
-      && (myRole === "owner" || (myRole === "moderator" && roleFor(data.from) === "member"))) {
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "toolbar-btn danger";
-    remove.textContent = "Mod delete";
-    remove.addEventListener("click", (event) => {
-      event.stopPropagation();
-      closeMessageToolbars();
-      send({ type: "delete", id: data.id });
-    });
-    bar.append(remove);
   }
   return bar;
+}
+
+function syncModerationAction(item) {
+  const data = item._msgData;
+  if (data.deleted || messageKind(data) !== "chat" || sameName(data.from, me)) return;
+  const bar = item.querySelector(":scope > .msg-toolbar");
+  const existing = bar.querySelector(".mod-delete");
+  const allowed = myRole === "owner" || (myRole === "moderator" && roleFor(data.from) === "member");
+  if (!allowed) {
+    existing?.remove();
+    return;
+  }
+  if (existing) return;
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "toolbar-btn danger mod-delete";
+  remove.textContent = "Mod delete";
+  remove.addEventListener("click", (event) => {
+    event.stopPropagation();
+    closeMessageToolbars();
+    send({ type: "delete", id: data.id });
+  });
+  bar.append(remove);
 }
 
 function startReply(data) {
@@ -3141,6 +3159,7 @@ messages.addEventListener("click", (event) => {
   if (window.getSelection && window.getSelection().toString()) return;
   const willOpen = !item.classList.contains("toolbar-open");
   closeMessageToolbars(item);
+  if (willOpen) syncModerationAction(item);
   item.classList.toggle("toolbar-open", willOpen);
   if (!willOpen) item.classList.remove("picker-open", "picker-expanded");
 });
