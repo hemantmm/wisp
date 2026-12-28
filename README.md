@@ -23,7 +23,7 @@ https://github.com/user-attachments/assets/043593fe-f134-4a96-a733-5575784bb8b8
 - **Multi-room chat & simultaneous membership:** Join multiple channels over a single session (preserving owner/moderator roles across rooms), switch focus via sidebar or `/join`, receive real-time background `@mention` and whisper alerts, and route directly via `/#room` or `/r/room`.
 - **Browser + CLI clients:** Full feature parity across modern web browsers and the Java terminal client.
 - **Private conversations:** Direct whispers (`pm`), quoted reply snapshots, message editing, and live emoji reactions.
-- **Room privacy:** Create invite-only rooms with optional passwords and revocable invite links.
+- **Room privacy & optional E2EE:** Create invite-only or password-protected private rooms with revocable invite links, plus optional client-side end-to-end encryption (`AES-256-GCM` with `PBKDF2-HMAC-SHA256` or URL-fragment `#room&key=...` keys in WebCrypto and Java `javax.crypto`) so the server only routes ciphertext for message bodies, whispers, replies, and edits.
 - **Moderation:** Owner and moderator permissions to kick, mute/unmute, promote/demote, and delete public messages.
 - **Configurable room lifetimes:** Rooms can expire after 1 hour, 24 hours, or automatically when the last person leaves. Timed rooms (1h / 24h) also close and wipe history if left empty for 15 minutes (or immediately when ended by the owner), and because history is stored in memory, a server restart clears all rooms and messages.
 - **Reconnect handling:** Gracefully buffers transient disconnects so page refreshes don't drop active sessions.
@@ -75,6 +75,7 @@ java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient localhost 8080 engineer
 - `/leave [room]` — leave the current or named room while staying connected to other joined rooms
 - `/access <invite-or-password>` — retry a private-room join after entering your username
 - `/private [password]` / `/public` — make the current room private or public (owner only; passwords must be 8–128 characters)
+- `/e2ee [on|off|key [k]|pass <p>|status]` — enable, disable, or unlock client-side AES-256-GCM end-to-end encryption in private rooms (CLI `--e2ee` / `--e2ee-key` or `#room&key=...` URI fragment)
 - `/topic [text|clear]` — view, set, or clear the room topic (owner and moderators may edit)
 - `/pin <id>` / `/unpin <id>` / `/pins` — pin, unpin (up to 5 per room, owner/moderators), or view pinned messages
 - `/invite` — create an invite link for a private room (owner only)

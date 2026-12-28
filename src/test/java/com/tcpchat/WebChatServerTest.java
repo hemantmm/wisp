@@ -1017,6 +1017,80 @@ class WebChatServerTest {
         }
     }
 
+    @Test
+    void privateE2eeRoomRoutesCiphertextOnlyAndSupportsPrivacyToggle() throws Exception {
+        AtomicInteger fetches = new AtomicInteger();
+        LinkPreviews trackingPreviews = new LinkPreviews(uri -> {
+            fetches.incrementAndGet();
+            return new Protocol.LinkPreview(uri.toString(), "Example", "Leaked", "Desc", null);
+        });
+        WebChatServer server = new WebChatServer(new MessageGuard(), trackingPreviews);
+        FakeEndpoint alice = new FakeEndpoint("alice");
+        FakeEndpoint bob = new FakeEndpoint("bob");
+        try {
+            // Public room cannot enable E2EE
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"public-fail\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"e2ee\":true}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("private")));
+
+            // Private invite-only room with E2EE opens cleanly and sets e2ee=true in welcome
+            alice.sent.clear();
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"e2ee-vault\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"lifetime\":\"1h\",\"privateRoom\":true,\"e2ee\":true}");
+            awaitWelcome(alice);
+            String welcomeJson = alice.sent.stream().filter(s -> s.contains("\"type\":\"welcome\"")).findFirst().orElseThrow();
+            assertTrue(welcomeJson.contains("\"e2ee\":true"));
+
+            // Invite bob
+            alice.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"create-invite\"}");
+            String inviteJson = alice.sent.stream().filter(s -> s.contains("\"type\":\"invite-created\"")).findFirst().orElseThrow();
+            String token = inviteJson.replaceAll(".*\"invite\":\"([^\"]+)\".*", "$1");
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"e2ee-vault\",\"username\":\"bob\",\"token\":\"token-bob-123456\",\"invite\":\"" + token + "\"}");
+            awaitWelcome(bob);
+
+            // Plaintext chat / pm / edit are rejected in an E2EE room
+            alice.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"chat\",\"text\":\"https://secret.invalid plain text\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"error\"") && s.contains("end-to-end encryption")));
+            assertEquals(0, fetches.get());
+
+            // Valid ciphertext envelopes (including >2000-char encrypted body + encrypted edit) are routed intact
+            byte[] key = E2ee.generateKey();
+            String secretUrlText = "Check https://internal.local " + "x".repeat(1600);
+            String cipher = E2ee.encrypt(key, "e2ee-vault", "chat", "alice", "", secretUrlText);
+            alice.sent.clear();
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"chat\",\"text\":\"" + cipher + "\"}");
+            String routedChat = bob.sent.stream().filter(s -> s.contains("\"type\":\"chat\"")).findFirst().orElseThrow();
+            assertTrue(routedChat.contains(cipher));
+            assertEquals(0, fetches.get());
+
+            String msgId = routedChat.replaceAll(".*\"id\":\"([^\"]+)\".*", "$1");
+            alice.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"edit\",\"id\":\"" + msgId + "\",\"text\":\"plain edit\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"error\"") && s.contains("end-to-end encryption")));
+
+            String editedCipher = E2ee.encrypt(key, "e2ee-vault", "chat", "alice", "", "Edited secret");
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"edit\",\"id\":\"" + msgId + "\",\"text\":\"" + editedCipher + "\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"type\":\"update\"") && s.contains(editedCipher)));
+
+            // Owner can toggle E2EE off via privacy request while staying private
+            alice.sent.clear();
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"privacy\",\"private\":true,\"e2ee\":false}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"type\":\"privacy\"") && s.contains("\"e2ee\":false")));
+
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"chat\",\"text\":\"Now plaintext works\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("Now plaintext works")));
+        } finally {
+            server.stop();
+        }
+    }
+
     private static void awaitWelcome(FakeEndpoint endpoint) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 3_000L;
         while (System.currentTimeMillis() < deadline) {

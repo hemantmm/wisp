@@ -1223,4 +1223,49 @@ class RoomTest {
             scheduler.shutdownNow();
         }
     }
+
+    @Test
+    void privateRoomSupportsOptionalE2eeAndPreservesEncryptedRepliesWithoutTruncation() throws Exception {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Room publicAttempt = new Room("pub", scheduler, null);
+            assertFalse(publicAttempt.openWithCredentials("alice", "1h", false, "", true, null));
+
+            Room vault = new Room("vault", scheduler, null);
+            ChatConnection conn = payload -> {};
+            vault.registry().claim("alice", "token-alice-1234", conn);
+            assertTrue(vault.openWithCredentials("alice", "1h", true, "secretpass99", true,
+                    Room.hashNewPassword("secretpass99")));
+            assertTrue(vault.isE2ee());
+            assertEquals(Boolean.TRUE, vault.roomStatus().e2ee());
+            assertEquals(Boolean.TRUE, vault.roomFields().e2ee());
+
+            byte[] key = E2ee.deriveKeyFromPassword("vault", "secretpass99");
+            String longPlaintext = "A".repeat(1700);
+            String longCipher = E2ee.encrypt(key, "vault", "chat", "alice", "", longPlaintext);
+            assertTrue(longCipher.length() > MessageGuard.MAX_TEXT);
+
+            Protocol.MessagePayload encryptedMsg = Protocol.MessagePayload.chat(
+                    "vault", "enc-1", "alice", "owner", longCipher, "2026-12-28T10:00:00Z", null, null);
+            assertTrue(vault.remember(encryptedMsg));
+
+            Protocol.ReplySnapshot quote = vault.history().replySnapshot("enc-1", "alice");
+            assertNotNull(quote);
+            assertEquals(longCipher, quote.text());
+            assertEquals(longPlaintext, E2ee.decryptReply(key, "vault", "chat", "bob", "", "alice", quote.text()));
+
+            // Plaintext over MAX_TEXT is still rejected by RoomHistory
+            Protocol.MessagePayload overPlain = Protocol.MessagePayload.chat(
+                    "vault", "plain-over", "alice", "owner", "p".repeat(MessageGuard.MAX_TEXT + 1),
+                    "2026-12-28T10:01:00Z", null, null);
+            vault.remember(overPlain);
+            assertNull(vault.history().messageForUser("plain-over", "alice"));
+
+            // Turning room public clears E2EE
+            assertTrue(vault.configurePrivacy("alice", false, null));
+            assertFalse(vault.isE2ee());
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
 }

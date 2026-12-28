@@ -446,6 +446,7 @@ public final class WebChatServer {
         String token = nonNull(incoming.token());
         String lifetime = nonNull(incoming.lifetime());
         boolean privateRoom = Boolean.TRUE.equals(incoming.privateRoom());
+        boolean e2ee = Boolean.TRUE.equals(incoming.e2ee());
         boolean resumeOnly = Boolean.TRUE.equals(incoming.resume());
         boolean leavePrevious = Boolean.TRUE.equals(incoming.leavePrevious());
         String password = nonNull(incoming.password());
@@ -453,14 +454,14 @@ public final class WebChatServer {
         String access = nonNull(incoming.access());
         if (hasText(password) || hasText(access)) {
             submitAuthTask(ctx, () -> join(ctx, rawRoom, username, token, lifetime,
-                    privateRoom, resumeOnly, leavePrevious, password, invite, access));
+                    privateRoom, e2ee, resumeOnly, leavePrevious, password, invite, access));
             return;
         }
         if (pendingAuth.contains(ctx)) {
             send(ctx, error("Authentication already in progress."));
             return;
         }
-        join(ctx, rawRoom, username, token, lifetime, privateRoom, resumeOnly, leavePrevious, password, invite, access);
+        join(ctx, rawRoom, username, token, lifetime, privateRoom, e2ee, resumeOnly, leavePrevious, password, invite, access);
     }
 
     private void submitAuthTask(WsContext ctx, Runnable task) {
@@ -485,7 +486,7 @@ public final class WebChatServer {
     }
 
     private void join(WsContext ctx, String rawRoom, String name, String token, String requestedLifetime,
-                      boolean privateRoom, boolean resumeOnly, boolean leavePrevious,
+                      boolean privateRoom, boolean e2ee, boolean resumeOnly, boolean leavePrevious,
                       String password, String invite, String access) {
         String username = name == null ? "" : name.trim();
         if (!Username.isValid(username)) {
@@ -617,7 +618,7 @@ public final class WebChatServer {
                     return;
                 }
                 outcome = joinRoomLocked(ctx, targetRoom, username, token, clientIp, requestedLifetime, privateRoom,
-                        leavePrevious, effectivePassword, effectiveInvite, passwordVerified, precomputed, authKey);
+                        e2ee, leavePrevious, effectivePassword, effectiveInvite, passwordVerified, precomputed, authKey);
                 if (outcome == null) {
                     roomManager.removeIfUnopened(targetRoom);
                     return;
@@ -629,7 +630,7 @@ public final class WebChatServer {
     }
 
     private JoinOutcome joinRoomLocked(WsContext ctx, Room targetRoom, String username, String token,
-                                       String clientIp, String requestedLifetime, boolean privateRoom,
+                                       String clientIp, String requestedLifetime, boolean privateRoom, boolean e2ee,
                                        boolean leavePrevious, String password, String invite, boolean passwordVerified,
                                        Room.PasswordCredentials precomputed, String authKey) {
         if (targetRoom.isOpen() && targetRoom.isBanned(username, token, clientIp)) {
@@ -649,6 +650,10 @@ public final class WebChatServer {
         if (!targetRoom.isOpen() && privateRoom && password != null && !password.isEmpty()
                 && (password.length() < 8 || password.length() > 128)) {
             send(ctx, error("Room passwords must be 8–128 characters."));
+            return null;
+        }
+        if (e2ee && (!targetRoom.isOpen() ? !privateRoom : !targetRoom.isPrivate())) {
+            send(ctx, error("End-to-end encryption can only be enabled on private rooms."));
             return null;
         }
 
@@ -675,7 +680,7 @@ public final class WebChatServer {
         String displayName = targetRoom.registry().displayName(username);
         String participantId = targetRoom.registry().participantIdOf(displayName);
 
-        if (!targetRoom.openWithCredentials(displayName, requestedLifetime, privateRoom, password, precomputed)) {
+        if (!targetRoom.openWithCredentials(displayName, requestedLifetime, privateRoom, password, e2ee, precomputed)) {
             targetRoom.registry().release(displayName, connection);
             send(ctx, error("Pick 1 hour, 24 hours, or when the last person leaves."));
             return null;
@@ -809,7 +814,7 @@ public final class WebChatServer {
         if (!ensureCanWrite(ctx, room, from)) {
             return;
         }
-        String message = validatedText(ctx, text);
+        String message = validatedMessageText(ctx, room, text);
         if (message == null || !checkSlowMode(ctx, room, from) || !withinRateLimit(ctx, Username.key(from))) {
             return;
         }
@@ -817,6 +822,7 @@ public final class WebChatServer {
             send(ctx, error("Replies to private messages must stay in that conversation."));
             return;
         }
+        boolean encrypted = room.isE2ee() || E2ee.isEnvelope(message);
         Protocol.MessagePayload payload = Protocol.MessagePayload.chat(
                 room.name(),
                 UUID.randomUUID().toString(),
@@ -825,7 +831,7 @@ public final class WebChatServer {
                 message,
                 Instant.now().toString(),
                 room.history().replySnapshot(replyTo, fromId, from, null, null),
-                linkPreviews.cachedForText(message));
+                encrypted ? null : linkPreviews.cachedForText(message));
         if (!room.remember(payload, fromId, null)) {
             send(ctx, error("This room has ended."));
             return;
@@ -835,7 +841,7 @@ public final class WebChatServer {
         if (!room.isPrivate()) {
             scheduleRoomSequenceUpdate(room);
         }
-        if (payload.preview() == null) {
+        if (!encrypted && payload.preview() == null) {
             schedulePreview(room, payload.id(), message);
         }
     }
@@ -849,7 +855,7 @@ public final class WebChatServer {
             send(ctx, error("Private messages need a user and some text."));
             return;
         }
-        String message = validatedText(ctx, text);
+        String message = validatedMessageText(ctx, room, text);
         if (message == null || !checkSlowMode(ctx, room, from) || !withinRateLimit(ctx, Username.key(from))) {
             return;
         }
@@ -868,6 +874,7 @@ public final class WebChatServer {
             send(ctx, error("Replies to private messages must stay in that conversation."));
             return;
         }
+        boolean encrypted = room.isE2ee() || E2ee.isEnvelope(message);
         Protocol.MessagePayload payload = Protocol.MessagePayload.pm(
                 room.name(),
                 UUID.randomUUID().toString(),
@@ -877,33 +884,32 @@ public final class WebChatServer {
                 message,
                 Instant.now().toString(),
                 room.history().replySnapshot(replyTo, fromId, from, toId, canonicalTo),
-                linkPreviews.cachedForText(message));
+                encrypted ? null : linkPreviews.cachedForText(message));
         if (!room.remember(payload, fromId, toId)) {
             send(ctx, error("This room has ended."));
             return;
         }
         room.recordSlowModeSend(from, guard.nowMillis());
         deliver(room, payload, false);
-        if (payload.preview() == null) {
+        if (!encrypted && payload.preview() == null) {
             schedulePreview(room, payload.id(), message);
         }
     }
 
-    private String validatedText(WsContext ctx, String text) {
+    private String validatedMessageText(WsContext ctx, Room room, String text) {
         String message = text == null ? "" : text.trim();
         if (message.isEmpty()) {
             return null;
         }
+        if (room.isE2ee()) {
+            if (!E2ee.isValidEnvelope(message)) {
+                send(ctx, error("This room has end-to-end encryption enabled. Set the room key to send encrypted messages."));
+                return null;
+            }
+            return message;
+        }
         if (guard.tooLong(message)) {
             send(ctx, error("Messages can be at most " + MessageGuard.MAX_TEXT + " characters."));
-            return null;
-        }
-        return message;
-    }
-
-    private String checkedText(WsContext ctx, String from, String text) {
-        String message = validatedText(ctx, text);
-        if (message == null || !withinRateLimit(ctx, Username.key(from))) {
             return null;
         }
         return message;
@@ -967,11 +973,12 @@ public final class WebChatServer {
         if (!ensureCanWrite(ctx, room, username)) {
             return;
         }
-        String message = checkedText(ctx, username, text);
-        if (message == null) {
+        String message = validatedMessageText(ctx, room, text);
+        if (message == null || !withinRateLimit(ctx, Username.key(username))) {
             return;
         }
-        Protocol.LinkPreview cachedPreview = linkPreviews.cachedForText(message);
+        boolean encrypted = room.isE2ee() || E2ee.isEnvelope(message);
+        Protocol.LinkPreview cachedPreview = encrypted ? null : linkPreviews.cachedForText(message);
         Protocol.MessagePayload updated = room.history().edit(id, participantId, username, message, cachedPreview);
         if (updated == null) {
             Protocol.MessagePayload existing = room.history().messageForUser(id, participantId, username);
@@ -984,7 +991,7 @@ public final class WebChatServer {
         if (room.history().isPinned(id)) {
             broadcastPins(room);
         }
-        if (cachedPreview == null) {
+        if (!encrypted && cachedPreview == null) {
             schedulePreview(room, id, message);
         }
     }
@@ -1206,6 +1213,11 @@ public final class WebChatServer {
             return;
         }
         boolean makePrivate = Boolean.TRUE.equals(incoming.isPrivate());
+        Boolean e2ee = incoming.e2ee();
+        if (!makePrivate && Boolean.TRUE.equals(e2ee)) {
+            send(ctx, error("End-to-end encryption can only be enabled on private rooms."));
+            return;
+        }
         String password = incoming.password();
         if (makePrivate && hasText(password)) {
             if (password.length() < 8 || password.length() > 128) {
@@ -1213,24 +1225,39 @@ public final class WebChatServer {
                 return;
             }
             submitAuthTask(ctx, () -> applyPrivacyChange(
-                    ctx, room, username, true, password, Room.hashNewPassword(password)));
+                    ctx, room, username, true, password, e2ee, Room.hashNewPassword(password)));
             return;
         }
-        applyPrivacyChange(ctx, room, username, makePrivate, password, null);
+        applyPrivacyChange(ctx, room, username, makePrivate, password, e2ee, null);
     }
 
     private void applyPrivacyChange(WsContext ctx, Room room, String username, boolean makePrivate,
-                                    String password, Room.PasswordCredentials precomputed) {
-        if (!room.configurePrivacyWithCredentials(username, makePrivate, password, precomputed)) {
+                                    String password, Boolean e2ee, Room.PasswordCredentials precomputed) {
+        boolean wasPrivate = room.isPrivate();
+        boolean wasE2ee = room.isE2ee();
+        if (!room.configurePrivacyWithCredentials(username, makePrivate, password, e2ee, precomputed)) {
             send(ctx, error(room.isOwner(username)
-                    ? "Room passwords must be 8–128 characters."
+                    ? (!makePrivate && Boolean.TRUE.equals(e2ee)
+                        ? "End-to-end encryption can only be enabled on private rooms."
+                        : "Room passwords must be 8–128 characters.")
                     : "Only the room owner can change room privacy."));
             return;
         }
-        room.registry().broadcast(new Protocol.PrivacyPayload("privacy", room.name(), room.isPrivate(), room.hasPassword()));
-        room.registry().broadcast(system(room.name(), room.isPrivate()
-                ? "This room is now private. New members need an invite or password."
-                : "This room is now public."));
+        boolean nowPrivate = room.isPrivate();
+        boolean nowE2ee = room.isE2ee();
+        room.registry().broadcast(new Protocol.PrivacyPayload(
+                "privacy", room.name(), nowPrivate, room.hasPassword(), nowE2ee));
+        if (wasPrivate != nowPrivate) {
+            room.registry().broadcast(system(room.name(), nowPrivate
+                    ? "This room is now private. New members need an invite or password."
+                    : "This room is now public."));
+        } else if (wasE2ee != nowE2ee) {
+            room.registry().broadcast(system(room.name(), nowE2ee
+                    ? "End-to-end encryption is now enabled for messages in #" + room.name() + "."
+                    : "End-to-end encryption was disabled for #" + room.name() + "."));
+        } else if (nowPrivate) {
+            room.registry().broadcast(system(room.name(), "Room access settings updated."));
+        }
         scheduleRoomsBroadcast();
     }
 
@@ -1798,7 +1825,8 @@ public final class WebChatServer {
         }
 
         String caption = rawCaption == null ? "" : rawCaption.trim();
-        if (guard.tooLong(caption)) {
+        int maxCaption = E2ee.isEnvelope(caption) ? E2ee.MAX_CIPHERTEXT_LENGTH : MessageGuard.MAX_TEXT;
+        if (caption.length() > maxCaption) {
             return new AttachmentResult(400, null, null, null, false,
                     "Captions can be at most " + MessageGuard.MAX_TEXT + " characters.");
         }
@@ -1819,6 +1847,10 @@ public final class WebChatServer {
         synchronized (room.lock()) {
             if (!room.isOpen() || room.isClosed()) {
                 return new AttachmentResult(404, null, null, null, false, "This room has ended.");
+            }
+            if (room.isE2ee() && !caption.isEmpty() && !E2ee.isValidEnvelope(caption)) {
+                return new AttachmentResult(400, null, null, null, false,
+                        "This room has end-to-end encryption enabled. Encrypt message captions or leave blank.");
             }
             if (!Username.isValid(username) || !Username.isValidToken(token)
                     || !room.registry().matchesToken(username, token) || !room.registry().isOnline(username)) {

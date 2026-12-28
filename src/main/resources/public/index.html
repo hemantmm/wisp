@@ -37,6 +37,7 @@
           <label><input type="radio" name="lifetime" value="last"> When the last person leaves</label>
           <label><input id="make-private" type="checkbox"> Private room (invite or password required)</label>
         </fieldset>
+        <label id="join-e2ee-wrap" class="join-e2ee-toggle" hidden><input id="make-e2ee" type="checkbox"> End-to-end encrypt messages (E2EE)</label>
         <label id="join-password-wrap" for="join-password" hidden>Room password
           <input id="join-password" type="password" maxlength="128" autocomplete="current-password">
         </label>
@@ -90,6 +91,7 @@
           <span id="sidebar-room-name">general</span>
         </div>
         <div class="room-export-controls">
+          <button type="button" id="room-e2ee-btn" class="text-btn" title="View or unlock room encryption key" hidden>E2EE key</button>
           <button type="button" id="room-topic-btn" class="text-btn" title="Set or edit room topic" hidden>Set topic</button>
           <button type="button" id="export-chat-btn" class="text-btn" title="Export room transcript as Markdown">Export .md</button>
           <button type="button" id="export-json-btn" class="text-btn" title="Export room transcript as JSON">Export .json</button>
@@ -101,6 +103,7 @@
         <div class="room-access-controls">
           <button type="button" id="privacy-toggle" class="text-btn">Make private</button>
           <button type="button" id="change-password" class="text-btn" hidden>Change password</button>
+          <button type="button" id="e2ee-toggle" class="text-btn" hidden>Enable E2EE</button>
           <button type="button" id="create-invite" class="text-btn" hidden>Create invite link</button>
           <button type="button" id="refresh-invites" class="text-btn" hidden>Manage invites</button>
           <button type="button" id="end-room-btn" class="text-btn danger" hidden>End room now</button>
@@ -158,6 +161,7 @@
           <div class="room-title-row">
             <h2 id="room-title">#general</h2>
             <div id="room-mode-badges" class="room-mode-badges" hidden>
+              <button type="button" id="room-e2ee-badge" class="room-mode-badge e2ee" hidden title="End-to-end encrypted room">🔒 E2EE</button>
               <span id="room-lock-badge" class="room-mode-badge lock" hidden>Locked</span>
               <span id="room-slow-badge" class="room-mode-badge slow" hidden>Slow mode</span>
             </div>
@@ -276,6 +280,7 @@
             <label><input type="radio" name="modal-lifetime" value="24h"> 24 hours</label>
             <label><input type="radio" name="modal-lifetime" value="last"> When the last person leaves</label>
             <label><input id="modal-make-private" type="checkbox"> Private room (invite or password required)</label>
+            <label id="modal-e2ee-wrap" hidden><input id="modal-make-e2ee" type="checkbox"> End-to-end encrypt messages (E2EE)</label>
           </fieldset>
           <div id="modal-room-password-wrap" hidden>
             <label for="modal-room-password">Room password (optional)</label>

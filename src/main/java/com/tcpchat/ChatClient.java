@@ -22,6 +22,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -74,6 +75,8 @@ public final class ChatClient implements WebSocket.Listener {
               --user <name>           join automatically as <name>
               --lifetime <1h|24h|last> room lifetime when creating a room (default: last)
               --private               mark a newly created room as private
+              --e2ee                  enable client-side AES-256-GCM E2EE for a new private room
+              --e2ee-key <key|pass>   set E2EE room key (base64url) or derive via PBKDF2 from passphrase
               --password <password>   room password (8–128 chars; exposed in process list, prefer env/prompt/stdin)
               --password-prompt       prompt interactively for the room password
               --password-stdin        read the room password (one line) from stdin
@@ -110,6 +113,7 @@ public final class ChatClient implements WebSocket.Listener {
               /transfer <user>     transfer room ownership (owner only)
               /private [password]  make this room invite-only (owner only)
               /public              allow anyone to join (owner only)
+              /e2ee [on|off|key [k]|pass <p>|status]  manage client-side E2EE (private rooms)
               /topic [text|clear]  view, set, or clear room topic (owner/mod)
               /pin <#num|id>       pin a public message (owner/mod)
               /unpin <#num|id>     unpin a pinned message (owner/mod)
@@ -138,7 +142,12 @@ public final class ChatClient implements WebSocket.Listener {
     private boolean discardingOversizedMessage;
     private final CountDownLatch closed = new CountDownLatch(1);
     private final Map<String, Protocol.MessagePayload> recentMessages = new LinkedHashMap<>();
+    private final Map<String, Protocol.MessagePayload> rawRecentMessages = new LinkedHashMap<>();
     private final List<Protocol.MessagePayload> pinnedMessages = new ArrayList<>();
+    private final List<Protocol.MessagePayload> rawPinnedMessages = new ArrayList<>();
+    private final ConcurrentHashMap<String, byte[]> roomKeys = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Boolean> roomE2eeEnabled = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> pendingRoomPasswords = new ConcurrentHashMap<>();
     private final Map<String, Integer> idToShort = new LinkedHashMap<>();
     private final Map<Integer, String> shortToId = new LinkedHashMap<>();
     private int nextShortId = 1;
@@ -178,6 +187,7 @@ public final class ChatClient implements WebSocket.Listener {
     private volatile String privateAccess = "";
     private volatile String requestedLifetime = "";
     private volatile boolean createPrivate;
+    private volatile boolean createE2ee;
     private volatile String createPassword = "";
     private volatile String cachedDeviceToken;
     private volatile boolean privateRoom;
@@ -193,8 +203,15 @@ public final class ChatClient implements WebSocket.Listener {
             String lifetime,
             boolean privateRoom,
             String password,
+            boolean e2ee,
+            String e2eeKey,
             boolean noColor,
-            boolean showHelp) {}
+            boolean showHelp) {
+        CliOptions(URI serverUri, String room, String username, String lifetime,
+                   boolean privateRoom, String password, boolean noColor, boolean showHelp) {
+            this(serverUri, room, username, lifetime, privateRoom, password, false, "", noColor, showHelp);
+        }
+    }
 
     public ChatClient(String initialRoom) {
         this(initialRoom, URI.create("ws://localhost:" + WebChatServer.DEFAULT_PORT + "/ws"));
@@ -202,7 +219,7 @@ public final class ChatClient implements WebSocket.Listener {
 
     public ChatClient(String initialRoom, URI serverUri) {
         this(new CliOptions(serverUri, initialRoom != null ? initialRoom : Room.DEFAULT_ROOM,
-                        "", "", false, "", false, false),
+                        "", "", false, "", false, "", false, false),
                 defaultHttpClient(), null);
     }
 
@@ -236,7 +253,19 @@ public final class ChatClient implements WebSocket.Listener {
         this.pendingUsername = options.username() != null ? options.username() : "";
         this.requestedLifetime = options.lifetime() != null ? options.lifetime() : "";
         this.createPrivate = options.privateRoom();
+        this.createE2ee = options.e2ee();
         this.createPassword = options.password() != null ? options.password() : "";
+        String initialKey = options.e2eeKey() != null ? options.e2eeKey().trim() : "";
+        if (!initialKey.isEmpty()) {
+            roomKeys.put(this.currentRoom, parseOrDeriveKey(this.currentRoom, initialKey));
+            roomE2eeEnabled.put(this.currentRoom, Boolean.TRUE);
+        } else if (this.createE2ee && !this.createPassword.isEmpty()) {
+            roomKeys.put(this.currentRoom, E2ee.deriveKeyFromPassword(this.currentRoom, this.createPassword));
+            roomE2eeEnabled.put(this.currentRoom, Boolean.TRUE);
+        } else if (this.createE2ee && this.createPrivate) {
+            roomKeys.put(this.currentRoom, E2ee.generateKey());
+            roomE2eeEnabled.put(this.currentRoom, Boolean.TRUE);
+        }
     }
 
     private static HttpClient defaultHttpClient() {
@@ -294,6 +323,8 @@ public final class ChatClient implements WebSocket.Listener {
         String username = "";
         String lifetime = "";
         boolean privateRoom = false;
+        boolean e2ee = false;
+        String e2eeKey = "";
         String password = "";
         String passwordSource = null;
         boolean noColor = false;
@@ -305,6 +336,15 @@ public final class ChatClient implements WebSocket.Listener {
                 showHelp = true;
             } else if ("--private".equals(arg)) {
                 privateRoom = true;
+            } else if ("--e2ee".equals(arg)) {
+                e2ee = true;
+            } else if (arg.startsWith("--e2ee-key=") || "--e2ee-key".equals(arg)) {
+                e2eeKey = (arg.startsWith("--e2ee-key=")
+                        ? arg.substring("--e2ee-key=".length())
+                        : nextArgValue(args, ++i, "--e2ee-key")).trim();
+                if (e2eeKey.isEmpty()) {
+                    throw new IllegalArgumentException("Invalid --e2ee-key value.");
+                }
             } else if ("--no-color".equals(arg)) {
                 noColor = true;
             } else if (arg.startsWith("--user=") || "--user".equals(arg)) {
@@ -354,8 +394,12 @@ public final class ChatClient implements WebSocket.Listener {
             }
         }
         String[] posArray = positional.toArray(String[]::new);
-        return new CliOptions(parseUri(posArray), parseRoom(posArray), username, lifetime,
-                privateRoom, password, noColor, showHelp);
+        String parsedRoom = parseRoom(posArray);
+        if (e2eeKey.isEmpty()) {
+            e2eeKey = parseFragmentKey(posArray);
+        }
+        return new CliOptions(parseUri(posArray), parsedRoom, username, lifetime,
+                privateRoom, password, e2ee, e2eeKey, noColor, showHelp);
     }
 
     private static String selectPasswordSource(String existingSource, String nextSource) {
@@ -459,8 +503,8 @@ public final class ChatClient implements WebSocket.Listener {
                 }
             }
             if (uri.getFragment() != null && !uri.getFragment().isBlank()) {
-                String norm = Room.normalize(uri.getFragment());
-                if (norm != null) return norm;
+                E2ee.FragmentParts parts = E2ee.parseFragment(uri.getFragment());
+                if (parts.room() != null) return parts.room();
             }
             if (args.length > 1) {
                 String norm = Room.normalize(args[1]);
@@ -477,6 +521,19 @@ public final class ChatClient implements WebSocket.Listener {
             return norm != null ? norm : Room.DEFAULT_ROOM;
         }
         return Room.DEFAULT_ROOM;
+    }
+
+    private static String parseFragmentKey(String[] args) {
+        if (args.length > 0 && (args[0].startsWith("ws://") || args[0].startsWith("wss://"))) {
+            URI uri = URI.create(args[0]);
+            if (uri.getFragment() != null && !uri.getFragment().isBlank()) {
+                E2ee.FragmentParts parts = E2ee.parseFragment(uri.getFragment());
+                if (parts.key() != null && !parts.key().isBlank()) {
+                    return parts.key();
+                }
+            }
+        }
+        return "";
     }
 
     private static boolean isNumeric(String s) {
@@ -650,9 +707,19 @@ public final class ChatClient implements WebSocket.Listener {
                     pendingSwitchRoom.updateAndGet(target -> currentRoom.equals(target) ? null : target);
                     role = welcome.role() != null && !welcome.role().isBlank() ? welcome.role() : "member";
                     privateRoom = welcome.isPrivate();
+                    boolean e2eeActive = welcome.e2ee();
+                    roomE2eeEnabled.put(currentRoom, e2eeActive);
+                    String joinPassword = pendingRoomPasswords.remove(currentRoom);
+                    if (e2eeActive && !roomKeys.containsKey(currentRoom)) {
+                        if (joinPassword != null && !joinPassword.isEmpty() && welcome.hasPassword()) {
+                            roomKeys.put(currentRoom, E2ee.deriveKeyFromPassword(currentRoom, joinPassword));
+                        }
+                    }
+                    String createdPassword = createPassword;
                     pendingUsername = me;
                     privateAccess = "";
                     createPrivate = false;
+                    createE2ee = false;
                     createPassword = "";
                     printSystem("Welcome, " + me + " to #" + currentRoom + " (" + role + "). Type /help for commands.");
                     clearSessionTransientState();
@@ -661,10 +728,14 @@ public final class ChatClient implements WebSocket.Listener {
                     currentLocked = welcome.locked();
                     synchronized (recentMessages) {
                         recentMessages.clear();
+                        rawRecentMessages.clear();
                         pinnedMessages.clear();
+                        rawPinnedMessages.clear();
                         if (welcome.pins() != null) {
                             for (Protocol.MessagePayload pin : welcome.pins()) {
-                                pinnedMessages.add(pin.normalized());
+                                Protocol.MessagePayload normPin = pin.normalized();
+                                rawPinnedMessages.add(normPin);
+                                pinnedMessages.add(decryptIncoming(normPin));
                             }
                         }
                         idToShort.clear();
@@ -672,6 +743,18 @@ public final class ChatClient implements WebSocket.Listener {
                         nextShortId = 1;
                     }
                     seenMessageIds.clear();
+                    if (e2eeActive) {
+                        byte[] loadedKey = roomKeys.get(currentRoom);
+                        if (loadedKey == null) {
+                            printSystem("End-to-end encryption (E2EE) is enabled in #" + currentRoom
+                                    + ". Unlock with /e2ee key <key> or /e2ee pass <passphrase>.");
+                        } else if ("owner".equals(role) && !welcome.hasPassword() && createdPassword.isEmpty()) {
+                            printSystem("End-to-end encryption (E2EE) active. Share link fragment: #"
+                                    + E2ee.formatFragment(currentRoom, E2ee.encodeKey(loadedKey)));
+                        } else {
+                            printSystem("End-to-end encryption (E2EE) active for messages in #" + currentRoom + ".");
+                        }
+                    }
                     if (!currentTopic.isBlank()) {
                         printSystem("Topic: " + currentTopic);
                     }
@@ -697,9 +780,12 @@ public final class ChatClient implements WebSocket.Listener {
                     if (welcome.history() != null && !welcome.history().isEmpty()) {
                         printSystem("Recent messages in #" + currentRoom + ":");
                         List<String> unseenIds = new ArrayList<>();
-                        for (Protocol.MessagePayload message : welcome.history()) {
-                            printMessage(message, "");
-                            String unseenId = collectUnseenId(message);
+                        for (Protocol.MessagePayload rawMsg : welcome.history()) {
+                            Protocol.MessagePayload normRaw = rawMsg.normalized();
+                            Protocol.MessagePayload dec = decryptIncoming(normRaw);
+                            rememberRaw(normRaw);
+                            printMessage(dec, "");
+                            String unseenId = collectUnseenId(dec);
                             if (unseenId != null) {
                                 unseenIds.add(unseenId);
                             }
@@ -720,35 +806,53 @@ public final class ChatClient implements WebSocket.Listener {
                     }
                 }
                 case "chat", "pm" -> {
-                    Protocol.MessagePayload message = mapper.treeToValue(root, Protocol.MessagePayload.class);
-                    if (message.room() != null && !message.room().isBlank() && !message.room().equals(currentRoom)) {
-                        handleBackgroundRoomMessage(message);
+                    Protocol.MessagePayload rawMsg = mapper.treeToValue(root, Protocol.MessagePayload.class).normalized();
+                    Protocol.MessagePayload dec = decryptIncoming(rawMsg);
+                    if (rawMsg.room() != null && !rawMsg.room().isBlank() && !rawMsg.room().equals(currentRoom)) {
+                        handleBackgroundRoomMessage(dec);
                     } else {
-                        printMessage(message, "");
-                        noteSeen(message);
+                        rememberRaw(rawMsg);
+                        printMessage(dec, "");
+                        noteSeen(dec);
                     }
                 }
                 case "update" -> {
-                    Protocol.MessagePayload message = mapper.treeToValue(root, Protocol.MessagePayload.class);
-                    if (message.room() != null && !message.room().isBlank() && !message.room().equals(currentRoom)) {
+                    Protocol.MessagePayload rawMsg = mapper.treeToValue(root, Protocol.MessagePayload.class).normalized();
+                    if (rawMsg.room() != null && !rawMsg.room().isBlank() && !rawMsg.room().equals(currentRoom)) {
                         return;
                     }
-                    if (shouldPrintUpdate(message)) {
-                        printMessage(message, colorize(ANSI_DIM, "* Updated "));
+                    rememberRaw(rawMsg);
+                    Protocol.MessagePayload dec = decryptIncoming(rawMsg);
+                    if (shouldPrintUpdate(dec)) {
+                        printMessage(dec, colorize(ANSI_DIM, "* Updated "));
                     } else {
-                        remember(message);
+                        remember(dec);
                     }
-                    noteSeen(message);
+                    noteSeen(dec);
                 }
                 case "seen" -> applySeen(mapper.treeToValue(root, Protocol.SeenPayload.class));
                 case "ended", "replaced", "kicked", "banned", "left" ->
                         handleRoomMembershipNotice(type, mapper.treeToValue(root, Protocol.NoticePayload.class));
                 case "privacy" -> {
                     Protocol.PrivacyPayload privacy = mapper.treeToValue(root, Protocol.PrivacyPayload.class);
+                    String privacyRoom = privacy.room() != null && !privacy.room().isBlank() ? privacy.room() : currentRoom;
+                    if (privacy.e2ee() != null) {
+                        roomE2eeEnabled.put(privacyRoom, privacy.e2ee());
+                    } else if (!privacy.isPrivate()) {
+                        roomE2eeEnabled.put(privacyRoom, Boolean.FALSE);
+                    }
+                    if (!privacyRoom.equals(currentRoom)) {
+                        return;
+                    }
                     privateRoom = privacy.isPrivate();
-                    printSystem(privateRoom
-                            ? "This room is now private; invite or password required for new members."
-                            : "This room is now public.");
+                    if (!privateRoom) {
+                        printSystem("This room is now public.");
+                    } else {
+                        String e2eeSuffix = privacy.e2ee() != null
+                                ? (privacy.e2ee() ? " (E2EE enabled)" : " (E2EE off)")
+                                : "";
+                        printSystem("This room is now private; invite or password required for new members." + e2eeSuffix);
+                    }
                 }
                 case "invite-created" -> {
                     Protocol.InviteCreatedPayload invite = mapper.treeToValue(root, Protocol.InviteCreatedPayload.class);
@@ -767,9 +871,12 @@ public final class ChatClient implements WebSocket.Listener {
                     if (pinsPayload != null && (pinsPayload.room() == null || pinsPayload.room().equals(currentRoom))) {
                         synchronized (recentMessages) {
                             pinnedMessages.clear();
+                            rawPinnedMessages.clear();
                             if (pinsPayload.pins() != null) {
                                 for (Protocol.MessagePayload pin : pinsPayload.pins()) {
-                                    pinnedMessages.add(pin.normalized());
+                                    Protocol.MessagePayload normPin = pin.normalized();
+                                    rawPinnedMessages.add(normPin);
+                                    pinnedMessages.add(decryptIncoming(normPin));
                                 }
                             }
                         }
@@ -1005,6 +1112,18 @@ public final class ChatClient implements WebSocket.Listener {
         }
     }
 
+    void rememberRaw(Protocol.MessagePayload message) {
+        if (message == null || message.id() == null || message.id().isBlank()) {
+            return;
+        }
+        synchronized (recentMessages) {
+            rawRecentMessages.put(message.id(), message.normalized());
+            while (rawRecentMessages.size() > MessageGuard.HISTORY_LIMIT) {
+                rawRecentMessages.remove(rawRecentMessages.keySet().iterator().next());
+            }
+        }
+    }
+
     void remember(Protocol.MessagePayload message) {
         if (message == null || message.id() == null || message.id().isBlank()) {
             return;
@@ -1016,6 +1135,7 @@ public final class ChatClient implements WebSocket.Listener {
             while (recentMessages.size() > MessageGuard.HISTORY_LIMIT) {
                 String oldest = recentMessages.keySet().iterator().next();
                 recentMessages.remove(oldest);
+                rawRecentMessages.remove(oldest);
                 Integer oldShort = idToShort.remove(oldest);
                 if (oldShort != null) {
                     shortToId.remove(oldShort);
@@ -1146,6 +1266,7 @@ public final class ChatClient implements WebSocket.Listener {
         currentLocked = false;
         synchronized (recentMessages) {
             pinnedMessages.clear();
+            rawPinnedMessages.clear();
         }
         synchronized (whisperLock) {
             whisperTo = null;
@@ -1340,10 +1461,18 @@ public final class ChatClient implements WebSocket.Listener {
                             + " — whisper paused. Type /whisper off to return to room chat.");
                     return false;
                 }
-                send(new Protocol.PmRequest("pm", target, line, null));
+                String payloadText = prepareOutgoingText(currentRoom, "pm", target, line);
+                if (payloadText == null) {
+                    return false;
+                }
+                send(new Protocol.PmRequest("pm", target, payloadText, null));
                 return false;
             }
-            send(new Protocol.ChatRequest("chat", line, null));
+            String payloadText = prepareOutgoingText(currentRoom, "chat", "", line);
+            if (payloadText == null) {
+                return false;
+            }
+            send(new Protocol.ChatRequest("chat", payloadText, null));
             return false;
         }
         String[] parts = line.split("\\s+", 3);
@@ -1420,6 +1549,11 @@ public final class ChatClient implements WebSocket.Listener {
                 }
             }
             case "/public" -> send(new Protocol.PrivacyRequest("privacy", false, null));
+            case "/e2ee" -> {
+                int space = line.indexOf(' ');
+                String arg = space > 0 ? line.substring(space + 1).trim() : "";
+                handleE2eeCommand(arg);
+            }
             case "/topic" -> {
                 int space = line.indexOf(' ');
                 String arg = space > 0 ? line.substring(space + 1).trim() : "";
@@ -1454,7 +1588,10 @@ public final class ChatClient implements WebSocket.Listener {
                 } else if (parts[2].length() > MessageGuard.MAX_TEXT) {
                     System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
                 } else {
-                    send(new Protocol.PmRequest("pm", parts[1], parts[2], null));
+                    String payloadText = prepareOutgoingText(currentRoom, "pm", parts[1], parts[2]);
+                    if (payloadText != null) {
+                        send(new Protocol.PmRequest("pm", parts[1], payloadText, null));
+                    }
                 }
             }
             case "/whisper" -> setStickyWhisper(parts.length > 1 ? line.substring(line.indexOf(' ') + 1).trim() : "");
@@ -1476,9 +1613,15 @@ public final class ChatClient implements WebSocket.Listener {
                         String recipient = Username.same(from, me)
                                 ? String.valueOf(original.to())
                                 : from;
-                        send(new Protocol.PmRequest("pm", recipient, parts[2], targetId));
+                        String payloadText = prepareOutgoingText(currentRoom, "pm", recipient, parts[2]);
+                        if (payloadText != null) {
+                            send(new Protocol.PmRequest("pm", recipient, payloadText, targetId));
+                        }
                     } else {
-                        send(new Protocol.ChatRequest("chat", parts[2], targetId));
+                        String payloadText = prepareOutgoingText(currentRoom, "chat", "", parts[2]);
+                        if (payloadText != null) {
+                            send(new Protocol.ChatRequest("chat", payloadText, targetId));
+                        }
                     }
                 }
             }
@@ -1488,7 +1631,17 @@ public final class ChatClient implements WebSocket.Listener {
                 } else if (parts[2].length() > MessageGuard.MAX_TEXT) {
                     System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
                 } else {
-                    send(new Protocol.EditRequest("edit", resolveMessageId(parts[1]), parts[2]));
+                    String targetId = resolveMessageId(parts[1]);
+                    Protocol.MessagePayload original;
+                    synchronized (recentMessages) {
+                        original = recentMessages.get(targetId);
+                    }
+                    String editKind = original != null ? original.effectiveType() : "chat";
+                    String editTo = "pm".equals(editKind) && original != null ? String.valueOf(original.to()) : "";
+                    String payloadText = prepareOutgoingText(currentRoom, editKind, editTo, parts[2]);
+                    if (payloadText != null) {
+                        send(new Protocol.EditRequest("edit", targetId, payloadText));
+                    }
                 }
             }
             case "/delete" -> {
@@ -2080,8 +2233,15 @@ public final class ChatClient implements WebSocket.Listener {
     }
 
     Protocol.JoinRequest joinPayload(String room, String username, String credential) {
+        String normalizedRoom = Room.normalize(room);
+        String targetRoom = normalizedRoom != null ? normalizedRoom : Room.DEFAULT_ROOM;
+        String effectiveCred = credential != null ? credential : "";
+        String storedPass = !effectiveCred.isBlank() ? effectiveCred : createPassword;
+        if (storedPass != null && !storedPass.isEmpty()) {
+            pendingRoomPasswords.put(targetRoom, storedPass);
+        }
         return Protocol.JoinRequest.of(
-                room, username, resolvedDeviceToken(), requestedLifetime, createPrivate, createPassword, credential);
+                room, username, resolvedDeviceToken(), requestedLifetime, createPrivate, createPassword, credential, createE2ee);
     }
 
     private String resolvedDeviceToken() {
@@ -2177,12 +2337,18 @@ public final class ChatClient implements WebSocket.Listener {
             if (language != null && !language.isBlank()) {
                 builder.header("X-Wisp-Language", urlEncodeHeader(language));
             }
-            if (caption != null && !caption.isBlank()) {
-                builder.header("X-Wisp-Caption", urlEncodeHeader(caption));
-            }
             String whisperTarget;
             synchronized (whisperLock) {
                 whisperTarget = whisperTo;
+            }
+            String effectiveCaption = caption;
+            if (effectiveCaption != null && !effectiveCaption.isBlank()) {
+                String captionKind = (whisperTarget != null && !whisperTarget.isBlank()) ? "pm" : "chat";
+                effectiveCaption = prepareOutgoingText(currentRoom, captionKind, whisperTarget, effectiveCaption);
+                if (effectiveCaption == null) {
+                    return;
+                }
+                builder.header("X-Wisp-Caption", urlEncodeHeader(effectiveCaption));
             }
             if (whisperTarget != null && !whisperTarget.isBlank()) {
                 builder.header("X-Wisp-To", urlEncodeHeader(whisperTarget));
@@ -2444,7 +2610,9 @@ public final class ChatClient implements WebSocket.Listener {
     private String inviteUrl(String invite) {
         String scheme = "wss".equalsIgnoreCase(serverUri.getScheme()) ? "https" : "http";
         String authority = serverUri.getHost() + (serverUri.getPort() < 0 ? "" : ":" + serverUri.getPort());
-        return scheme + "://" + authority + "/?invite=" + invite + "#" + currentRoom;
+        byte[] key = Boolean.TRUE.equals(roomE2eeEnabled.get(currentRoom)) ? roomKeys.get(currentRoom) : null;
+        String fragment = key != null ? E2ee.formatFragment(currentRoom, E2ee.encodeKey(key)) : currentRoom;
+        return scheme + "://" + authority + "/?invite=" + invite + "#" + fragment;
     }
 
     private void printInvites(List<String> invites) {
@@ -2489,6 +2657,9 @@ public final class ChatClient implements WebSocket.Listener {
                 ? notice.room()
                 : currentRoom;
         joinedRooms.remove(targetRoom);
+        roomKeys.remove(targetRoom);
+        roomE2eeEnabled.remove(targetRoom);
+        pendingRoomPasswords.remove(targetRoom);
         String text = notice != null && notice.text() != null ? notice.text() : "";
         if (!targetRoom.equals(currentRoom)) {
             if ("ended".equals(type) || "left".equals(type)) {
@@ -2518,6 +2689,9 @@ public final class ChatClient implements WebSocket.Listener {
         if ("ended".equals(type) || "replaced".equals(type) || "banned".equals(type)) {
             allowReconnect = false;
         }
+        roomKeys.clear();
+        roomE2eeEnabled.clear();
+        pendingRoomPasswords.clear();
         clearSessionTransientState();
         if ("ended".equals(type) || "left".equals(type)) {
             printSystem(text);
@@ -2541,6 +2715,177 @@ public final class ChatClient implements WebSocket.Listener {
             return;
         }
         printSystem("Banned users in #" + currentRoom + ": " + String.join(", ", banned));
+    }
+
+    private static byte[] parseOrDeriveKey(String roomName, String rawKeyOrPassphrase) {
+        if (E2ee.isValidKey(rawKeyOrPassphrase)) {
+            return E2ee.decodeKey(rawKeyOrPassphrase);
+        }
+        return E2ee.deriveKeyFromPassword(roomName, rawKeyOrPassphrase);
+    }
+
+    private String prepareOutgoingText(String room, String kind, String to, String plaintext) {
+        if (plaintext == null || plaintext.isEmpty()) {
+            return "";
+        }
+        if (plaintext.length() > MessageGuard.MAX_TEXT) {
+            System.out.println("Messages can be at most " + MessageGuard.MAX_TEXT + " characters.");
+            return null;
+        }
+        if (!Boolean.TRUE.equals(roomE2eeEnabled.get(room))) {
+            return plaintext;
+        }
+        byte[] key = roomKeys.get(room);
+        if (key == null) {
+            printError("E2EE key not loaded for #" + room + ". Run /e2ee key <key> or /e2ee pass <passphrase>.");
+            return null;
+        }
+        try {
+            return E2ee.encrypt(key, room, kind, me, to, plaintext);
+        } catch (GeneralSecurityException e) {
+            printError("Could not encrypt message: " + errorDetail(e));
+            return null;
+        }
+    }
+
+    private Protocol.MessagePayload decryptIncoming(Protocol.MessagePayload raw) {
+        Protocol.MessagePayload msg = raw.normalized();
+        if (Boolean.TRUE.equals(msg.deleted())) {
+            return msg;
+        }
+        String msgRoom = msg.room() != null && !msg.room().isBlank() ? msg.room() : currentRoom;
+        byte[] key = roomKeys.get(msgRoom);
+        String nextText = msg.text();
+        boolean changed = false;
+        if (E2ee.isEnvelope(nextText)) {
+            changed = true;
+            if (key == null) {
+                nextText = "[Encrypted message — unlock with /e2ee key or /e2ee pass]";
+            } else {
+                try {
+                    nextText = E2ee.decrypt(key, msgRoom, msg.effectiveType(), msg.from(), msg.to(), nextText);
+                } catch (GeneralSecurityException | IllegalArgumentException e) {
+                    nextText = "[Encrypted message — wrong or missing E2EE key]";
+                }
+            }
+        }
+        Protocol.ReplySnapshot nextReply = msg.reply();
+        if (nextReply != null && E2ee.isEnvelope(nextReply.text())) {
+            changed = true;
+            String decReply = E2ee.decryptReply(
+                    key, msgRoom, msg.effectiveType(), msg.from(), msg.to(), nextReply.from(), nextReply.text());
+            if (decReply == null) {
+                nextReply = new Protocol.ReplySnapshot(nextReply.id(), nextReply.from(), "[Encrypted message]");
+            } else {
+                if (decReply.length() > 140) {
+                    decReply = decReply.substring(0, 140);
+                }
+                nextReply = new Protocol.ReplySnapshot(nextReply.id(), nextReply.from(), decReply);
+            }
+        }
+        if (!changed) {
+            return msg;
+        }
+        return new Protocol.MessagePayload(
+                msg.type(), msg.messageType(), msg.room(), msg.id(), msg.from(), msg.fromRole(),
+                msg.to(), nextText, msg.time(), nextReply, msg.preview(), msg.edited(),
+                msg.deleted(), msg.reactions(), msg.seen(), msg.poll(), msg.attachment());
+    }
+
+    private void handleE2eeCommand(String rawArg) throws Exception {
+        String arg = rawArg == null ? "" : rawArg.trim();
+        if (arg.isEmpty() || "status".equalsIgnoreCase(arg)) {
+            boolean enabled = Boolean.TRUE.equals(roomE2eeEnabled.get(currentRoom));
+            byte[] key = roomKeys.get(currentRoom);
+            printSystem("E2EE in #" + currentRoom + ": " + (enabled ? "enabled" : "off")
+                    + (key != null ? " (key loaded)" : " (no key loaded)"));
+            return;
+        }
+        if ("on".equalsIgnoreCase(arg)) {
+            if (!"owner".equals(role)) {
+                printError("Only the room owner can enable or disable E2EE.");
+                return;
+            }
+            if (!privateRoom) {
+                printError("Enable room privacy first with /private [password], then run /e2ee on.");
+                return;
+            }
+            byte[] key = roomKeys.computeIfAbsent(currentRoom, ignored -> E2ee.generateKey());
+            roomE2eeEnabled.put(currentRoom, Boolean.TRUE);
+            reDecryptBufferedMessages();
+            printSystem("Share E2EE link fragment: #" + E2ee.formatFragment(currentRoom, E2ee.encodeKey(key)));
+            send(new Protocol.PrivacyRequest("privacy", true, null, Boolean.TRUE));
+            return;
+        }
+        if ("off".equalsIgnoreCase(arg)) {
+            if (!"owner".equals(role)) {
+                printError("Only the room owner can enable or disable E2EE.");
+                return;
+            }
+            send(new Protocol.PrivacyRequest("privacy", privateRoom, null, Boolean.FALSE));
+            return;
+        }
+        String lower = arg.toLowerCase(Locale.ROOT);
+        if ("key".equals(lower)) {
+            byte[] key = roomKeys.get(currentRoom);
+            if (key == null) {
+                printSystem("No E2EE key is loaded for #" + currentRoom + ". Set one with /e2ee key <key> or /e2ee pass <passphrase>.");
+            } else {
+                String encoded = E2ee.encodeKey(key);
+                printSystem("Room key for #" + currentRoom + ": " + encoded + " (fragment: #"
+                        + E2ee.formatFragment(currentRoom, encoded) + ")");
+            }
+            return;
+        }
+        if (lower.startsWith("key ")) {
+            String keyStr = arg.substring(4).trim();
+            if (keyStr.isEmpty()) {
+                System.out.println("Usage: /e2ee key <base64url-key>");
+                return;
+            }
+            try {
+                byte[] decoded = E2ee.decodeKey(keyStr);
+                roomKeys.put(currentRoom, decoded);
+                int unlocked = reDecryptBufferedMessages();
+                printSystem("E2EE key updated for #" + currentRoom
+                        + (unlocked > 0 ? " (" + unlocked + " messages decrypted)." : "."));
+            } catch (IllegalArgumentException e) {
+                printError(e.getMessage());
+            }
+            return;
+        }
+        if (lower.startsWith("pass ")) {
+            String pass = arg.substring(5).trim();
+            if (pass.isEmpty()) {
+                System.out.println("Usage: /e2ee pass <passphrase>");
+                return;
+            }
+            roomKeys.put(currentRoom, E2ee.deriveKeyFromPassword(currentRoom, pass));
+            int unlocked = reDecryptBufferedMessages();
+            printSystem("Derived E2EE room key via PBKDF2 for #" + currentRoom
+                    + (unlocked > 0 ? " (" + unlocked + " messages decrypted)." : "."));
+            return;
+        }
+        System.out.println("Usage: /e2ee [on|off|key [base64url]|pass <passphrase>|status]");
+    }
+
+    private int reDecryptBufferedMessages() {
+        int decrypted = 0;
+        synchronized (recentMessages) {
+            for (Map.Entry<String, Protocol.MessagePayload> entry : rawRecentMessages.entrySet()) {
+                Protocol.MessagePayload raw = entry.getValue();
+                Protocol.MessagePayload dec = decryptIncoming(raw);
+                if (E2ee.isEnvelope(raw.text()) && dec.text() != null && !dec.text().startsWith("[Encrypted message")) {
+                    decrypted++;
+                }
+                recentMessages.put(entry.getKey(), dec);
+            }
+            pinnedMessages.clear();
+            for (Protocol.MessagePayload rawPin : rawPinnedMessages) {
+                pinnedMessages.add(decryptIncoming(rawPin));
+            }
+        }
+        return decrypted;
     }
 
     private static String deviceToken() {

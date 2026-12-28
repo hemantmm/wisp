@@ -402,6 +402,9 @@ function createHarness(options = {}) {
     if (pressedMatch) {
       el.setAttribute("aria-pressed", pressedMatch[1]);
     }
+    if (/(?:^|\s)hidden(?:\s|$)/i.test(attrs)) {
+      el.hidden = true;
+    }
     body.append(el);
   }
   const filterChipsHost = doc.getElementById("filter-chips");
@@ -576,6 +579,11 @@ function createHarness(options = {}) {
     URL: MockURL,
     URLSearchParams,
     AbortController,
+    Uint8Array,
+    TextEncoder,
+    TextDecoder,
+    btoa,
+    atob,
     document: doc,
     localStorage,
     location: locationObj,
@@ -590,7 +598,11 @@ function createHarness(options = {}) {
     WebSocket: MockWebSocket,
     IntersectionObserver: MockIntersectionObserver,
     fetch: fetchMock,
-    crypto: { randomUUID: () => crypto.randomUUID() },
+    crypto: {
+      randomUUID: () => crypto.randomUUID(),
+      getRandomValues: (arr) => crypto.webcrypto.getRandomValues(arr),
+      subtle: crypto.webcrypto.subtle
+    },
     requestAnimationFrame: (fn) => { fn(); return 1; },
     setTimeout(fn, ms) {
       const id = global.setTimeout(() => { timers.delete(id); fn(); }, ms);
@@ -2882,6 +2894,164 @@ test("supports simultaneous multi-room membership with focus switching, cross-ro
     env.doc.getElementById("composer").dispatchEvent({ type: "submit" });
     assert.deepEqual(ws.sent, [{ type: "leave" }]);
     assert.equal(env.doc.getElementById("join-screen").hidden, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("supports optional private-room E2EE via URL fragment #key and PBKDF2 password derivation with WebCrypto", async () => {
+  const flushAsync = async () => {
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+  const b64uToBytes = (str) => Uint8Array.from(atob(str.replace(/-/g, "+").replace(/_/g, "/") + "==".slice(0, (4 - str.length % 4) % 4)), (c) => c.charCodeAt(0));
+  const bytesToB64u = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const peerDeriveKey = async (room, password) => {
+    const base = await crypto.webcrypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+    const bits = await crypto.webcrypto.subtle.deriveBits(
+      { name: "PBKDF2", salt: new TextEncoder().encode(`wisp-e2ee-v1:${room}`), iterations: 210000, hash: "SHA-256" },
+      base,
+      256
+    );
+    return crypto.webcrypto.subtle.importKey("raw", bits, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  };
+  const peerEncrypt = async (key, room, kind, from, to, plaintext) => {
+    const iv = crypto.webcrypto.getRandomValues(new Uint8Array(12));
+    const aad = new TextEncoder().encode(`wisp-e2ee:v1|${room}|${kind}|${from.toLowerCase()}|${kind === "pm" ? to.toLowerCase() : ""}`);
+    const ct = await crypto.webcrypto.subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+      key,
+      new TextEncoder().encode(plaintext)
+    );
+    return `wisp:e2ee:v1:${bytesToB64u(iv)}.${bytesToB64u(new Uint8Array(ct))}`;
+  };
+  const peerDecrypt = async (key, room, kind, from, to, envelope) => {
+    const body = envelope.slice("wisp:e2ee:v1:".length);
+    const [ivB64, ctB64] = body.split(".");
+    const aad = new TextEncoder().encode(`wisp-e2ee:v1|${room}|${kind}|${from.toLowerCase()}|${kind === "pm" ? to.toLowerCase() : ""}`);
+    const pt = await crypto.webcrypto.subtle.decrypt(
+      { name: "AES-GCM", iv: b64uToBytes(ivB64), additionalData: aad, tagLength: 128 },
+      key,
+      b64uToBytes(ctB64)
+    );
+    return new TextDecoder().decode(pt);
+  };
+
+  // 1. Password-derived private E2EE room from Join screen
+  const env = createHarness({
+    href: "http://localhost:8080/#vault",
+    hash: "#vault",
+    fetch: async () => ({ ok: true, json: async () => ({ room: "vault", open: false }) })
+  });
+  try {
+    await flushAsync();
+    const ws = env.sockets[0];
+    ws._open();
+
+    const makePrivate = env.doc.getElementById("make-private");
+    const joinE2eeWrap = env.doc.getElementById("join-e2ee-wrap");
+    const makeE2ee = env.doc.getElementById("make-e2ee");
+    assert.equal(joinE2eeWrap.hidden, true);
+    makePrivate.checked = true;
+    makePrivate.dispatchEvent({ type: "change" });
+    assert.equal(joinE2eeWrap.hidden, false);
+    makeE2ee.checked = true;
+    env.doc.getElementById("username").value = "alice";
+    env.doc.getElementById("join-password").value = "vaultsecret99";
+    env.doc.getElementById("join-form").dispatchEvent({ type: "submit" });
+
+    const joinMsg = ws.sent.find((m) => m.type === "join");
+    assert.equal(joinMsg.privateRoom, true);
+    assert.equal(joinMsg.e2ee, true);
+
+    ws._receive({
+      type: "welcome",
+      room: "vault",
+      username: "alice",
+      role: "owner",
+      private: true,
+      hasPassword: true,
+      e2ee: true,
+      open: true,
+      users: ["alice", "bob"],
+      roles: { alice: "owner", bob: "member" },
+      history: []
+    });
+    await flushAsync();
+
+    assert.equal(env.doc.getElementById("room-e2ee-badge").hidden, false);
+
+    // Outgoing chat and edit encrypt client-side; server receives ciphertext only
+    const textEl = env.doc.getElementById("text");
+    const composer = env.doc.getElementById("composer");
+    ws.sent.length = 0;
+    textEl.value = "Meet at https://internal.invalid";
+    composer.dispatchEvent({ type: "submit" });
+    await flushAsync();
+    const sentChat = ws.sent.find((m) => m.type === "chat");
+    assert.ok(sentChat && sentChat.text.startsWith("wisp:e2ee:v1:"));
+    assert.equal(sentChat.text.includes("internal.invalid"), false);
+
+    const bobPeerKey = await peerDeriveKey("vault", "vaultsecret99");
+    assert.equal(
+      await peerDecrypt(bobPeerKey, "vault", "chat", "alice", "", sentChat.text),
+      "Meet at https://internal.invalid"
+    );
+
+    // Incoming encrypted message + encrypted edit decrypt cleanly in DOM
+    const bobCipher = await peerEncrypt(bobPeerKey, "vault", "chat", "bob", "", "Hey @alice from vault");
+    ws._receive({ type: "chat", room: "vault", id: "m-enc-1", from: "bob", text: bobCipher, time: "2026-12-28T10:00:00Z" });
+    await flushAsync();
+    const messagesEl = env.doc.getElementById("messages");
+    const row = messagesEl.querySelector('[data-id="m-enc-1"]');
+    assert.ok(row);
+    assert.match(row.querySelector(".body").textContent, /Hey @alice from vault/);
+    assert.equal(row.classList.contains("mentioned"), true);
+
+    const bobEditCipher = await peerEncrypt(bobPeerKey, "vault", "chat", "bob", "", "Edited @alice payload");
+    ws._receive({ type: "update", messageType: "chat", room: "vault", id: "m-enc-1", from: "bob", text: bobEditCipher, edited: true });
+    await flushAsync();
+    assert.match(row.querySelector(".body").textContent, /Edited @alice payload/);
+
+    // Invite link for E2EE room includes #vault&key=... fragment (never server query)
+    let copiedUrl = "";
+    env.sandbox.navigator.clipboard.writeText = async (u) => { copiedUrl = String(u); };
+    ws._receive({ type: "invite-created", room: "vault", invite: "inv-xyz" });
+    assert.ok(copiedUrl.includes("?invite=inv-xyz#vault&key="));
+
+    // Switch to invite-only E2EE room #sealed without key first, then unlock via /e2ee key <key>
+    const sealedBytes = crypto.webcrypto.getRandomValues(new Uint8Array(32));
+    const sealedB64 = bytesToB64u(sealedBytes);
+    const sealedCryptoKey = await crypto.webcrypto.subtle.importKey("raw", sealedBytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+    const sealedCipher = await peerEncrypt(sealedCryptoKey, "sealed", "chat", "carol", "", "Confidential launch plan");
+
+    await env.sandbox.switchRoom("sealed", "tok-sealed");
+    ws._receive({
+      type: "welcome",
+      room: "sealed",
+      username: "alice",
+      role: "member",
+      private: true,
+      hasPassword: false,
+      e2ee: true,
+      open: true,
+      users: ["alice", "carol"],
+      roles: { alice: "member", carol: "owner" },
+      history: [
+        { type: "chat", room: "sealed", id: "m-sealed-1", from: "carol", text: sealedCipher, time: "2026-12-28T10:02:00Z" }
+      ]
+    });
+    await flushAsync();
+    const sealedRow = messagesEl.querySelector('[data-id="m-sealed-1"]');
+    assert.ok(sealedRow);
+    assert.equal(sealedRow.textContent.includes("Confidential launch plan"), false);
+    assert.match(sealedRow.textContent, /Encrypted message/);
+
+    textEl.value = `/e2ee key ${sealedB64}`;
+    composer.dispatchEvent({ type: "submit" });
+    await flushAsync();
+    assert.match(sealedRow.querySelector(".body").textContent, /Confidential launch plan/);
   } finally {
     env.cleanup();
   }

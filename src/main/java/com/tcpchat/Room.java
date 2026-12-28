@@ -60,6 +60,7 @@ public final class Room {
     private int slowModeSeconds;
     private boolean locked;
     private boolean privateRoom;
+    private boolean e2ee;
     private boolean closed;
     private byte[] passwordSalt;
     private byte[] passwordHash;
@@ -319,6 +320,11 @@ public final class Room {
 
     boolean openWithCredentials(String displayName, String requestedLifetime, boolean privateRoom, String password,
                                 PasswordCredentials precomputed) {
+        return openWithCredentials(displayName, requestedLifetime, privateRoom, password, false, precomputed);
+    }
+
+    boolean openWithCredentials(String displayName, String requestedLifetime, boolean privateRoom, String password,
+                                boolean e2ee, PasswordCredentials precomputed) {
         synchronized (lock) {
             if (closed) {
                 return false;
@@ -328,13 +334,14 @@ public final class Room {
                 return true;
             }
             String choice = normalizeLifetime(requestedLifetime);
-            if (choice == null || !validPassword(password)) {
+            if (choice == null || !validPassword(password) || (!privateRoom && e2ee)) {
                 return false;
             }
             lifetime = choice;
             creator = displayName;
             topic = null;
             this.privateRoom = privateRoom;
+            this.e2ee = privateRoom && e2ee;
             if (!privateRoom || password == null || password.isEmpty()) {
                 passwordSalt = null;
                 passwordHash = null;
@@ -531,6 +538,12 @@ public final class Room {
         }
     }
 
+    public boolean isE2ee() {
+        synchronized (lock) {
+            return privateRoom && e2ee;
+        }
+    }
+
     public boolean hasPassword() {
         synchronized (lock) {
             return passwordHash != null;
@@ -538,15 +551,24 @@ public final class Room {
     }
 
     public boolean configurePrivacy(String actor, boolean makePrivate, String password) {
+        return configurePrivacy(actor, makePrivate, password, null);
+    }
+
+    public boolean configurePrivacy(String actor, boolean makePrivate, String password, Boolean e2ee) {
         PasswordCredentials precomputed = null;
         if (makePrivate && password != null && !password.isEmpty() && validPassword(password)
                 && isOwner(actor) && isOpen()) {
             precomputed = hashNewPassword(password);
         }
-        return configurePrivacyWithCredentials(actor, makePrivate, password, precomputed);
+        return configurePrivacyWithCredentials(actor, makePrivate, password, e2ee, precomputed);
     }
 
     boolean configurePrivacyWithCredentials(String actor, boolean makePrivate, String password,
+                                            PasswordCredentials precomputed) {
+        return configurePrivacyWithCredentials(actor, makePrivate, password, null, precomputed);
+    }
+
+    boolean configurePrivacyWithCredentials(String actor, boolean makePrivate, String password, Boolean e2ee,
                                             PasswordCredentials precomputed) {
         synchronized (lock) {
             if (!Username.same(creator, actor) || closed || lifetime == null) {
@@ -555,8 +577,12 @@ public final class Room {
             if (makePrivate && password != null && !validPassword(password)) {
                 return false;
             }
+            if (!makePrivate && Boolean.TRUE.equals(e2ee)) {
+                return false;
+            }
             if (!makePrivate) {
                 privateRoom = false;
+                this.e2ee = false;
                 passwordSalt = null;
                 passwordHash = null;
                 authorizedUsers.clear();
@@ -571,6 +597,9 @@ public final class Room {
                     }
                 }
                 privateRoom = true;
+            }
+            if (e2ee != null) {
+                this.e2ee = e2ee;
             }
             if (password != null) {
                 if (password.isEmpty()) {
@@ -733,7 +762,7 @@ public final class Room {
             if (closed || lifetime == null || !privateRoom) {
                 return roomFields();
             }
-            return Protocol.RoomStatus.privateSummary(name, passwordHash != null);
+            return Protocol.RoomStatus.privateSummary(name, passwordHash != null, e2ee);
         }
     }
 
@@ -754,7 +783,8 @@ public final class Room {
                     expiresAt != null ? expiresAt.toString() : null,
                     topic,
                     slowModeSeconds,
-                    locked);
+                    locked,
+                    privateRoom && e2ee ? Boolean.TRUE : null);
         }
     }
 
@@ -855,6 +885,7 @@ public final class Room {
         slowModeSeconds = 0;
         locked = false;
         privateRoom = false;
+        e2ee = false;
         passwordSalt = null;
         passwordHash = null;
         moderators.clear();

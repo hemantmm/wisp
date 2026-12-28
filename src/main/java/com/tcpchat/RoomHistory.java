@@ -200,7 +200,8 @@ final class RoomHistory {
             return List.of();
         }
         String text = message.text();
-        if (text != null && text.length() > MessageGuard.MAX_TEXT) {
+        int maxText = E2ee.isValidEnvelope(text) ? E2ee.MAX_CIPHERTEXT_LENGTH : MessageGuard.MAX_TEXT;
+        if (text != null && text.length() > maxText) {
             return List.of();
         }
         String messageId = message.id();
@@ -264,7 +265,7 @@ final class RoomHistory {
         if (text.isEmpty() && message.attachment != null) {
             text = "[Attachment: " + message.attachment.name() + "]";
         }
-        if (text.length() > 140) {
+        if (!E2ee.isEnvelope(text) && text.length() > 140) {
             text = text.substring(0, 140);
         }
         return new Protocol.ReplySnapshot(id, message.from, text);

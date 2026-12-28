@@ -1238,6 +1238,113 @@ class ChatClientTest {
         }
     }
 
+    @Test
+    void e2eeUriFragmentPasswordDerivationEncryptsAndDecryptsMessagesAndEdits() throws Exception {
+        byte[] fragKey = E2ee.generateKey();
+        String fragKeyB64 = E2ee.encodeKey(fragKey);
+        ChatClient.CliOptions urlOpts = ChatClient.parseArgs(new String[]{
+                "--private", "--e2ee", "ws://localhost:8080/ws#vault&key=" + fragKeyB64
+        });
+        assertEquals("vault", urlOpts.room());
+        assertTrue(urlOpts.privateRoom());
+        assertTrue(urlOpts.e2ee());
+        assertEquals(fragKeyB64, urlOpts.e2eeKey());
+
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            RecordingWebSocket ws = new RecordingWebSocket();
+            ChatClient.CliOptions passOpts = ChatClient.parseArgs(new String[]{
+                    "--no-color", "--user", "alice", "--private", "--password", "secretpass99", "--e2ee", "vault"
+            });
+            ChatClient client = new ChatClient(passOpts, null, null);
+            client.setWebSocketForTest(ws);
+
+            Protocol.JoinRequest joinReq = client.joinPayload("vault", "alice", "");
+            assertEquals(Boolean.TRUE, joinReq.e2ee());
+
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome", "room", "vault", "username", "alice", "role", "owner",
+                    "private", true, "hasPassword", true, "e2ee", true, "users", List.of("alice", "bob"))));
+
+            byte[] vaultKey = E2ee.deriveKeyFromPassword("vault", "secretpass99");
+
+            // 1. Outgoing public chat, PM, reply, and edit are sent as ciphertext only
+            ws.sent.clear();
+            assertFalse(client.handleCommand("Hello @bob https://internal.local"));
+            String sentChatText = String.valueOf(ws.sent.get(0).get("text"));
+            assertTrue(E2ee.isEnvelope(sentChatText));
+            assertEquals("Hello @bob https://internal.local",
+                    E2ee.decrypt(vaultKey, "vault", "chat", "alice", "", sentChatText));
+
+            ws.sent.clear();
+            assertFalse(client.handleCommand("/msg bob Secret whisper"));
+            String sentPmText = String.valueOf(ws.sent.get(0).get("text"));
+            assertTrue(E2ee.isEnvelope(sentPmText));
+            assertEquals("Secret whisper",
+                    E2ee.decrypt(vaultKey, "vault", "pm", "alice", "bob", sentPmText));
+
+            // Incoming encrypted message + reply quote + edit decrypt on display
+            String bobCipher = E2ee.encrypt(vaultKey, "vault", "chat", "bob", "", "Hi Alice from CLI");
+            outBuf.reset();
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "chat", "room", "vault", "id", "m-bob-1", "from", "bob",
+                    "text", bobCipher, "time", "2026-12-28T10:00:00Z")));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("Hi Alice from CLI"));
+
+            ws.sent.clear();
+            assertFalse(client.handleCommand("/reply #1 Quoted secret"));
+            String sentReplyCipher = String.valueOf(ws.sent.get(0).get("text"));
+            assertEquals("Quoted secret", E2ee.decrypt(vaultKey, "vault", "chat", "alice", "", sentReplyCipher));
+
+            // Own chat message recorded via server echo can be edited encrypted
+            String aliceId = "m-alice-1";
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "chat", "room", "vault", "id", aliceId, "from", "alice",
+                    "text", sentChatText, "time", "2026-12-28T10:01:00Z")));
+            ws.sent.clear();
+            assertFalse(client.handleCommand("/edit #2 Updated secret"));
+            String editCipher = String.valueOf(ws.sent.get(0).get("text"));
+            assertEquals("edit", ws.sent.get(0).get("type"));
+            assertEquals("Updated secret", E2ee.decrypt(vaultKey, "vault", "chat", "alice", "", editCipher));
+
+            // Invite link includes URL-fragment &key=...
+            outBuf.reset();
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "invite-created", "room", "vault", "invite", "inv-tok-1")));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8)
+                    .contains("?invite=inv-tok-1#vault&key=" + E2ee.encodeKey(vaultKey)));
+
+            // Switching to #general and receiving background encrypted @mention from #vault decrypts cleanly
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome", "room", "general", "username", "alice", "role", "member", "users", List.of("alice"))));
+            String bgMentionCipher = E2ee.encrypt(vaultKey, "vault", "chat", "bob", "", "Ping @alice in vault");
+            outBuf.reset();
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "chat", "room", "vault", "id", "m-bg-e2ee", "from", "bob", "text", bgMentionCipher)));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("Ping @alice in vault"));
+
+            // Joining a locked E2EE room #sealed without key hides body, then /e2ee key <key> unlocks buffered message
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome", "room", "sealed", "username", "alice", "role", "member",
+                    "private", true, "e2ee", true, "users", List.of("alice", "carol"))));
+            String sealedCipher = E2ee.encrypt(fragKey, "sealed", "chat", "carol", "", "Top secret payload");
+            outBuf.reset();
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "chat", "room", "sealed", "id", "m-sealed-1", "from", "carol", "text", sealedCipher)));
+            assertFalse(outBuf.toString(StandardCharsets.UTF_8).contains("Top secret payload"));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("Encrypted message"));
+
+            assertFalse(client.handleCommand("/e2ee key " + fragKeyB64));
+            assertFalse(client.handleCommand("/search Top secret"));
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("Top secret payload"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
     private static final class RecordingHttpClient extends HttpClient {
         final List<HttpRequest> requests = new ArrayList<>();
         int nextStatus = 200;

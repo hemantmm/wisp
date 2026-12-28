@@ -877,6 +877,95 @@ class WebChatServerIntegrationTest {
         }
     }
 
+    @Test
+    void privateE2eeRoomRoutesOnlyCiphertextForChatsWhispersRepliesAndEditsOverWebSocket() throws Exception {
+        try (TestClient alice = connectClient();
+             TestClient bob = connectClient();
+             TestClient carol = connectClient()) {
+            alice.send(Map.of(
+                    "type", "join",
+                    "room", "ciphervault",
+                    "username", "alice",
+                    "token", "token-alice-e2ee",
+                    "lifetime", "1h",
+                    "privateRoom", true,
+                    "e2ee", true,
+                    "password", "vaultsecret99"
+            ));
+            Map<String, Object> aliceWelcome = alice.awaitType("welcome");
+            assertEquals(true, aliceWelcome.get("private"));
+            assertEquals(true, aliceWelcome.get("e2ee"));
+
+            HttpRequest roomReq = HttpRequest.newBuilder(baseUri.resolve("/room?name=ciphervault")).GET().build();
+            HttpResponse<String> roomResp = http.send(roomReq, HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, roomResp.statusCode());
+            Map<String, Object> status = MAPPER.readValue(roomResp.body(), MAP_TYPE);
+            assertEquals(true, status.get("private"));
+            assertEquals(true, status.get("hasPassword"));
+            assertEquals(true, status.get("e2ee"));
+
+            bob.send(Map.of(
+                    "type", "join",
+                    "room", "ciphervault",
+                    "username", "bob",
+                    "token", "token-bob-e2ee",
+                    "password", "vaultsecret99"
+            ));
+            assertEquals(true, bob.awaitType("welcome").get("e2ee"));
+
+            byte[] key = E2ee.deriveKeyFromPassword("ciphervault", "vaultsecret99");
+
+            // Plaintext chat and edit are blocked by server
+            alice.send(Map.of("type", "chat", "text", "unencrypted leak"));
+            assertTrue(String.valueOf(alice.awaitType("error").get("text")).contains("end-to-end encryption"));
+
+            // Encrypted chat > 140 chars + reply + edit + encrypted PM work end-to-end
+            String originalPlain = "Secret kickoff note https://internal.local " + "z".repeat(160);
+            String chatCipher = E2ee.encrypt(key, "ciphervault", "chat", "alice", "", originalPlain);
+            alice.send(Map.of("type", "chat", "text", chatCipher));
+            Map<String, Object> bobChat = bob.await(m -> "chat".equals(m.get("type")) && "alice".equals(m.get("from")));
+            assertEquals(chatCipher, bobChat.get("text"));
+            assertEquals(null, bobChat.get("preview"));
+            assertEquals(originalPlain, E2ee.decrypt(key, "ciphervault", "chat", "alice", "", String.valueOf(bobChat.get("text"))));
+
+            String msgId = String.valueOf(bobChat.get("id"));
+            String replyCipher = E2ee.encrypt(key, "ciphervault", "chat", "bob", "", "Acknowledged!");
+            bob.send(Map.of("type", "chat", "text", replyCipher, "replyTo", msgId));
+            Map<String, Object> aliceReplyMsg = alice.await(m -> "chat".equals(m.get("type")) && "bob".equals(m.get("from")));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> replyObj = (Map<String, Object>) aliceReplyMsg.get("reply");
+            assertEquals(chatCipher, replyObj.get("text"));
+            assertEquals(originalPlain,
+                    E2ee.decryptReply(key, "ciphervault", "chat", "alice", "", "bob".equals(replyObj.get("from")) ? "bob" : "alice",
+                            String.valueOf(replyObj.get("text"))));
+
+            String editedPlain = "Updated kickoff note";
+            String editCipher = E2ee.encrypt(key, "ciphervault", "chat", "alice", "", editedPlain);
+            alice.send(Map.of("type", "edit", "id", msgId, "text", editCipher));
+            Map<String, Object> bobUpdate = bob.awaitType("update");
+            assertEquals(editCipher, bobUpdate.get("text"));
+            assertEquals(editedPlain, E2ee.decrypt(key, "ciphervault", "chat", "alice", "", String.valueOf(bobUpdate.get("text"))));
+
+            String pmPlain = "Private DM secret";
+            String pmCipher = E2ee.encrypt(key, "ciphervault", "pm", "alice", "bob", pmPlain);
+            alice.send(Map.of("type", "pm", "to", "bob", "text", pmCipher));
+            Map<String, Object> bobPm = bob.awaitType("pm");
+            assertEquals(pmCipher, bobPm.get("text"));
+            assertEquals(pmPlain, E2ee.decrypt(key, "ciphervault", "pm", "alice", "bob", String.valueOf(bobPm.get("text"))));
+
+            // Carol joining via invite only sees ciphertext in history until applying client-side key
+            alice.send(Map.of("type", "create-invite"));
+            String invite = String.valueOf(alice.awaitType("invite-created").get("invite"));
+            carol.send(Map.of("type", "join", "room", "ciphervault", "username", "carol", "token", "token-carol-e2ee", "invite", invite));
+            Map<String, Object> carolWelcome = carol.awaitType("welcome");
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> history = (List<Map<String, Object>>) carolWelcome.get("history");
+            assertEquals(2, history.size());
+            assertTrue(String.valueOf(history.get(0).get("text")).startsWith("wisp:e2ee:v1:"));
+            assertFalse(String.valueOf(carolWelcome).contains("Updated kickoff note"));
+        }
+    }
+
     private TestClient connectClient() {
         return connectClient(wsUri, Map.of());
     }

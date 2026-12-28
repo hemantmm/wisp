@@ -33,7 +33,8 @@ public final class Protocol {
             String question,
             List<String> options,
             Integer option,
-            Boolean leavePrevious) {}
+            Boolean leavePrevious,
+            Boolean e2ee) {}
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     record JoinRequest(
@@ -44,9 +45,15 @@ public final class Protocol {
             String lifetime,
             Boolean privateRoom,
             String password,
-            String access) {
+            String access,
+            Boolean e2ee) {
         static JoinRequest of(String room, String username, String token, String lifetime,
                               boolean privateRoom, String password, String access) {
+            return of(room, username, token, lifetime, privateRoom, password, access, false);
+        }
+
+        static JoinRequest of(String room, String username, String token, String lifetime,
+                              boolean privateRoom, String password, String access, boolean e2ee) {
             return new JoinRequest(
                     "join",
                     room,
@@ -55,7 +62,8 @@ public final class Protocol {
                     lifetime != null && !lifetime.isBlank() ? lifetime : null,
                     privateRoom ? Boolean.TRUE : null,
                     password != null && !password.isEmpty() ? password : null,
-                    access != null && !access.isBlank() ? access : null);
+                    access != null && !access.isBlank() ? access : null,
+                    e2ee ? Boolean.TRUE : null);
         }
     }
 
@@ -78,7 +86,11 @@ public final class Protocol {
     record ModerationRequest(String type, String to) {}
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    record PrivacyRequest(String type, @JsonProperty("private") boolean isPrivate, String password) {}
+    record PrivacyRequest(String type, @JsonProperty("private") boolean isPrivate, String password, Boolean e2ee) {
+        PrivacyRequest(String type, boolean isPrivate, String password) {
+            this(type, isPrivate, password, null);
+        }
+    }
 
     record RevokeInviteRequest(String type, String invite) {}
 
@@ -242,13 +254,19 @@ public final class Protocol {
             String expiresAt,
             String topic,
             Integer slowModeSeconds,
-            Boolean locked) {
+            Boolean locked,
+            Boolean e2ee) {
         static RoomStatus closed(String room) {
-            return new RoomStatus(room, false, null, null, null, null, null, null, null, null, null);
+            return new RoomStatus(room, false, null, null, null, null, null, null, null, null, null, null);
         }
 
         static RoomStatus privateSummary(String room, boolean hasPassword) {
-            return new RoomStatus(room, true, null, null, Boolean.TRUE, hasPassword, null, null, null, null, null);
+            return privateSummary(room, hasPassword, false);
+        }
+
+        static RoomStatus privateSummary(String room, boolean hasPassword, boolean e2ee) {
+            return new RoomStatus(room, true, null, null, Boolean.TRUE, hasPassword, null, null, null, null, null,
+                    e2ee ? Boolean.TRUE : null);
         }
     }
 
@@ -303,6 +321,7 @@ public final class Protocol {
             String role,
             int slowModeSeconds,
             boolean locked,
+            boolean e2ee,
             List<String> bannedUsers) {
         static WelcomePayload of(
                 String room,
@@ -358,6 +377,7 @@ public final class Protocol {
                     role,
                     roomStatus.slowModeSeconds() != null ? roomStatus.slowModeSeconds() : 0,
                     Boolean.TRUE.equals(roomStatus.locked()),
+                    Boolean.TRUE.equals(roomStatus.e2ee()),
                     bannedUsers);
         }
     }
@@ -394,12 +414,18 @@ public final class Protocol {
     @JsonIgnoreProperties(ignoreUnknown = true)
     record SeenPayload(String type, String room, String user, List<String> ids) {}
 
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
     record PrivacyPayload(
             String type,
             String room,
             @JsonProperty("private") boolean isPrivate,
-            boolean hasPassword) {}
+            boolean hasPassword,
+            Boolean e2ee) {
+        PrivacyPayload(String type, String room, boolean isPrivate, boolean hasPassword) {
+            this(type, room, isPrivate, hasPassword, null);
+        }
+    }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     record InviteCreatedPayload(String type, String room, String invite) {}

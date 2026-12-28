@@ -45,6 +45,8 @@ const copyLinkBtn = document.getElementById("copy-link");
 const newRoomBtn = document.getElementById("new-room-btn");
 const activeRoomsList = document.getElementById("active-rooms");
 const makePrivateInput = document.getElementById("make-private");
+const joinE2eeWrap = document.getElementById("join-e2ee-wrap");
+const makeE2eeInput = document.getElementById("make-e2ee");
 const joinPasswordWrap = document.getElementById("join-password-wrap");
 const joinPasswordInput = document.getElementById("join-password");
 const roomAccess = document.getElementById("room-access");
@@ -55,10 +57,13 @@ const bannedUsersWrap = document.getElementById("banned-users-wrap");
 const bannedCountEl = document.getElementById("banned-count");
 const bannedListEl = document.getElementById("banned-list");
 const roomModeBadges = document.getElementById("room-mode-badges");
+const roomE2eeBadge = document.getElementById("room-e2ee-badge");
 const roomLockBadge = document.getElementById("room-lock-badge");
 const roomSlowBadge = document.getElementById("room-slow-badge");
 const privacyToggle = document.getElementById("privacy-toggle");
 const changePasswordButton = document.getElementById("change-password");
+const e2eeToggleButton = document.getElementById("e2ee-toggle");
+const roomE2eeBtn = document.getElementById("room-e2ee-btn");
 const createInviteButton = document.getElementById("create-invite");
 const refreshInvitesButton = document.getElementById("refresh-invites");
 const endRoomButton = document.getElementById("end-room-btn");
@@ -89,6 +94,8 @@ const modalRoomOptions = document.getElementById("modal-room-options");
 const modalRoomStatus = document.getElementById("modal-room-status");
 const modalRoomCreate = document.getElementById("modal-room-create");
 const modalMakePrivate = document.getElementById("modal-make-private");
+const modalE2eeWrap = document.getElementById("modal-e2ee-wrap");
+const modalMakeE2ee = document.getElementById("modal-make-e2ee");
 const modalRoomPasswordWrap = document.getElementById("modal-room-password-wrap");
 const modalRoomPassword = document.getElementById("modal-room-password");
 const modalToggleRoomPw = document.getElementById("modal-toggle-room-pw");
@@ -201,8 +208,21 @@ let pinnedMessages = [];
 let pinsExpanded = false;
 let roomPrivate = false;
 let roomHasPassword = false;
+let roomE2ee = false;
 let pendingPrivateRoom = false;
+let pendingE2eeRoom = false;
 let pendingRoomPassword = "";
+const pendingJoinE2eePasswords = new Map();
+const roomE2eeKeys = new Map();
+const rawPinsByRoom = new Map();
+let activeSessionGen = 0;
+let e2eeTaskChain = Promise.resolve();
+const E2EE_PREFIX = "wisp:e2ee:v1:";
+const E2EE_AAD_PREFIX = "wisp-e2ee:v1";
+const E2EE_SALT_PREFIX = "wisp-e2ee-v1:";
+const E2EE_PBKDF2_ITERATIONS = 210000;
+const E2EE_KEY_BYTES = 32;
+const E2EE_IV_BYTES = 12;
 let clockTimer;
 let roomOfferTimer;
 let roomOfferSeq = 0;
@@ -269,10 +289,231 @@ function showNewMessagesPill() {
     : `↓ ${unreadBelowCount} new messages`;
 }
 
-function getRoomFromUrl() {
-  const hash = (location.hash || "").replace(/^#\/?/, "").trim();
-  return hash || "general";
+function parseRoomHash(rawHash) {
+  let clean = String(rawHash || "").replace(/^#\/?/, "").trim();
+  if (!clean) return { room: "general", key: "" };
+  let roomPart = clean;
+  let queryPart = "";
+  const amp = clean.indexOf("&");
+  const q = clean.indexOf("?");
+  const split = amp < 0 ? q : (q < 0 ? amp : Math.min(amp, q));
+  if (split >= 0) {
+    roomPart = clean.slice(0, split);
+    queryPart = clean.slice(split + 1);
+  }
+  let key = "";
+  if (queryPart) {
+    for (const part of queryPart.split("&")) {
+      const eq = part.indexOf("=");
+      if (eq > 0) {
+        const k = part.slice(0, eq).trim().toLowerCase();
+        if (k === "key" || k === "k") {
+          key = part.slice(eq + 1).trim();
+          break;
+        }
+      }
+    }
+  }
+  return { room: roomPart.trim() || "general", key };
 }
+
+function getRoomFromUrl() {
+  return parseRoomHash(location.hash).room || "general";
+}
+
+function formatRoomHash(roomName, explicitKey = "") {
+  const room = normalizeRoom(roomName) || "general";
+  let key = explicitKey || "";
+  if (!key) {
+    const entry = roomE2eeKeys.get(room);
+    if (entry && entry.keyB64 && (entry.source === "fragment" || entry.source === "generated" || entry.source === "manual")) {
+      key = entry.keyB64;
+    }
+  }
+  return key ? `${room}&key=${key}` : room;
+}
+
+function syncLocationHash(roomName = currentRoom) {
+  const next = formatRoomHash(roomName);
+  if (location.hash !== `#${next}`) {
+    location.hash = next;
+  }
+}
+
+function isE2eeSupported() {
+  return typeof crypto !== "undefined" && Boolean(crypto.subtle) && typeof crypto.getRandomValues === "function";
+}
+
+function bytesToB64u(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64uToBytes(str) {
+  const clean = String(str || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+  if (!clean || /[^A-Za-z0-9+/=]/.test(clean)) {
+    throw new Error("Invalid base64url token");
+  }
+  const pad = "==".slice(0, (4 - (clean.replace(/=+$/, "").length % 4)) % 4);
+  const bin = atob(clean.replace(/=+$/, "") + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function isE2eeEnvelope(text) {
+  return typeof text === "string" && text.startsWith(E2EE_PREFIX);
+}
+
+function hasE2eeContent(data) {
+  return Boolean(data && !data.deleted && (isE2eeEnvelope(data.text) || isE2eeEnvelope(data.reply?.text)));
+}
+
+async function importRawE2eeKey(keyBytes, source = "manual") {
+  if (!isE2eeSupported()) {
+    throw new Error("WebCrypto is unavailable in this browser context.");
+  }
+  if (!(keyBytes instanceof Uint8Array) || keyBytes.length !== E2EE_KEY_BYTES) {
+    throw new Error("Room key must be 256 bits.");
+  }
+  const cryptoKey = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  return { keyBytes, keyB64: bytesToB64u(keyBytes), cryptoKey, source };
+}
+
+async function setRoomE2eeKey(roomName, rawKeyOrB64, source = "manual") {
+  const room = normalizeRoom(roomName) || "general";
+  const keyBytes = rawKeyOrB64 instanceof Uint8Array ? rawKeyOrB64 : b64uToBytes(rawKeyOrB64);
+  const entry = await importRawE2eeKey(keyBytes, source);
+  roomE2eeKeys.set(room, entry);
+  return entry;
+}
+
+async function ensureRandomE2eeKey(roomName, source = "generated") {
+  const room = normalizeRoom(roomName) || "general";
+  if (roomE2eeKeys.has(room)) return roomE2eeKeys.get(room);
+  if (!isE2eeSupported()) return null;
+  const keyBytes = crypto.getRandomValues(new Uint8Array(E2EE_KEY_BYTES));
+  return setRoomE2eeKey(room, keyBytes, source);
+}
+
+async function deriveAndStoreE2eeKey(roomName, passphrase, source = "password") {
+  if (!isE2eeSupported()) {
+    throw new Error("WebCrypto is unavailable in this browser context.");
+  }
+  const room = normalizeRoom(roomName) || "general";
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey("raw", enc.encode(passphrase), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt: enc.encode(`${E2EE_SALT_PREFIX}${room}`), iterations: E2EE_PBKDF2_ITERATIONS, hash: "SHA-256" },
+    baseKey,
+    E2EE_KEY_BYTES * 8
+  );
+  return setRoomE2eeKey(room, new Uint8Array(bits), source);
+}
+
+function buildE2eeAad(roomName, kind, from, to = "") {
+  const room = normalizeRoom(roomName) || "general";
+  const normKind = String(kind || "").toLowerCase() === "pm" ? "pm" : "chat";
+  const fromLower = String(from || "").trim().toLowerCase();
+  const toLower = normKind === "pm" ? String(to || "").trim().toLowerCase() : "";
+  return new TextEncoder().encode(`${E2EE_AAD_PREFIX}|${room}|${normKind}|${fromLower}|${toLower}`);
+}
+
+async function encryptE2eeText(roomName, kind, from, to, plaintext) {
+  const entry = roomE2eeKeys.get(normalizeRoom(roomName) || "general");
+  if (!entry || !entry.cryptoKey) {
+    throw new Error("Missing room E2EE key.");
+  }
+  const iv = crypto.getRandomValues(new Uint8Array(E2EE_IV_BYTES));
+  const aad = buildE2eeAad(roomName, kind, from, to);
+  const encoded = new TextEncoder().encode(String(plaintext ?? ""));
+  const ct = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+    entry.cryptoKey,
+    encoded
+  );
+  return `${E2EE_PREFIX}${bytesToB64u(iv)}.${bytesToB64u(new Uint8Array(ct))}`;
+}
+
+async function decryptE2eeEnvelope(roomName, kind, from, to, envelope) {
+  const entry = roomE2eeKeys.get(normalizeRoom(roomName) || "general");
+  if (!entry || !entry.cryptoKey || !isE2eeEnvelope(envelope)) {
+    return null;
+  }
+  const rest = envelope.slice(E2EE_PREFIX.length);
+  const dot = rest.indexOf(".");
+  if (dot <= 0 || dot >= rest.length - 1 || rest.includes(".", dot + 1)) {
+    return null;
+  }
+  try {
+    const iv = b64uToBytes(rest.slice(0, dot));
+    const ct = b64uToBytes(rest.slice(dot + 1));
+    if (iv.length !== E2EE_IV_BYTES || ct.length < 16) return null;
+    const aad = buildE2eeAad(roomName, kind, from, to);
+    const pt = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+      entry.cryptoKey,
+      ct
+    );
+    return new TextDecoder().decode(pt);
+  } catch {
+    return null;
+  }
+}
+
+async function decryptE2eeReply(roomName, outerKind, outerFrom, outerTo, replyFrom, replyText) {
+  if (!isE2eeEnvelope(replyText)) return replyText;
+  if (String(outerKind || "").toLowerCase() === "pm") {
+    let peer = "";
+    if (sameName(replyFrom, outerFrom)) peer = outerTo;
+    else if (sameName(replyFrom, outerTo)) peer = outerFrom;
+    if (peer) {
+      const pmPlain = await decryptE2eeEnvelope(roomName, "pm", replyFrom, peer, replyText);
+      if (pmPlain !== null) return pmPlain;
+    }
+  }
+  return decryptE2eeEnvelope(roomName, "chat", replyFrom, "", replyText);
+}
+
+async function decryptMessagePayload(rawData, targetRoom = currentRoom) {
+  if (!hasE2eeContent(rawData)) {
+    return rawData;
+  }
+  const msgRoom = rawData.room || targetRoom || currentRoom;
+  const kind = messageKind(rawData);
+  const out = { ...rawData, _rawServerMsg: rawData };
+  if (isE2eeEnvelope(rawData.text)) {
+    const pt = await decryptE2eeEnvelope(msgRoom, kind, rawData.from, rawData.to || "", rawData.text);
+    if (pt === null) {
+      out._encryptedLocked = true;
+      out.text = "";
+    } else {
+      out._encryptedLocked = false;
+      out.text = pt;
+    }
+  }
+  if (rawData.reply && isE2eeEnvelope(rawData.reply.text)) {
+    const decReply = await decryptE2eeReply(msgRoom, kind, rawData.from, rawData.to || "", rawData.reply.from, rawData.reply.text);
+    out.reply = {
+      ...rawData.reply,
+      text: decReply === null ? "[Encrypted message]" : (decReply.length > 140 ? decReply.slice(0, 140) : decReply)
+    };
+  }
+  return out;
+}
+
+function enqueueE2eeTask(fn) {
+  const next = e2eeTaskChain.then(fn, fn);
+  e2eeTaskChain = next.catch(() => {});
+  return next;
+}
+
+function getRoomFromUrl_unused() {}
 
 function normalizeRoom(name) {
   if (name === null || name === undefined) return "general";
@@ -303,8 +544,14 @@ function joinPayload(room, username, options = {}) {
   }
   payload.lifetime = pendingLifetime;
   if (invite && !pendingRoomPassword) payload.invite = invite;
-  if (pendingRoomPassword) payload.password = pendingRoomPassword;
-  if (pendingPrivateRoom) payload.privateRoom = true;
+  if (pendingRoomPassword) {
+    payload.password = pendingRoomPassword;
+    pendingJoinE2eePasswords.set(room, pendingRoomPassword);
+  }
+  if (pendingPrivateRoom) {
+    payload.privateRoom = true;
+    if (pendingE2eeRoom) payload.e2ee = true;
+  }
   return payload;
 }
 
@@ -327,8 +574,8 @@ const connection = createChatConnection({
   onClose() {
     cancelPendingRoomSwitch();
     pendingSwitchRoom = null;
-    if (joined && location.hash !== `#${currentRoom}`) {
-      location.hash = currentRoom;
+    if (joined) {
+      syncLocationHash(currentRoom);
     }
   },
   shouldReconnect: () => stayInRoom,
@@ -362,7 +609,7 @@ function handle(data) {
         showJoinError(data.text);
       } else if (pendingSwitchRoom) {
         pendingSwitchRoom = null;
-        if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+        syncLocationHash(currentRoom);
         showToast(data.text, "error");
       } else {
         addSystem(data.text);
@@ -378,18 +625,31 @@ function handle(data) {
       myRole = data.role || "member";
       roomPrivate = Boolean(data.private);
       roomHasPassword = Boolean(data.hasPassword);
+      roomE2ee = Boolean(data.e2ee);
       currentRoom = data.room || currentRoom;
-      location.hash = currentRoom;
+      activeSessionGen += 1;
+      const welcomeGen = activeSessionGen;
+      const joinPassword = pendingJoinE2eePasswords.get(currentRoom) || "";
+      pendingJoinE2eePasswords.delete(currentRoom);
+      const needsInviteKeyGen = roomE2ee && !roomE2eeKeys.has(currentRoom) && myRole === "owner" && !roomHasPassword && !joinPassword;
+      if (needsInviteKeyGen && isE2eeSupported()) {
+        const freshBytes = crypto.getRandomValues(new Uint8Array(E2EE_KEY_BYTES));
+        roomE2eeKeys.set(currentRoom, { keyBytes: freshBytes, keyB64: bytesToB64u(freshBytes), cryptoKey: null, source: "generated" });
+      }
+      syncLocationHash(currentRoom);
       const currentUrl = new URL(location.href);
       if (currentUrl.searchParams.has("invite")) {
         currentUrl.searchParams.delete("invite");
+        currentUrl.hash = formatRoomHash(currentRoom);
         history.replaceState(null, "", currentUrl);
       }
       stayInRoom = true;
       pendingUsername = data.username;
       pendingPrivateRoom = false;
+      pendingE2eeRoom = false;
       pendingRoomPassword = "";
       joinPasswordInput.value = "";
+      if (makeE2eeInput) makeE2eeInput.checked = false;
       localStorage.setItem(NAME_KEY, me);
       stopRoomOffer();
       joinScreen.hidden = true;
@@ -434,7 +694,9 @@ function handle(data) {
       roomLocked = Boolean(data.locked);
       bannedUsersList = Array.isArray(data.bannedUsers) ? data.bannedUsers : [];
       pendingBansSystemLog = false;
-      pinnedMessages = Array.isArray(data.pins) ? data.pins : [];
+      const rawPins = Array.isArray(data.pins) ? data.pins : [];
+      rawPinsByRoom.set(currentRoom, rawPins);
+      pinnedMessages = rawPins;
       pinsExpanded = false;
       renderRoomTopic();
       renderPins();
@@ -444,17 +706,70 @@ function handle(data) {
       if (!data.reconnected) {
         addSystem(`Welcome, ${me} to #${currentRoom}.`);
       }
-      replayingHistory = true;
-      for (const item of data.history || []) {
-        const el = renderMessage(item);
-        noteSeen(item, el);
+      const rawHistory = Array.isArray(data.history) ? data.history : [];
+      const keyPendingEntry = roomE2eeKeys.get(currentRoom);
+      const needsAsyncKeyInit = roomE2ee && (
+        (keyPendingEntry && !keyPendingEntry.cryptoKey)
+        || (!keyPendingEntry && roomHasPassword && Boolean(joinPassword))
+      );
+      const needsAsyncHistoryDecrypt = needsAsyncKeyInit
+        || rawHistory.some(hasE2eeContent)
+        || rawPins.some(hasE2eeContent);
+
+      if (!needsAsyncHistoryDecrypt) {
+        replayingHistory = true;
+        for (const item of rawHistory) {
+          const el = renderMessage(item);
+          noteSeen(item, el);
+        }
+        replayingHistory = false;
+        refreshSearchSummary();
+        scrollToBottom();
+        updateEmptyRoomCard();
+        textInput.focus();
+        renderActiveRooms(latestRooms);
+      } else {
+        const welcomeRoom = currentRoom;
+        textInput.focus();
+        renderActiveRooms(latestRooms);
+        enqueueE2eeTask(async () => {
+          if (welcomeGen !== activeSessionGen || currentRoom !== welcomeRoom) return;
+          try {
+            const existing = roomE2eeKeys.get(welcomeRoom);
+            if (existing && !existing.cryptoKey && existing.keyBytes) {
+              await importRawE2eeKey(existing.keyBytes, existing.source).then((imp) => roomE2eeKeys.set(welcomeRoom, imp));
+            } else if (!existing && roomHasPassword && joinPassword) {
+              await deriveAndStoreE2eeKey(welcomeRoom, joinPassword, "password");
+            }
+          } catch {
+            // keep locked if WebCrypto failed
+          }
+          if (welcomeGen !== activeSessionGen || currentRoom !== welcomeRoom) return;
+          syncRoomModeUi();
+          const decPins = [];
+          for (const pin of rawPins) {
+            decPins.push(await decryptMessagePayload(pin, welcomeRoom));
+          }
+          if (welcomeGen !== activeSessionGen || currentRoom !== welcomeRoom) return;
+          pinnedMessages = decPins;
+          renderPins();
+          replayingHistory = true;
+          messages.replaceChildren();
+          for (const item of rawHistory) {
+            const dec = await decryptMessagePayload(item, welcomeRoom);
+            if (welcomeGen !== activeSessionGen || currentRoom !== welcomeRoom) {
+              replayingHistory = false;
+              return;
+            }
+            const el = renderMessage(dec);
+            noteSeen(dec, el);
+          }
+          replayingHistory = false;
+          refreshSearchSummary();
+          scrollToBottom();
+          updateEmptyRoomCard();
+        });
       }
-      replayingHistory = false;
-      refreshSearchSummary();
-      scrollToBottom();
-      updateEmptyRoomCard();
-      textInput.focus();
-      renderActiveRooms(latestRooms);
       break;
     case "ended":
       handleRoomMembershipEnded(data);
@@ -488,9 +803,23 @@ function handle(data) {
       addSystem(data.text);
       break;
     case "privacy":
-      if (data.room && data.room !== currentRoom) break;
+      if (data.room && data.room !== currentRoom) {
+        if (data.e2ee === false || !data.private) {
+          roomE2eeKeys.delete(data.room);
+        }
+        break;
+      }
       roomPrivate = Boolean(data.private);
       roomHasPassword = Boolean(data.hasPassword);
+      if (typeof data.e2ee === "boolean") {
+        roomE2ee = Boolean(data.e2ee);
+      } else if (!roomPrivate) {
+        roomE2ee = false;
+      }
+      if (!roomE2ee) {
+        roomE2eeKeys.delete(currentRoom);
+      }
+      syncLocationHash(currentRoom);
       updateRoomAccessControls();
       updateEmptyRoomCard();
       break;
@@ -508,11 +837,29 @@ function handle(data) {
       roomTopic = data.topic || "";
       renderRoomTopic();
       break;
-    case "pins":
+    case "pins": {
       if (data.room && data.room !== currentRoom) break;
-      pinnedMessages = Array.isArray(data.pins) ? data.pins : [];
-      renderPins();
+      const rawPins = Array.isArray(data.pins) ? data.pins : [];
+      rawPinsByRoom.set(currentRoom, rawPins);
+      if (!rawPins.some(hasE2eeContent)) {
+        pinnedMessages = rawPins;
+        renderPins();
+      } else {
+        const pinsGen = activeSessionGen;
+        const pinsRoom = currentRoom;
+        enqueueE2eeTask(async () => {
+          const decPins = [];
+          for (const pin of rawPins) {
+            decPins.push(await decryptMessagePayload(pin, pinsRoom));
+          }
+          if (pinsGen === activeSessionGen && currentRoom === pinsRoom) {
+            pinnedMessages = decPins;
+            renderPins();
+          }
+        });
+      }
       break;
+    }
     case "room-settings":
       if (data.room && data.room !== currentRoom) break;
       roomSlowModeSeconds = Math.max(0, Number(data.slowModeSeconds || 0));
@@ -539,12 +886,27 @@ function handle(data) {
     case "chat":
     case "pm":
     case "update": {
-      if (data.room && data.room !== currentRoom) {
-        handleBackgroundRoomMessage(data.room, data);
+      const targetRoom = data.room || currentRoom;
+      if (!hasE2eeContent(data)) {
+        if (targetRoom !== currentRoom) {
+          handleBackgroundRoomMessage(targetRoom, data);
+          break;
+        }
+        const el = renderMessage(data);
+        noteSeen(data, el);
         break;
       }
-      const el = renderMessage(data);
-      noteSeen(data, el);
+      const msgGen = activeSessionGen;
+      enqueueE2eeTask(async () => {
+        const dec = await decryptMessagePayload(data, targetRoom);
+        if (targetRoom !== currentRoom) {
+          handleBackgroundRoomMessage(targetRoom, dec);
+          return;
+        }
+        if (msgGen !== activeSessionGen) return;
+        const el = renderMessage(dec);
+        noteSeen(dec, el);
+      });
       break;
     }
     case "seen":
@@ -816,6 +1178,13 @@ function updateRoomAccessControls() {
   roomAccess.hidden = myRole !== "owner";
   privacyToggle.textContent = roomPrivate ? "Make public" : "Make private";
   changePasswordButton.hidden = !roomPrivate;
+  if (e2eeToggleButton) {
+    e2eeToggleButton.hidden = !roomPrivate;
+    e2eeToggleButton.textContent = roomE2ee ? "Disable E2EE" : "Enable E2EE";
+  }
+  if (roomE2eeBtn) {
+    roomE2eeBtn.hidden = !joined || !roomE2ee;
+  }
   createInviteButton.hidden = !roomPrivate;
   refreshInvitesButton.hidden = !roomPrivate;
   if (endRoomButton) endRoomButton.hidden = myRole !== "owner";
@@ -879,6 +1248,15 @@ function syncRoomModeUi() {
       : "Slow mode: Off";
     roomSlowBtn.setAttribute("aria-pressed", String(roomSlowModeSeconds > 0));
   }
+  if (roomE2eeBadge) {
+    const hasKey = Boolean(roomE2eeKeys.get(currentRoom)?.cryptoKey || roomE2eeKeys.get(currentRoom)?.keyBytes);
+    roomE2eeBadge.hidden = !joined || !roomE2ee;
+    roomE2eeBadge.classList.toggle("locked", Boolean(joined && roomE2ee && !hasKey));
+    roomE2eeBadge.textContent = hasKey ? "🔒 E2EE" : "🔒 E2EE · Unlock";
+    roomE2eeBadge.title = hasKey
+      ? "End-to-end encrypted room (click to view or manage key)"
+      : "End-to-end encrypted room — click to enter room key or passphrase";
+  }
   if (roomLockBadge) {
     roomLockBadge.hidden = !joined || !roomLocked;
   }
@@ -889,7 +1267,7 @@ function syncRoomModeUi() {
     }
   }
   if (roomModeBadges) {
-    roomModeBadges.hidden = !joined || (!roomLocked && roomSlowModeSeconds <= 0);
+    roomModeBadges.hidden = !joined || (!roomE2ee && !roomLocked && roomSlowModeSeconds <= 0);
   }
   if (!canModerate) {
     bannedUsersList = [];
@@ -921,7 +1299,8 @@ async function openSlowModeModal() {
 function inviteUrl(token) {
   const url = new URL(location.origin);
   url.searchParams.set("invite", token);
-  url.hash = currentRoom;
+  const keyEntry = roomE2ee ? roomE2eeKeys.get(currentRoom) : null;
+  url.hash = keyEntry?.keyB64 ? formatRoomHash(currentRoom, keyEntry.keyB64) : currentRoom;
   return url.toString();
 }
 
@@ -1095,18 +1474,31 @@ async function switchRoom(rawTarget, switchOptions = "") {
   const opts = typeof switchOptions === "string"
     ? { access: switchOptions }
     : (switchOptions || {});
-  const target = normalizeRoom(rawTarget);
+  const parsedHash = parseRoomHash(rawTarget);
+  const target = normalizeRoom(parsedHash.room || rawTarget);
   if (!target) {
     if (joined) {
       showToast("Room names must be 1–30 letters, digits, dashes, or underscores.", "error");
-      if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+      syncLocationHash(currentRoom);
     } else {
       showJoinError("Room names must be 1–30 letters, digits, dashes, or underscores.");
     }
     return;
   }
+  const explicitKey = (opts.e2eeKey || parsedHash.key || "").trim();
+  if (explicitKey) {
+    try {
+      await setRoomE2eeKey(target, explicitKey, "fragment");
+    } catch {
+      showToast("Invalid E2EE key in room link.", "error");
+    }
+  }
   if (joined && target === currentRoom) {
     cancelPendingRoomSwitch();
+    if (explicitKey && roomE2ee) {
+      syncLocationHash(currentRoom);
+      await reDecryptActiveRoom();
+    }
     return;
   }
 
@@ -1114,7 +1506,7 @@ async function switchRoom(rawTarget, switchOptions = "") {
     if (!connection.isOpen()) {
       cancelPendingRoomSwitch();
       showToast("Connection lost. Reconnecting…", "error");
-      if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+      syncLocationHash(currentRoom);
       return;
     }
     cancelPendingRoomSwitch();
@@ -1126,15 +1518,17 @@ async function switchRoom(rawTarget, switchOptions = "") {
   if (!joined) {
     cancelPendingRoomSwitch();
     currentRoom = target;
-    location.hash = currentRoom;
+    syncLocationHash(currentRoom);
     joinError.hidden = true;
     if (roomInput) roomInput.value = currentRoom;
     if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;
     updateDocumentTitle();
     whisperTo = null;
     pendingPrivateRoom = false;
+    pendingE2eeRoom = false;
     pendingRoomPassword = "";
     joinPasswordInput.value = "";
+    if (makeE2eeInput) makeE2eeInput.checked = false;
     if (roomStatus && (roomStatus.textContent.startsWith("This room ended")
         || roomStatus.textContent.startsWith("This room has ended"))) {
       roomStatus.textContent = "";
@@ -1152,7 +1546,7 @@ async function switchRoom(rawTarget, switchOptions = "") {
   if (!connection.isOpen()) {
     cancelPendingRoomSwitch();
     showToast("Connection lost. Reconnecting…", "error");
-    if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+    syncLocationHash(currentRoom);
     return;
   }
 
@@ -1169,7 +1563,7 @@ async function switchRoom(rawTarget, switchOptions = "") {
     if (seq !== roomSwitchSeq || !joined || !connection.isOpen()) return;
     if (!resp.ok) {
       showToast("Could not check room status. Try again.", "error");
-      if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+      syncLocationHash(currentRoom);
       return;
     }
     roomInfo = await resp.json();
@@ -1177,7 +1571,7 @@ async function switchRoom(rawTarget, switchOptions = "") {
   } catch {
     if (seq !== roomSwitchSeq || !joined || !connection.isOpen()) return;
     showToast("Could not check room status. Try again.", "error");
-    if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+    syncLocationHash(currentRoom);
     return;
   } finally {
     if (roomSwitchController === controller) {
@@ -1205,7 +1599,7 @@ async function switchRoom(rawTarget, switchOptions = "") {
       });
       if (seq !== roomSwitchSeq || !joined || !connection.isOpen() || target === currentRoom) return;
       if (entered === null) {
-        if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+        syncLocationHash(currentRoom);
         return;
       }
       password = entered;
@@ -1221,12 +1615,30 @@ async function switchRoom(rawTarget, switchOptions = "") {
       });
       if (seq !== roomSwitchSeq || !joined || !connection.isOpen() || target === currentRoom) return;
       if (entered === null) {
-        if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+        syncLocationHash(currentRoom);
         return;
+      }
+      try {
+        const parsedInviteUrl = new URL(entered.trim(), location.origin);
+        const fragParts = parseRoomHash(parsedInviteUrl.hash);
+        if (fragParts.key) {
+          await setRoomE2eeKey(target, fragParts.key, "fragment");
+        }
+      } catch {
+        // ignore raw token without URL
       }
       invite = extractInviteToken(entered);
     }
   } else if (access) {
+    try {
+      const parsedAccessUrl = new URL(access, location.origin);
+      const fragParts = parseRoomHash(parsedAccessUrl.hash);
+      if (fragParts.key) {
+        await setRoomE2eeKey(target, fragParts.key, "fragment");
+      }
+    } catch {
+      // ignore raw credential
+    }
     const extracted = extractInviteToken(access);
     if (extracted !== access) {
       invite = extracted;
@@ -1244,13 +1656,23 @@ async function switchRoom(rawTarget, switchOptions = "") {
     lifetime: opts.lifetime || pendingLifetime
   };
   if (isExistingOpen) {
-    if (password) payload.password = password;
+    if (password) {
+      payload.password = password;
+      pendingJoinE2eePasswords.set(target, password);
+    }
     if (invite) payload.invite = invite;
-    if (access) payload.access = access;
+    if (access) {
+      payload.access = access;
+      pendingJoinE2eePasswords.set(target, access);
+    }
   } else {
     if (opts.privateRoom) {
       payload.privateRoom = true;
-      if (opts.password) payload.password = opts.password;
+      if (opts.e2ee) payload.e2ee = true;
+      if (opts.password) {
+        payload.password = opts.password;
+        pendingJoinE2eePasswords.set(target, opts.password);
+      }
     }
     if (access) payload.access = access;
   }
@@ -1493,7 +1915,16 @@ function renderMessage(data) {
       delete item.dataset.rawText;
       delete item.dataset.highlightQuery;
     }
-  } else if (created || body.classList.contains("deleted") || item.dataset.rawText !== text) {
+  } else if (data._encryptedLocked) {
+    body.className = "body";
+    body.replaceChildren();
+    const note = document.createElement("span");
+    note.className = "e2ee-locked-note";
+    note.textContent = "🔒 Encrypted message — unlock room key to read";
+    body.append(note);
+    item.dataset.rawText = "";
+    delete item.dataset.highlightQuery;
+  } else if (created || body.classList.contains("deleted") || item.dataset.rawText !== text || body.querySelector(".e2ee-locked-note")) {
     body.className = "body";
     body.replaceChildren();
     renderFormattedBody(body, text);
@@ -2385,6 +2816,10 @@ function startEdit(data) {
     addSystem("This message cannot be edited.");
     return;
   }
+  if (data._encryptedLocked) {
+    showToast("Unlock the E2EE room key before editing this message.", "error");
+    return;
+  }
   replyTo = null;
   editingId = data.id;
   textInput.value = data.text || "";
@@ -2649,6 +3084,12 @@ function showJoinScreen() {
   if (joinEyebrow) {
     joinEyebrow.textContent = `Room #${currentRoom}`;
   }
+  if (joinPasswordWrap) {
+    joinPasswordWrap.hidden = !makePrivateInput.checked;
+  }
+  if (joinE2eeWrap) {
+    joinE2eeWrap.hidden = !makePrivateInput.checked;
+  }
   if (name) {
     usernameInput.removeAttribute("required");
     nameFields.hidden = true;
@@ -2735,6 +3176,8 @@ async function refreshRoomOffer() {
   if (room.open) {
     joinSubmit.disabled = false;
     lifetimePicker.hidden = true;
+    if (joinE2eeWrap) joinE2eeWrap.hidden = true;
+    if (makeE2eeInput) makeE2eeInput.checked = false;
     roomStatus.hidden = false;
     const inviteNeedsFallback = invitePresent && !joinError.hidden;
     const showPasswordField = room.private && room.hasPassword && (!invitePresent || inviteNeedsFallback);
@@ -2762,6 +3205,10 @@ async function refreshRoomOffer() {
   } else {
     joinSubmit.disabled = invitePresent;
     lifetimePicker.hidden = invitePresent;
+    if (joinE2eeWrap) {
+      joinE2eeWrap.hidden = invitePresent || !makePrivateInput.checked;
+      if (joinE2eeWrap.hidden && makeE2eeInput) makeE2eeInput.checked = false;
+    }
     joinPasswordWrap.hidden = invitePresent || !makePrivateInput.checked;
     if (joinPasswordWrap.hidden) {
       joinPasswordInput.value = "";
@@ -3167,6 +3614,11 @@ function resetToJoinScreen(clearText = false) {
   roomTopic = "";
   roomSlowModeSeconds = 0;
   roomLocked = false;
+  roomE2ee = false;
+  pendingE2eeRoom = false;
+  pendingJoinE2eePasswords.clear();
+  rawPinsByRoom.clear();
+  activeSessionGen += 1;
   bannedUsersList = [];
   pendingBansSystemLog = false;
   pinnedMessages = [];
@@ -3189,6 +3641,9 @@ function handleRoomMembershipEnded(data) {
     : [];
   joinedRooms.delete(targetRoom);
   roomSeenSeq.delete(targetRoom);
+  roomE2eeKeys.delete(targetRoom);
+  rawPinsByRoom.delete(targetRoom);
+  pendingJoinE2eePasswords.delete(targetRoom);
   if (pendingSwitchRoom === targetRoom) {
     cancelPendingRoomSwitch();
     pendingSwitchRoom = null;
@@ -3266,6 +3721,12 @@ async function exitRoom() {
 
 makePrivateInput.addEventListener("change", () => {
   joinPasswordWrap.hidden = !makePrivateInput.checked;
+  if (joinE2eeWrap) {
+    joinE2eeWrap.hidden = !makePrivateInput.checked;
+    if (!makePrivateInput.checked && makeE2eeInput) {
+      makeE2eeInput.checked = false;
+    }
+  }
 });
 
 let activeModalCleanup = null;
@@ -3406,6 +3867,7 @@ function openDialog(options) {
     const setCreateMode = (slug) => {
       modalRoomCreate.hidden = false;
       modalRoomPasswordWrap.hidden = !modalMakePrivate.checked;
+      if (modalE2eeWrap) modalE2eeWrap.hidden = !modalMakePrivate.checked;
       modalRoomStatus.hidden = true;
       modalRoomStatus.textContent = "";
       modalConfirm.textContent = slug ? `Create #${slug}` : defaultConfirmLabel;
@@ -3430,6 +3892,7 @@ function openDialog(options) {
           if (room.open) {
             modalRoomCreate.hidden = true;
             modalRoomPasswordWrap.hidden = true;
+            if (modalE2eeWrap) modalE2eeWrap.hidden = true;
             modalRoomStatus.hidden = false;
             if (slug === currentRoom) {
               modalRoomStatus.textContent = `You are already in #${slug}.`;
@@ -3476,6 +3939,10 @@ function openDialog(options) {
       modalError.hidden = true;
       modalError.textContent = "";
       modalRoomPasswordWrap.hidden = !modalMakePrivate.checked;
+      if (modalE2eeWrap) {
+        modalE2eeWrap.hidden = !modalMakePrivate.checked;
+        if (!modalMakePrivate.checked && modalMakeE2ee) modalMakeE2ee.checked = false;
+      }
       if (modalMakePrivate.checked) {
         modalRoomPassword.focus();
       } else {
@@ -3514,6 +3981,7 @@ function openDialog(options) {
       if (hasRoomOptions) {
         const creating = !modalRoomCreate.hidden;
         const privateRoom = creating && modalMakePrivate.checked;
+        const e2ee = Boolean(privateRoom && modalMakeE2ee?.checked);
         const password = privateRoom ? modalRoomPassword.value : "";
         if (privateRoom) {
           const pwError = validateRoomPassword(password);
@@ -3528,6 +3996,7 @@ function openDialog(options) {
           room: modalInput.value.replace(/^#/, "").trim().toLowerCase(),
           lifetime: selectedModalLifetime(),
           privateRoom,
+          e2ee,
           password
         });
         return;
@@ -3611,6 +4080,32 @@ privacyToggle.addEventListener("click", async () => {
   showToast(`#${currentRoom} is now private.`, "success");
 });
 
+if (e2eeToggleButton) {
+  e2eeToggleButton.addEventListener("click", async () => {
+    if (myRole !== "owner" || !roomPrivate) return;
+    if (roomE2ee) {
+      const ok = await confirmModal({
+        title: `Disable E2EE in #${currentRoom}?`,
+        message: "New messages will be sent without end-to-end encryption.",
+        confirmLabel: "Disable E2EE",
+        danger: true
+      });
+      if (ok) {
+        send({ type: "privacy", private: true, e2ee: false });
+      }
+      return;
+    }
+    await enableOwnerE2ee();
+  });
+}
+
+if (roomE2eeBtn) {
+  roomE2eeBtn.addEventListener("click", () => openE2eeModal());
+}
+if (roomE2eeBadge) {
+  roomE2eeBadge.addEventListener("click", () => openE2eeModal());
+}
+
 changePasswordButton.addEventListener("click", async () => {
   const password = await promptModal({
     title: roomHasPassword ? "Change room password" : "Set room password",
@@ -3666,7 +4161,7 @@ scrim.addEventListener("click", closePeople);
 
 if (copyLinkBtn) {
   copyLinkBtn.addEventListener("click", async () => {
-    const url = `${location.origin}/#${currentRoom}`;
+    const url = `${location.origin}/#${formatRoomHash(currentRoom)}`;
     try {
       await navigator.clipboard.writeText(url);
       const orig = copyLinkBtn.textContent;
@@ -3710,6 +4205,7 @@ if (newRoomBtn) {
     switchRoom(result.room, {
       lifetime: result.lifetime,
       privateRoom: result.privateRoom,
+      e2ee: result.e2ee,
       password: result.password
     });
   });
@@ -3726,26 +4222,29 @@ if (roomInput) {
     if (val !== currentRoom) {
       currentRoom = val;
       makePrivateInput.checked = false;
+      if (makeE2eeInput) makeE2eeInput.checked = false;
+      if (joinE2eeWrap) joinE2eeWrap.hidden = true;
       joinPasswordInput.value = "";
-      location.hash = currentRoom;
+      syncLocationHash(currentRoom);
       refreshRoomOffer();
     }
   });
 }
 
 window.addEventListener("hashchange", () => {
-  const target = normalizeRoom(getRoomFromUrl());
+  const frag = parseRoomHash(location.hash);
+  const target = normalizeRoom(frag.room);
   if (!target) {
     if (joined) {
       showToast("Room names must be 1–30 letters, digits, dashes, or underscores.", "error");
-      location.hash = currentRoom;
+      syncLocationHash(currentRoom);
     } else {
       showJoinError("Room names must be 1–30 letters, digits, dashes, or underscores.");
     }
     return;
   }
-  if (target !== currentRoom) {
-    switchRoom(target);
+  if (target !== currentRoom || frag.key) {
+    switchRoom(target, { e2eeKey: frag.key });
   }
 });
 
@@ -3763,12 +4262,13 @@ joinForm.addEventListener("submit", (event) => {
     return;
   }
   currentRoom = enteredRoom;
-  location.hash = currentRoom;
+  syncLocationHash(currentRoom);
   if (saved && pendingUsername !== saved) {
     pendingUsername = saved;
   }
   pendingLifetime = selectedLifetime();
   pendingPrivateRoom = !lifetimePicker.hidden && makePrivateInput.checked;
+  pendingE2eeRoom = Boolean(pendingPrivateRoom && makeE2eeInput?.checked);
   pendingRoomPassword = joinPasswordWrap.hidden ? "" : joinPasswordInput.value;
   me = pendingUsername;
   joinError.hidden = true;
@@ -3810,6 +4310,7 @@ const SLASH_COMMANDS = [
   { name: "/transfer", usage: "/transfer <user>", desc: "Transfer room ownership", roles: ["owner"] },
   { name: "/private", usage: "/private [password]", desc: "Make room private", roles: ["owner"] },
   { name: "/public", usage: "/public", desc: "Make room public", roles: ["owner"] },
+  { name: "/e2ee", usage: "/e2ee [on|off|key [k]|pass <p>]", desc: "Manage end-to-end encryption", roles: ["owner", "moderator", "member"] },
   { name: "/topic", usage: "/topic [text|clear]", desc: "View or set room topic", roles: ["owner", "moderator", "member"] },
   { name: "/pin", usage: "/pin <#num|id>", desc: "Pin a public message", roles: ["owner", "moderator"] },
   { name: "/unpin", usage: "/unpin <#num|id>", desc: "Unpin a message", roles: ["owner", "moderator"] },
@@ -3996,7 +4497,9 @@ async function runSlashCommand(raw) {
         showToast(`Messages can be at most ${MAX_TEXT} characters.`, "error");
         return false;
       }
-      const payload = { type: "pm", to: target, text: body };
+      const cipherText = roomE2ee ? await prepareOutgoingPayloadText(body, "pm", target) : body;
+      if (cipherText === null) return false;
+      const payload = { type: "pm", to: target, text: cipherText };
       if (replyTo) payload.replyTo = replyTo.id;
       send(payload);
       return true;
@@ -4030,9 +4533,13 @@ async function runSlashCommand(raw) {
           showToast("Could not determine the recipient for this whisper.", "error");
           return false;
         }
-        send({ type: "pm", to: recipient, text: body, replyTo: target.id });
+        const cipherText = roomE2ee ? await prepareOutgoingPayloadText(body, "pm", recipient) : body;
+        if (cipherText === null) return false;
+        send({ type: "pm", to: recipient, text: cipherText, replyTo: target.id });
       } else {
-        send({ type: "chat", text: body, replyTo: target.id });
+        const cipherText = roomE2ee ? await prepareOutgoingPayloadText(body, "chat", "") : body;
+        if (cipherText === null) return false;
+        send({ type: "chat", text: cipherText, replyTo: target.id });
       }
       return true;
     }
@@ -4061,7 +4568,11 @@ async function runSlashCommand(raw) {
         showToast(`Messages can be at most ${MAX_TEXT} characters.`, "error");
         return false;
       }
-      send({ type: "edit", id: target.id, text: body });
+      const editKind = messageKind(target.data);
+      const editTo = editKind === "pm" ? (target.data.to || "") : "";
+      const cipherText = roomE2ee ? await prepareOutgoingPayloadText(body, editKind, editTo) : body;
+      if (cipherText === null) return false;
+      send({ type: "edit", id: target.id, text: cipherText });
       return true;
     }
     case "/delete": {
@@ -4304,6 +4815,80 @@ async function runSlashCommand(raw) {
     case "/public":
       send({ type: "privacy", private: false });
       return true;
+    case "/e2ee": {
+      const arg = rest.trim();
+      if (!arg) {
+        openE2eeModal();
+        return true;
+      }
+      const lower = arg.toLowerCase();
+      if (lower === "status") {
+        const hasKey = Boolean(roomE2eeKeys.get(currentRoom)?.cryptoKey || roomE2eeKeys.get(currentRoom)?.keyBytes);
+        addSystem(`E2EE in #${currentRoom}: ${roomE2ee ? "enabled" : "off"} (${hasKey ? "key loaded" : "no key loaded"}).`);
+        return true;
+      }
+      if (lower === "on") {
+        if (myRole !== "owner") {
+          showToast("Only the room owner can enable or disable E2EE.", "error");
+          return false;
+        }
+        if (!roomPrivate) {
+          showToast("Make this room private first (/private), then enable E2EE.", "error");
+          return false;
+        }
+        await enableOwnerE2ee();
+        return true;
+      }
+      if (lower === "off") {
+        if (myRole !== "owner") {
+          showToast("Only the room owner can enable or disable E2EE.", "error");
+          return false;
+        }
+        send({ type: "privacy", private: roomPrivate, e2ee: false });
+        return true;
+      }
+      if (lower === "key") {
+        const entry = roomE2eeKeys.get(currentRoom);
+        if (!entry?.keyB64) {
+          addSystem(`No E2EE key loaded for #${currentRoom}. Set one with /e2ee key <base64url> or /e2ee pass <passphrase>.`);
+        } else {
+          addSystem(`E2EE fragment for #${currentRoom}: #${formatRoomHash(currentRoom, entry.keyB64)}`);
+        }
+        return true;
+      }
+      if (lower.startsWith("key ")) {
+        const keyStr = arg.slice(4).trim();
+        if (!keyStr) {
+          showToast("Usage: /e2ee key <base64url-key>", "error");
+          return false;
+        }
+        try {
+          await setRoomE2eeKey(currentRoom, keyStr, "manual");
+          if (roomE2ee) syncLocationHash(currentRoom);
+          const count = await reDecryptActiveRoom();
+          syncRoomModeUi();
+          showToast(count > 0 ? `Room key set (${count} messages decrypted).` : "E2EE room key updated.", "success");
+          return true;
+        } catch {
+          showToast("Invalid 256-bit base64url room key.", "error");
+          return false;
+        }
+      }
+      if (lower.startsWith("pass ")) {
+        const pass = arg.slice(5).trim();
+        if (!pass) {
+          showToast("Usage: /e2ee pass <passphrase>", "error");
+          return false;
+        }
+        await deriveAndStoreE2eeKey(currentRoom, pass, "password");
+        const count = await reDecryptActiveRoom();
+        syncRoomModeUi();
+        showToast(count > 0 ? `Derived room key (${count} messages decrypted).` : "E2EE room key derived via PBKDF2.", "success");
+        return true;
+      }
+      showToast("Usage: /e2ee [on|off|key [base64url]|pass <passphrase>|status]", "error");
+      return false;
+    }
     case "/topic": {
       if (!rest) {
         if (myRole === "owner" || myRole === "moderator") {
@@ -4499,8 +5084,110 @@ function stagePendingSnippet(rawText, name = "pasted-snippet.txt") {
   return true;
 }
 
+async function prepareOutgoingPayloadText(plaintext, kind, to = "") {
+  if (!roomE2ee) return plaintext;
+  if (!isE2eeSupported()) {
+    showToast("End-to-end encryption requires HTTPS or localhost (WebCrypto unavailable).", "error");
+    return null;
+  }
+  const existing = roomE2eeKeys.get(currentRoom);
+  if (!existing) {
+    showToast("Set or unlock the E2EE room key before sending messages.", "error");
+    openE2eeModal();
+    return null;
+  }
+  try {
+    if (!existing.cryptoKey && existing.keyBytes) {
+      roomE2eeKeys.set(currentRoom, await importRawE2eeKey(existing.keyBytes, existing.source));
+    }
+    return await encryptE2eeText(currentRoom, kind, me, to, plaintext);
+  } catch {
+    showToast("Could not encrypt message.", "error");
+    return null;
+  }
+}
+
+async function reDecryptActiveRoom() {
+  const gen = activeSessionGen;
+  const targetRoom = currentRoom;
+  let unlockedCount = 0;
+  await enqueueE2eeTask(async () => {
+    if (gen !== activeSessionGen || currentRoom !== targetRoom) return;
+    const rawPins = rawPinsByRoom.get(targetRoom);
+    if (Array.isArray(rawPins)) {
+      const decPins = [];
+      for (const pin of rawPins) {
+        decPins.push(await decryptMessagePayload(pin, targetRoom));
+      }
+      if (gen === activeSessionGen && currentRoom === targetRoom) {
+        pinnedMessages = decPins;
+        renderPins();
+      }
+    }
+    const items = [...messages.children].filter((el) => el.classList?.contains("msg") && el._msgData?._rawServerMsg);
+    for (const item of items) {
+      const raw = item._msgData._rawServerMsg;
+      const dec = await decryptMessagePayload(raw, targetRoom);
+      if (gen !== activeSessionGen || currentRoom !== targetRoom) return;
+      if (item._msgData._encryptedLocked && !dec._encryptedLocked) {
+        unlockedCount += 1;
+      }
+      renderMessage(dec);
+    }
+    refreshSearchSummary();
+    updateEmptyRoomCard();
+  });
+  return unlockedCount;
+}
+
+async function enableOwnerE2ee() {
+  if (!isE2eeSupported()) {
+    showToast("End-to-end encryption requires HTTPS or localhost (WebCrypto unavailable).", "error");
+    return;
+  }
+  const entry = await ensureRandomE2eeKey(currentRoom, "generated");
+  if (!entry) return;
+  syncLocationHash(currentRoom);
+  send({ type: "privacy", private: true, e2ee: true });
+  showToast("End-to-end encryption enabled for new messages.", "success");
+}
+
+async function openE2eeModal() {
+  const entry = roomE2eeKeys.get(currentRoom);
+  const entered = await promptModal({
+    title: roomE2ee ? `E2EE key for #${currentRoom}` : `Unlock E2EE in #${currentRoom}`,
+    message: entry?.keyB64
+      ? `Key active. Copy the #room&key fragment link, or paste a new 256-bit key or passphrase. Link fragment: #${formatRoomHash(currentRoom, entry.keyB64)}`
+      : "Paste the room's base64url #key=... or passphrase (derived locally with PBKDF2-SHA256) to decrypt and send messages.",
+    label: "Key or passphrase",
+    type: "password",
+    value: entry?.keyB64 || "",
+    placeholder: "Paste #key or enter passphrase",
+    confirmLabel: "Apply key"
+  });
+  if (entered === null || !entered.trim()) return;
+  const val = entered.trim();
+  const frag = val.includes("#") ? parseRoomHash(val.slice(val.indexOf("#"))).key : "";
+  const candidate = frag || val;
+  try {
+    await setRoomE2eeKey(currentRoom, candidate, "manual");
+  } catch {
+    await deriveAndStoreE2eeKey(currentRoom, val, "password");
+  }
+  if (roomE2ee) syncLocationHash(currentRoom);
+  const count = await reDecryptActiveRoom();
+  syncRoomModeUi();
+  showToast(count > 0 ? `Unlocked (${count} messages decrypted).` : "E2EE room key applied.", "success");
+}
+
 async function uploadAttachmentPayload({ kind, name, mime, language, body, sizeBytes, caption }) {
   if (!connection.isOpen() || !joined) return false;
+  const target = replyTo && replyTo.kind === "pm" ? (replyTo.peer || whisperTo) : whisperTo;
+  let effectiveCaption = caption;
+  if (effectiveCaption) {
+    effectiveCaption = await prepareOutgoingPayloadText(effectiveCaption, target ? "pm" : "chat", target || "");
+    if (effectiveCaption === null) return false;
+  }
   const headers = attachmentHeaders({
     "Content-Type": mime || "application/octet-stream",
     "X-Wisp-Kind": encodeURIComponent(kind || "file"),
@@ -4508,8 +5195,7 @@ async function uploadAttachmentPayload({ kind, name, mime, language, body, sizeB
     "X-Wisp-Mime": encodeURIComponent(mime || "application/octet-stream")
   });
   if (language) headers["X-Wisp-Language"] = encodeURIComponent(language);
-  if (caption) headers["X-Wisp-Caption"] = encodeURIComponent(caption);
-  const target = replyTo && replyTo.kind === "pm" ? (replyTo.peer || whisperTo) : whisperTo;
+  if (effectiveCaption) headers["X-Wisp-Caption"] = encodeURIComponent(effectiveCaption);
   if (target) headers["X-Wisp-To"] = encodeURIComponent(target);
 
   try {
@@ -4640,20 +5326,31 @@ composer.addEventListener("submit", async (event) => {
     return;
   }
   if (editingId) {
-    send({ type: "edit", id: editingId, text });
+    const existingItem = messages.querySelector(`[data-id="${CSS.escape(editingId)}"]`);
+    const editKind = existingItem?._msgData ? messageKind(existingItem._msgData) : "chat";
+    const editTo = editKind === "pm" ? (existingItem?._msgData?.to || "") : "";
+    const cipherText = roomE2ee ? await prepareOutgoingPayloadText(text, editKind, editTo) : text;
+    if (cipherText === null) return;
+    send({ type: "edit", id: editingId, text: cipherText });
   } else if (replyTo && replyTo.kind === "pm") {
     const target = replyTo.peer || whisperTo;
     if (!target) {
       showToast("Replies to private messages must stay in that conversation.", "error");
       return;
     }
-    send({ type: "pm", to: target, text, replyTo: replyTo.id });
+    const cipherText = roomE2ee ? await prepareOutgoingPayloadText(text, "pm", target) : text;
+    if (cipherText === null) return;
+    send({ type: "pm", to: target, text: cipherText, replyTo: replyTo.id });
   } else if (whisperTo) {
-    const payload = { type: "pm", to: whisperTo, text };
+    const cipherText = roomE2ee ? await prepareOutgoingPayloadText(text, "pm", whisperTo) : text;
+    if (cipherText === null) return;
+    const payload = { type: "pm", to: whisperTo, text: cipherText };
     if (replyTo) payload.replyTo = replyTo.id;
     send(payload);
   } else {
-    const payload = { type: "chat", text };
+    const cipherText = roomE2ee ? await prepareOutgoingPayloadText(text, "chat", "") : text;
+    if (cipherText === null) return;
+    const payload = { type: "chat", text: cipherText };
     if (replyTo) payload.replyTo = replyTo.id;
     send(payload);
   }
@@ -5570,9 +6267,17 @@ if (savedName) {
 }
 
 async function boot() {
-  const parsedRoom = normalizeRoom(getRoomFromUrl());
+  const frag = parseRoomHash(location.hash);
+  const parsedRoom = normalizeRoom(frag.room);
   currentRoom = parsedRoom || "general";
-  location.hash = currentRoom;
+  if (frag.key) {
+    try {
+      await setRoomE2eeKey(currentRoom, frag.key, "fragment");
+    } catch {
+      // ignore invalid fragment key on initial load
+    }
+  }
+  syncLocationHash(currentRoom);
   if (roomInput) roomInput.value = currentRoom;
   if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;
   document.title = `#${currentRoom} — Wisp`;

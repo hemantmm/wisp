@@ -1049,6 +1049,40 @@ aside {
   color: var(--accent-2);
 }
 
+.room-mode-badge.e2ee {
+  background: color-mix(in srgb, var(--online) 14%, var(--bg));
+  border: 1px solid color-mix(in srgb, var(--online) 45%, var(--line));
+  color: var(--online);
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.room-mode-badge.e2ee.locked {
+  background: color-mix(in srgb, var(--mention-accent) 16%, var(--bg));
+  border-color: color-mix(in srgb, var(--mention-accent) 50%, var(--line));
+  color: var(--mention-accent);
+}
+
+.room-mode-badge.e2ee:focus-visible {
+  outline: 2px solid var(--accent-2);
+  outline-offset: 2px;
+}
+
+.join-e2ee-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+  margin: 0.35rem 0 0.25rem;
+  cursor: pointer;
+}
+
+.e2ee-locked-note {
+  color: var(--muted);
+  font-style: italic;
+}
+
 .avatar {
   width: 1.85rem;
   height: 1.85rem;
