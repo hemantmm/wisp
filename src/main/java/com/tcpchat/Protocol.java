@@ -32,7 +32,8 @@ public final class Protocol {
             Integer seconds,
             String question,
             List<String> options,
-            Integer option) {}
+            Integer option,
+            Boolean leavePrevious) {}
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     record JoinRequest(
@@ -84,6 +85,8 @@ public final class Protocol {
     record SeenRequest(String type, List<String> ids) {}
 
     record SimpleRequest(String type) {}
+
+    record SimpleRoomRequest(String type, String room) {}
 
     record SlowModeRequest(String type, int seconds) {}
 
@@ -264,9 +267,18 @@ public final class Protocol {
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record UsersPayload(
             String type,
+            String room,
             List<String> users,
             Map<String, String> roles,
-            List<String> mutedUsers) {}
+            List<String> mutedUsers) {
+        public UsersPayload(
+                String type,
+                List<String> users,
+                Map<String, String> roles,
+                List<String> mutedUsers) {
+            this(type, null, users, roles, mutedUsers);
+        }
+    }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -361,6 +373,10 @@ public final class Protocol {
     record NoticePayload(String type, String room, String text) {
         static NoticePayload system(String text) {
             return new NoticePayload("system", null, text);
+        }
+
+        static NoticePayload system(String room, String text) {
+            return new NoticePayload("system", room, text);
         }
 
         static NoticePayload error(String text) {

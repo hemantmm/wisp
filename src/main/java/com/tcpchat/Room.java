@@ -283,7 +283,7 @@ public final class Room {
                 }
             }
         }
-        return new Protocol.UsersPayload("users", base.users(), roles, muted);
+        return new Protocol.UsersPayload("users", name, base.users(), roles, muted);
     }
 
     Object lock() {
@@ -816,9 +816,9 @@ public final class Room {
             registry.clear();
             return;
         }
-        registry.broadcast(WebChatServer.system(username + " left #" + name));
+        registry.broadcast(WebChatServer.system(name, username + " left #" + name));
         if (newOwner != null) {
-            registry.broadcast(WebChatServer.system(newOwner + " is now the room owner."));
+            registry.broadcast(WebChatServer.system(name, newOwner + " is now the room owner."));
         }
         registry.broadcast(usersPayload());
     }

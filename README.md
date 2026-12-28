@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/043593fe-f134-4a96-a733-5575784bb8b8
 
 - **Real-time messaging:** Instant WebSocket communication with typing indicators, read receipts, and link previews.
 - **In-room search, filters & transcript export:** Search messages locally (`Ctrl/Cmd+K` in the browser or `/search`), filter by whispers, mentions, or links, and export transcripts as Markdown or JSON.
-- **Multi-room chat & URL routing:** Independent channels with separate history and presence, accessible via `/#room` or `/r/room`.
+- **Multi-room chat & simultaneous membership:** Join multiple channels over a single session (preserving owner/moderator roles across rooms), switch focus via sidebar or `/join`, receive real-time background `@mention` and whisper alerts, and route directly via `/#room` or `/r/room`.
 - **Browser + CLI clients:** Full feature parity across modern web browsers and the Java terminal client.
 - **Private conversations:** Direct whispers (`pm`), quoted reply snapshots, message editing, and live emoji reactions.
 - **Room privacy:** Create invite-only rooms with optional passwords and revocable invite links.
@@ -70,15 +70,16 @@ java -cp target/tcpchat-1.0.0.jar com.tcpchat.ChatClient localhost 8080 engineer
 
 #### CLI Commands
 
-- `/join <room>` — switch to or create another channel
+- `/join <room>` — join another channel simultaneously or focus a room you have already joined
 - `/join <room> <invite-or-password>` — join a private room using its invite or password
+- `/leave [room]` — leave the current or named room while staying connected to other joined rooms
 - `/access <invite-or-password>` — retry a private-room join after entering your username
 - `/private [password]` / `/public` — make the current room private or public (owner only; passwords must be 8–128 characters)
 - `/topic [text|clear]` — view, set, or clear the room topic (owner and moderators may edit)
 - `/pin <id>` / `/unpin <id>` / `/pins` — pin, unpin (up to 5 per room, owner/moderators), or view pinned messages
 - `/invite` — create an invite link for a private room (owner only)
 - `/invites` / `/revokeinvite <token>` — list or revoke invite links (owner only)
-- `/room` — view current room
+- `/room` — view current room and all joined channels
 - `/rooms` — list active public rooms
 - `/msg <user> <text>` — send a private whisper
 - `/whisper <user|off>` — toggle sticky whisper mode in the CLI (auto-pauses if the recipient leaves)

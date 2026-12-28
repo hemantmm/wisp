@@ -936,6 +936,87 @@ class WebChatServerTest {
         }
     }
 
+    @Test
+    void simultaneousMultiRoomMembershipPreservesRolesRoutesCrossRoomAlertsAndIsolatesLeave() throws Exception {
+        AtomicLong now = new AtomicLong(1_000L);
+        WebChatServer server = new WebChatServer(new MessageGuard(now::get), new LinkPreviews());
+        try {
+            FakeEndpoint alice = new FakeEndpoint("alice");
+            FakeEndpoint bob = new FakeEndpoint("bob");
+            FakeEndpoint carol = new FakeEndpoint("carol");
+
+            // Alice opens #room-a as owner; Bob joins #room-a
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"room-a\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"lifetime\":\"1h\"}");
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"room-a\",\"username\":\"bob\",\"token\":\"token-bob-123456\"}");
+
+            // Carol opens #room-b; Alice joins #room-b on the SAME socket without losing #room-a!
+            server.handleMessage(carol.ctx,
+                    "{\"type\":\"join\",\"room\":\"room-b\",\"username\":\"carol\",\"token\":\"token-carol-1234\",\"lifetime\":\"1h\"}");
+            alice.sent.clear();
+            bob.sent.clear();
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"room-b\",\"username\":\"alice\",\"token\":\"token-alice-1234\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"welcome\"") && s.contains("\"room\":\"room-b\"")));
+            assertFalse(bob.sent.stream().anyMatch(s -> s.contains("alice left #room-a")));
+
+            // Active room is now #room-b -> default chat goes to #room-b only
+            alice.sent.clear();
+            bob.sent.clear();
+            carol.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"chat\",\"text\":\"Hello B\"}");
+            assertTrue(carol.sent.stream().anyMatch(s -> s.contains("\"room\":\"room-b\"") && s.contains("Hello B")));
+            assertFalse(bob.sent.stream().anyMatch(s -> s.contains("Hello B")));
+
+            // Cross-channel @mention and whisper in #room-a reach Alice's socket immediately while viewing #room-b
+            alice.sent.clear();
+            server.handleMessage(bob.ctx, "{\"type\":\"chat\",\"text\":\"@alice look in room A\"}");
+            server.handleMessage(bob.ctx, "{\"type\":\"pm\",\"to\":\"alice\",\"text\":\"secret in A\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"room\":\"room-a\"") && s.contains("@alice look in room A")));
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"room\":\"room-a\"") && s.contains("secret in A")));
+
+            // Explicit room field targets #room-a without changing active focus (#room-b)
+            bob.sent.clear();
+            carol.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"chat\",\"room\":\"room-a\",\"text\":\"Direct to A\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"room\":\"room-a\"") && s.contains("Direct to A")));
+            assertFalse(carol.sent.stream().anyMatch(s -> s.contains("Direct to A")));
+
+            // Switching focus back to #room-a returns welcome with preserved owner role
+            alice.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"focus\",\"room\":\"room-a\"}");
+            String focusWelcome = alice.sent.stream()
+                    .filter(s -> s.contains("\"type\":\"welcome\"") && s.contains("\"room\":\"room-a\""))
+                    .findFirst().orElseThrow();
+            assertTrue(focusWelcome.contains("\"role\":\"owner\""));
+            assertTrue(focusWelcome.contains("\"reconnected\":true"));
+
+            // Getting kicked from #room-b does NOT kick Alice from #room-a
+            now.addAndGet(5_001L);
+            alice.sent.clear();
+            server.handleMessage(carol.ctx, "{\"type\":\"kick\",\"to\":\"alice\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"kicked\"") && s.contains("\"room\":\"room-b\"")));
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"chat\",\"text\":\"Still owner in A\"}");
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("Still owner in A")));
+
+            // Leaving #room-a explicitly frees alice in #room-a cleanly
+            alice.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"join\",\"room\":\"room-c\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"lifetime\":\"1h\"}");
+            alice.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"leave\",\"room\":\"room-a\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("\"type\":\"left\"") && s.contains("\"room\":\"room-a\"")));
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("alice left #room-a")));
+            server.handleMessage(carol.ctx, "{\"type\":\"chat\",\"room\":\"room-c\",\"text\":\"hi\"}"); // carol not in C
+            bob.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"chat\",\"room\":\"room-c\",\"text\":\"Still in C\"}");
+            assertTrue(alice.sent.stream().anyMatch(s -> s.contains("Still in C")));
+        } finally {
+            server.stop();
+        }
+    }
+
     private static void awaitWelcome(FakeEndpoint endpoint) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 3_000L;
         while (System.currentTimeMillis() < deadline) {

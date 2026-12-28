@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class WebChatServer {
     public static final int DEFAULT_PORT = 8080;
+    static final int MAX_ROOMS_PER_SOCKET = 20;
 
     private final ScheduledExecutorService departures = Executors.newScheduledThreadPool(2, task -> {
         Thread thread = new Thread(task, "departures");
@@ -68,7 +69,7 @@ public final class WebChatServer {
     private final TrustedProxy trustedProxy;
     private final OriginPolicy originPolicy;
     private final ObjectMapper mapper = new ObjectMapper();
-    private final ConcurrentHashMap<WsContext, Session> sessions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<WsContext, SocketState> sockets = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<WsContext, ClientSender> senders = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<WsContext, String> replacedContexts = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Room> pendingRoomSeq = new ConcurrentHashMap<>();
@@ -214,8 +215,9 @@ public final class WebChatServer {
             send(ctx, error("Message is too large."));
             return;
         }
-        Session session = sessions.get(ctx);
-        Object controlKey = session != null ? Username.key(session.username()) : ctx;
+        SocketState state = sockets.get(ctx);
+        Session controlSession = resolveControlSession(state, null);
+        Object controlKey = controlSession != null ? Username.key(controlSession.username()) : ctx;
         if (guard.controlTooFast(controlKey)) {
             send(ctx, error("You're sending too fast. Wait a moment."));
             return;
@@ -239,7 +241,7 @@ public final class WebChatServer {
             return;
         }
 
-        if (session == null) {
+        if (state == null || state.rooms.isEmpty()) {
             if ("join".equals(type)) {
                 dispatchJoin(ctx, incoming, true);
             } else {
@@ -255,6 +257,21 @@ public final class WebChatServer {
 
         if ("join".equals(type)) {
             dispatchJoin(ctx, incoming, false);
+            return;
+        }
+
+        if ("focus".equals(type)) {
+            focusRoom(ctx, state, nonNull(incoming.room()));
+            return;
+        }
+
+        if ("leave".equals(type)) {
+            departNow(ctx, incoming.room());
+            return;
+        }
+
+        Session session = resolveTargetSession(ctx, state, incoming.room());
+        if (session == null) {
             return;
         }
 
@@ -331,9 +348,81 @@ public final class WebChatServer {
                 if (withinRateLimit(ctx, Username.key(username))) unpinMessage(ctx, room, username, nonNull(incoming.id()));
             }
             case "users" -> send(ctx, room.usersPayload());
-            case "leave" -> departNow(ctx);
             default -> send(ctx, error("Unknown message type."));
         }
+    }
+
+    private static Session resolveControlSession(SocketState state, String rawRoom) {
+        if (state == null || state.rooms.isEmpty()) {
+            return null;
+        }
+        if (rawRoom != null && !rawRoom.isBlank()) {
+            String norm = Room.normalize(rawRoom);
+            if (norm != null) {
+                Session specific = state.rooms.get(norm);
+                if (specific != null) {
+                    return specific;
+                }
+            }
+        }
+        String active = state.activeRoom;
+        Session s = active != null ? state.rooms.get(active) : null;
+        if (s != null) {
+            return s;
+        }
+        return state.rooms.values().stream().findFirst().orElse(null);
+    }
+
+    private Session resolveTargetSession(WsContext ctx, SocketState state, String rawRoom) {
+        if (rawRoom != null && !rawRoom.isBlank()) {
+            String normalized = Room.normalize(rawRoom);
+            if (normalized == null) {
+                send(ctx, error("Room names must be 1–30 letters, digits, dashes, or underscores."));
+                return null;
+            }
+            Session targeted = state.rooms.get(normalized);
+            if (targeted == null) {
+                send(ctx, error("You are not in #" + normalized + "."));
+                return null;
+            }
+            return targeted;
+        }
+        Session active = resolveControlSession(state, null);
+        if (active == null) {
+            send(ctx, error("Join with a username first."));
+        }
+        return active;
+    }
+
+    private void focusRoom(WsContext ctx, SocketState state, String rawRoom) {
+        String normalized = Room.normalize(rawRoom);
+        if (normalized == null) {
+            send(ctx, error("Room names must be 1–30 letters, digits, dashes, or underscores."));
+            return;
+        }
+        Session session = state.rooms.get(normalized);
+        if (session == null) {
+            send(ctx, error("You are not in #" + normalized + "."));
+            return;
+        }
+        Room room = session.room();
+        if (!room.isOpen() || room.isClosed()) {
+            state.removeRoom(normalized);
+            send(ctx, new Protocol.NoticePayload("ended", normalized, "This room has ended."));
+            return;
+        }
+        state.activeRoom = room.name();
+        String name = session.username();
+        send(ctx, Protocol.WelcomePayload.of(
+                room.name(),
+                name,
+                true,
+                room.history().forUser(session.participantId(), name),
+                room.history().pins(),
+                room.roomFields(),
+                room.usersPayload(),
+                room.roleOf(name),
+                room.canViewBans(name) ? room.bannedUsers() : null));
     }
 
     private boolean withinRateLimit(WsContext ctx, Object key) {
@@ -358,19 +447,20 @@ public final class WebChatServer {
         String lifetime = nonNull(incoming.lifetime());
         boolean privateRoom = Boolean.TRUE.equals(incoming.privateRoom());
         boolean resumeOnly = Boolean.TRUE.equals(incoming.resume());
+        boolean leavePrevious = Boolean.TRUE.equals(incoming.leavePrevious());
         String password = nonNull(incoming.password());
         String invite = nonNull(incoming.invite());
         String access = nonNull(incoming.access());
         if (hasText(password) || hasText(access)) {
             submitAuthTask(ctx, () -> join(ctx, rawRoom, username, token, lifetime,
-                    privateRoom, resumeOnly, password, invite, access));
+                    privateRoom, resumeOnly, leavePrevious, password, invite, access));
             return;
         }
         if (pendingAuth.contains(ctx)) {
             send(ctx, error("Authentication already in progress."));
             return;
         }
-        join(ctx, rawRoom, username, token, lifetime, privateRoom, resumeOnly, password, invite, access);
+        join(ctx, rawRoom, username, token, lifetime, privateRoom, resumeOnly, leavePrevious, password, invite, access);
     }
 
     private void submitAuthTask(WsContext ctx, Runnable task) {
@@ -395,7 +485,8 @@ public final class WebChatServer {
     }
 
     private void join(WsContext ctx, String rawRoom, String name, String token, String requestedLifetime,
-                      boolean privateRoom, boolean resumeOnly, String password, String invite, String access) {
+                      boolean privateRoom, boolean resumeOnly, boolean leavePrevious,
+                      String password, String invite, String access) {
         String username = name == null ? "" : name.trim();
         if (!Username.isValid(username)) {
             send(ctx, error("Use 1–20 letters, digits, or underscores."));
@@ -526,7 +617,7 @@ public final class WebChatServer {
                     return;
                 }
                 outcome = joinRoomLocked(ctx, targetRoom, username, token, clientIp, requestedLifetime, privateRoom,
-                        effectivePassword, effectiveInvite, passwordVerified, precomputed, authKey);
+                        leavePrevious, effectivePassword, effectiveInvite, passwordVerified, precomputed, authKey);
                 if (outcome == null) {
                     roomManager.removeIfUnopened(targetRoom);
                     return;
@@ -538,8 +629,8 @@ public final class WebChatServer {
     }
 
     private JoinOutcome joinRoomLocked(WsContext ctx, Room targetRoom, String username, String token,
-                                       String clientIp, String requestedLifetime, boolean privateRoom, String password,
-                                       String invite, boolean passwordVerified,
+                                       String clientIp, String requestedLifetime, boolean privateRoom,
+                                       boolean leavePrevious, String password, String invite, boolean passwordVerified,
                                        Room.PasswordCredentials precomputed, String authKey) {
         if (targetRoom.isOpen() && targetRoom.isBanned(username, token, clientIp)) {
             send(ctx, error("You are banned from #" + targetRoom.name() + "."));
@@ -558,6 +649,14 @@ public final class WebChatServer {
         if (!targetRoom.isOpen() && privateRoom && password != null && !password.isEmpty()
                 && (password.length() < 8 || password.length() > 128)) {
             send(ctx, error("Room passwords must be 8–128 characters."));
+            return null;
+        }
+
+        SocketState existingState = sockets.get(ctx);
+        if (!leavePrevious && existingState != null
+                && !existingState.rooms.containsKey(targetRoom.name())
+                && existingState.rooms.size() >= MAX_ROOMS_PER_SOCKET) {
+            send(ctx, error("You can be in at most " + MAX_ROOMS_PER_SOCKET + " rooms at once."));
             return null;
         }
 
@@ -586,31 +685,53 @@ public final class WebChatServer {
         targetRoom.claimOwnerIfVacant(displayName);
         targetRoom.recordClientIp(displayName, clientIp);
 
-        Session existingSession = sessions.get(ctx);
-        Session departedOtherRoomSession = null;
-        if (existingSession != null) {
-            if (existingSession.room() == targetRoom) {
-                if (!Username.same(existingSession.username(), displayName)) {
-                    targetRoom.leaveNow(existingSession.username(), existingSession.connection());
-                }
-            } else {
-                departedOtherRoomSession = existingSession;
+        SocketState state = sockets.computeIfAbsent(ctx, ignored -> new SocketState());
+        List<Session> departedOtherRoomSessions = new ArrayList<>();
+        synchronized (state) {
+            Session existingInSameRoom = state.rooms.get(targetRoom.name());
+            if (existingInSameRoom != null && !Username.same(existingInSameRoom.username(), displayName)) {
+                targetRoom.leaveNow(existingInSameRoom.username(), existingInSameRoom.connection());
             }
+            if (leavePrevious) {
+                for (Map.Entry<String, Session> entry : List.copyOf(state.rooms.entrySet())) {
+                    if (!entry.getKey().equals(targetRoom.name())) {
+                        state.rooms.remove(entry.getKey(), entry.getValue());
+                        departedOtherRoomSessions.add(entry.getValue());
+                    }
+                }
+            }
+            state.rooms.put(targetRoom.name(), new Session(targetRoom, displayName, participantId, connection));
+            state.activeRoom = targetRoom.name();
         }
 
-        List<WsContext> replaced = new ArrayList<>();
-        sessions.entrySet().removeIf(entry -> {
-            boolean sameUser = entry.getValue().room() == targetRoom
-                    && Username.same(entry.getValue().username(), displayName)
-                    && entry.getKey() != ctx;
-            if (sameUser) {
-                replacedContexts.put(entry.getKey(), targetRoom.name());
-                replaced.add(entry.getKey());
+        List<WsContext> replacedClose = new ArrayList<>();
+        List<WsContext> replacedKeepOpen = new ArrayList<>();
+        for (Map.Entry<WsContext, SocketState> entry : sockets.entrySet()) {
+            WsContext otherCtx = entry.getKey();
+            SocketState otherState = entry.getValue();
+            if (otherState == state || otherCtx.equals(ctx)) {
+                continue;
             }
-            return sameUser;
-        });
-
-        sessions.put(ctx, new Session(targetRoom, displayName, participantId, connection));
+            boolean shouldClose = false;
+            boolean wasReplaced = false;
+            synchronized (otherState) {
+                Session otherSession = otherState.rooms.get(targetRoom.name());
+                if (otherSession != null && Username.same(otherSession.username(), displayName)) {
+                    otherState.removeRoom(targetRoom.name());
+                    wasReplaced = true;
+                    shouldClose = otherState.rooms.isEmpty();
+                }
+            }
+            if (wasReplaced) {
+                if (shouldClose) {
+                    sockets.remove(otherCtx, otherState);
+                    replacedContexts.put(otherCtx, targetRoom.name());
+                    replacedClose.add(otherCtx);
+                } else {
+                    replacedKeepOpen.add(otherCtx);
+                }
+            }
+        }
 
         Protocol.UsersPayload usersPayload = targetRoom.usersPayload();
         Protocol.WelcomePayload welcome = Protocol.WelcomePayload.of(
@@ -629,25 +750,29 @@ public final class WebChatServer {
                 displayName,
                 reconnect,
                 targetRoom.isPrivate(),
-                departedOtherRoomSession,
-                replaced,
+                departedOtherRoomSessions,
+                replacedClose,
+                replacedKeepOpen,
                 welcome,
                 usersPayload);
     }
 
     private void finishJoin(WsContext ctx, JoinOutcome outcome) {
         boolean leftPublicRoom = false;
-        if (outcome.departedOtherRoomSession() != null) {
-            Session prior = outcome.departedOtherRoomSession();
-            leftPublicRoom = !prior.room().isPrivate();
+        for (Session prior : outcome.departedOtherRoomSessions()) {
+            leftPublicRoom |= !prior.room().isPrivate();
             prior.room().leaveNow(prior.username(), prior.connection());
         }
-        for (WsContext oldCtx : outcome.replaced()) {
+        for (WsContext oldCtx : outcome.replacedClose()) {
             sendAndClose(oldCtx, replacedPayload(outcome.room().name()), 1000, "Moved to another tab");
+        }
+        for (WsContext oldCtx : outcome.replacedKeepOpen()) {
+            send(oldCtx, replacedPayload(outcome.room().name()));
         }
         send(ctx, outcome.welcome());
         if (!outcome.reconnected()) {
-            outcome.room().registry().broadcast(system(outcome.displayName() + " joined #" + outcome.room().name()));
+            outcome.room().registry().broadcast(
+                    system(outcome.room().name(), outcome.displayName() + " joined #" + outcome.room().name()));
         }
         outcome.room().registry().broadcast(outcome.usersPayload());
         if (!outcome.privateRoom() || leftPublicRoom) {
@@ -894,14 +1019,22 @@ public final class WebChatServer {
         if (target == null) {
             return;
         }
-        Map.Entry<WsContext, Session> targetSession;
+        WsContext targetCtx = null;
+        SocketState targetState = null;
+        boolean emptyAfterRemoval = false;
         synchronized (room.lock()) {
-            targetSession = sessions.entrySet().stream()
-                    .filter(entry -> entry.getValue().room() == room
-                            && Username.same(entry.getValue().username(), target))
-                    .findFirst().orElse(null);
+            Session targetSession = null;
+            for (Map.Entry<WsContext, SocketState> entry : sockets.entrySet()) {
+                Session candidate = entry.getValue().rooms.get(room.name());
+                if (candidate != null && Username.same(candidate.username(), target)) {
+                    targetCtx = entry.getKey();
+                    targetState = entry.getValue();
+                    targetSession = candidate;
+                    break;
+                }
+            }
             ChatConnection targetConnection = targetSession != null
-                    ? targetSession.getValue().connection()
+                    ? targetSession.connection()
                     : room.registry().connectionOf(target);
             if (targetConnection == null) {
                 send(ctx, error("That user is no longer in this room."));
@@ -914,21 +1047,29 @@ public final class WebChatServer {
                 send(ctx, error("That user is no longer in this room."));
                 return;
             }
-            if (targetSession != null) {
-                sessions.remove(targetSession.getKey(), targetSession.getValue());
+            if (targetState != null) {
+                synchronized (targetState) {
+                    targetState.removeRoom(room.name());
+                    emptyAfterRemoval = targetState.rooms.isEmpty();
+                }
+                if (emptyAfterRemoval) {
+                    sockets.remove(targetCtx, targetState);
+                }
             }
         }
 
-        if (targetSession != null) {
-            send(targetSession.getKey(), new Protocol.NoticePayload(
+        if (targetCtx != null) {
+            send(targetCtx, new Protocol.NoticePayload(
                     ban ? "banned" : "kicked",
                     room.name(),
                     ban
                             ? "You were banned from #" + room.name() + " by " + actor + "."
                             : "You were removed from #" + room.name() + " by " + actor + ". You may rejoin."));
-            guard.forget(targetSession.getKey());
+            if (emptyAfterRemoval) {
+                guard.forget(targetCtx);
+            }
         }
-        room.registry().broadcast(system(target + (ban
+        room.registry().broadcast(system(room.name(), target + (ban
                 ? " was banned from the room by "
                 : " was removed from the room by ") + actor + "."));
         room.registry().broadcast(room.usersPayload());
@@ -956,7 +1097,7 @@ public final class WebChatServer {
             send(ctx, error("That user is not banned in this room."));
             return;
         }
-        room.registry().broadcast(system(target + " was unbanned by " + actor + "."));
+        room.registry().broadcast(system(room.name(), target + " was unbanned by " + actor + "."));
         broadcastBansToStaff(room);
     }
 
@@ -990,7 +1131,7 @@ public final class WebChatServer {
             send(ctx, error("You cannot moderate that user."));
             return;
         }
-        room.registry().broadcast(system(target + (muted ? " was muted by " : " was unmuted by ") + actor + "."));
+        room.registry().broadcast(system(room.name(), target + (muted ? " was muted by " : " was unmuted by ") + actor + "."));
         room.registry().broadcast(room.usersPayload());
     }
 
@@ -1010,7 +1151,7 @@ public final class WebChatServer {
                     : "That user is not a moderator."));
             return;
         }
-        room.registry().broadcast(system(target + (promote
+        room.registry().broadcast(system(room.name(), target + (promote
                 ? " was promoted to moderator by "
                 : " was removed as moderator by ") + actor + "."));
         room.registry().broadcast(room.usersPayload());
@@ -1036,7 +1177,7 @@ public final class WebChatServer {
             send(ctx, error("Could not transfer room ownership."));
             return;
         }
-        room.registry().broadcast(system(canonicalTarget + " is now the room owner."));
+        room.registry().broadcast(system(room.name(), canonicalTarget + " is now the room owner."));
         room.registry().broadcast(room.usersPayload());
         broadcastBansToStaff(room);
     }
@@ -1087,7 +1228,7 @@ public final class WebChatServer {
             return;
         }
         room.registry().broadcast(new Protocol.PrivacyPayload("privacy", room.name(), room.isPrivate(), room.hasPassword()));
-        room.registry().broadcast(system(room.isPrivate()
+        room.registry().broadcast(system(room.name(), room.isPrivate()
                 ? "This room is now private. New members need an invite or password."
                 : "This room is now public."));
         scheduleRoomsBroadcast();
@@ -1138,7 +1279,7 @@ public final class WebChatServer {
         }
         String current = room.topic();
         room.registry().broadcast(new Protocol.TopicPayload("topic", room.name(), current, username));
-        room.registry().broadcast(system(current != null
+        room.registry().broadcast(system(room.name(), current != null
                 ? username + " set the room topic: " + current
                 : username + " cleared the room topic."));
     }
@@ -1153,7 +1294,7 @@ public final class WebChatServer {
         switch (room.history().pin(id)) {
             case PINNED -> {
                 broadcastPins(room);
-                room.registry().broadcast(system(username + " pinned a message in #" + room.name() + "."));
+                room.registry().broadcast(system(room.name(), username + " pinned a message in #" + room.name() + "."));
             }
             case NOT_FOUND -> send(ctx, error("Message not found or was deleted."));
             case PRIVATE_DISALLOWED -> send(ctx, error("Private whispers cannot be pinned."));
@@ -1175,7 +1316,7 @@ public final class WebChatServer {
             return;
         }
         broadcastPins(room);
-        room.registry().broadcast(system(username + " unpinned a message in #" + room.name() + "."));
+        room.registry().broadcast(system(room.name(), username + " unpinned a message in #" + room.name() + "."));
     }
 
     private void broadcastPins(Room room) {
@@ -1200,7 +1341,7 @@ public final class WebChatServer {
         }
         room.registry().broadcast(new Protocol.RoomSettingsPayload(
                 "room-settings", room.name(), room.slowModeSeconds(), room.isLocked(), actor));
-        room.registry().broadcast(system(seconds > 0
+        room.registry().broadcast(system(room.name(), seconds > 0
                 ? actor + " set slow mode to " + seconds + "s."
                 : actor + " turned off slow mode."));
     }
@@ -1229,7 +1370,7 @@ public final class WebChatServer {
         }
         room.registry().broadcast(new Protocol.RoomSettingsPayload(
                 "room-settings", room.name(), room.slowModeSeconds(), room.isLocked(), actor));
-        room.registry().broadcast(system(locked
+        room.registry().broadcast(system(room.name(), locked
                 ? actor + " locked the room. Only moderators can send messages."
                 : actor + " unlocked the room."));
     }
@@ -1240,7 +1381,7 @@ public final class WebChatServer {
             return;
         }
         send(ctx, new Protocol.NoticePayload("invite-revoked", room.name(), null));
-        room.registry().broadcast(system("An invite link was revoked by " + username + "."));
+        room.registry().broadcast(system(room.name(), "An invite link was revoked by " + username + "."));
     }
 
     private void react(WsContext ctx, Room room, String username, String participantId, String id, String emoji) {
@@ -1341,17 +1482,26 @@ public final class WebChatServer {
     }
 
     private void cleanupClosedRoomSessions(Room closedRoom) {
-        sessions.entrySet().removeIf(entry -> {
-            Room entryRoom = entry.getValue().room();
-            boolean match = closedRoom != null ? entryRoom == closedRoom : entryRoom.isClosed();
-            if (match) {
-                WsContext ctx = entry.getKey();
+        for (Map.Entry<WsContext, SocketState> entry : sockets.entrySet()) {
+            WsContext ctx = entry.getKey();
+            SocketState state = entry.getValue();
+            boolean shouldRemoveSocket;
+            synchronized (state) {
+                for (Map.Entry<String, Session> roomEntry : List.copyOf(state.rooms.entrySet())) {
+                    Room r = roomEntry.getValue().room();
+                    if (closedRoom != null ? r == closedRoom : r.isClosed()) {
+                        state.removeRoom(roomEntry.getKey());
+                    }
+                }
+                shouldRemoveSocket = state.rooms.isEmpty() || !ctx.session.isOpen();
+            }
+            if (shouldRemoveSocket) {
+                sockets.remove(ctx, state);
                 if (!ctx.session.isOpen()) {
                     cleanupContext(ctx);
                 }
             }
-            return match;
-        });
+        }
         pruneClosedContexts();
     }
 
@@ -1368,7 +1518,7 @@ public final class WebChatServer {
     private void pruneClosedContexts() {
         for (WsContext ctx : senders.keySet()) {
             if (!ctx.session.isOpen()) {
-                sessions.remove(ctx);
+                sockets.remove(ctx);
                 cleanupContext(ctx);
             }
         }
@@ -1380,30 +1530,81 @@ public final class WebChatServer {
     }
 
     private void leave(WsContext ctx) {
-        Session session = sessions.remove(ctx);
-        if (session != null) {
-            try {
-                departures.schedule(() -> {
-                    boolean wasPrivate = session.room().isPrivate();
-                    session.room().departIfStill(session.username(), session.connection());
-                    if (!wasPrivate) {
-                        scheduleRoomsBroadcast();
-                    }
-                }, 8, TimeUnit.SECONDS);
-            } catch (RejectedExecutionException ignored) {
-                // server shutting down
+        SocketState state = sockets.remove(ctx);
+        if (state != null) {
+            List<Session> toDepart;
+            synchronized (state) {
+                toDepart = List.copyOf(state.rooms.values());
+                state.rooms.clear();
+                state.activeRoom = null;
+            }
+            if (!toDepart.isEmpty()) {
+                try {
+                    departures.schedule(() -> {
+                        boolean anyPublic = false;
+                        for (Session session : toDepart) {
+                            anyPublic |= !session.room().isPrivate();
+                            session.room().departIfStill(session.username(), session.connection());
+                        }
+                        if (anyPublic) {
+                            scheduleRoomsBroadcast();
+                        }
+                    }, 8, TimeUnit.SECONDS);
+                } catch (RejectedExecutionException ignored) {
+                    // server shutting down
+                }
             }
         }
         cleanupContext(ctx);
     }
 
-    private void departNow(WsContext ctx) {
-        Session session = sessions.remove(ctx);
-        cleanupContext(ctx);
-        if (session != null) {
-            boolean wasPrivate = session.room().isPrivate();
-            session.room().leaveNow(session.username(), session.connection());
+    private void departNow(WsContext ctx, String rawRoom) {
+        if (rawRoom != null && !rawRoom.isBlank()) {
+            String normalized = Room.normalize(rawRoom);
+            if (normalized == null) {
+                send(ctx, error("Room names must be 1–30 letters, digits, dashes, or underscores."));
+                return;
+            }
+            SocketState state = sockets.get(ctx);
+            Session removed = null;
+            boolean emptyNow = false;
+            if (state != null) {
+                synchronized (state) {
+                    removed = state.removeRoom(normalized);
+                    emptyNow = state.rooms.isEmpty();
+                }
+                if (emptyNow) {
+                    sockets.remove(ctx, state);
+                }
+            }
+            if (removed == null) {
+                send(ctx, error("You are not in #" + normalized + "."));
+                return;
+            }
+            send(ctx, new Protocol.NoticePayload("left", normalized, "You left #" + normalized + "."));
+            boolean wasPrivate = removed.room().isPrivate();
+            removed.room().leaveNow(removed.username(), removed.connection());
             if (!wasPrivate) {
+                scheduleRoomsBroadcast();
+            }
+            return;
+        }
+
+        SocketState state = sockets.remove(ctx);
+        cleanupContext(ctx);
+        if (state != null) {
+            List<Session> toLeave;
+            synchronized (state) {
+                toLeave = List.copyOf(state.rooms.values());
+                state.rooms.clear();
+                state.activeRoom = null;
+            }
+            boolean anyPublic = false;
+            for (Session session : toLeave) {
+                anyPublic |= !session.room().isPrivate();
+                session.room().leaveNow(session.username(), session.connection());
+            }
+            if (anyPublic) {
                 scheduleRoomsBroadcast();
             }
         }
@@ -1440,7 +1641,7 @@ public final class WebChatServer {
             if (ctx.session.isOpen()) {
                 sendJson(ctx, json, -1, null);
             } else {
-                sessions.remove(ctx);
+                sockets.remove(ctx);
                 cleanupContext(ctx);
             }
         }
@@ -1482,13 +1683,26 @@ public final class WebChatServer {
             if (json == null) {
                 continue;
             }
-            for (Map.Entry<WsContext, Session> entry : sessions.entrySet()) {
+            for (Map.Entry<WsContext, SocketState> entry : sockets.entrySet()) {
                 WsContext ctx = entry.getKey();
-                Session session = entry.getValue();
-                if (session.room() != room && ctx.session.isOpen()) {
+                SocketState state = entry.getValue();
+                if (!state.rooms.containsKey(room.name()) && ctx.session.isOpen()) {
                     sendJson(ctx, json, -1, null);
                 }
             }
+        }
+    }
+
+    private static final class SocketState {
+        final ConcurrentHashMap<String, Session> rooms = new ConcurrentHashMap<>();
+        volatile String activeRoom;
+
+        Session removeRoom(String roomName) {
+            Session removed = rooms.remove(roomName);
+            if (roomName.equals(activeRoom)) {
+                activeRoom = rooms.keys().hasMoreElements() ? rooms.keys().nextElement() : null;
+            }
+            return removed;
         }
     }
 
@@ -1499,8 +1713,9 @@ public final class WebChatServer {
             String displayName,
             boolean reconnected,
             boolean privateRoom,
-            Session departedOtherRoomSession,
-            List<WsContext> replaced,
+            List<Session> departedOtherRoomSessions,
+            List<WsContext> replacedClose,
+            List<WsContext> replacedKeepOpen,
             Protocol.WelcomePayload welcome,
             Protocol.UsersPayload usersPayload) {}
 
@@ -1549,6 +1764,10 @@ public final class WebChatServer {
 
     static Protocol.NoticePayload system(String text) {
         return Protocol.NoticePayload.system(text);
+    }
+
+    static Protocol.NoticePayload system(String room, String text) {
+        return Protocol.NoticePayload.system(room, text);
     }
 
     record AttachmentResult(

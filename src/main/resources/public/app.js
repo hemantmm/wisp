@@ -229,6 +229,7 @@ let notifyEnabled = localStorage.getItem(NOTIFY_KEY) === "true"
   && Notification.permission === "granted";
 let audioCtx = null;
 const roomSeenSeq = new Map();
+const joinedRooms = new Map();
 const idToShort = new Map();
 const shortToId = new Map();
 let nextShortId = 1;
@@ -314,6 +315,11 @@ const connection = createChatConnection({
     if (name && (stayInRoom || joinOnOpen)) {
       const isResume = !joinOnOpen && stayInRoom;
       joinOnOpen = false;
+      if (isResume) {
+        for (const r of [...joinedRooms.keys()]) {
+          if (r !== currentRoom) joinedRooms.delete(r);
+        }
+      }
       send(joinPayload(currentRoom, name, { resume: isResume }));
     }
   },
@@ -391,6 +397,15 @@ function handle(data) {
       meLabel.textContent = me;
       if (sidebarRoomName) sidebarRoomName.textContent = currentRoom;
       roomSeenSeq.set(currentRoom, Number(data.messageSeq || 0));
+      joinedRooms.set(currentRoom, {
+        role: myRole,
+        username: me,
+        private: roomPrivate,
+        usersCount: Array.isArray(data.users) ? data.users.length : 1,
+        publicUnread: 0,
+        whisperUnread: 0,
+        mentions: 0
+      });
       unreadTabCount = 0;
       unreadBelowCount = 0;
       if (newMessagesBtn) newMessagesBtn.hidden = true;
@@ -442,24 +457,26 @@ function handle(data) {
       renderActiveRooms(latestRooms);
       break;
     case "ended":
+      handleRoomMembershipEnded(data);
+      break;
+    case "users": {
       if (data.room && data.room !== currentRoom) {
+        const bgEntry = joinedRooms.get(data.room);
+        if (bgEntry && Array.isArray(data.users)) {
+          bgEntry.usersCount = data.users.length;
+          renderActiveRooms(latestRooms);
+        }
         break;
       }
-      {
-        const snapshot = collectTranscriptMessages(false);
-        endedTranscript = snapshot.length ? { room: currentRoom, items: snapshot } : null;
+      const activeEntry = joinedRooms.get(currentRoom);
+      if (activeEntry && Array.isArray(data.users)) {
+        activeEntry.usersCount = data.users.length;
       }
-      resetToJoinScreen(true);
-      showJoinScreen();
-      updateDocumentTitle();
-      roomStatus.hidden = false;
-      roomStatus.textContent = data.text;
-      break;
-    case "users":
       renderUsers(data.users || [], data.roles || {}, data.mutedUsers || []);
       updateRoomAccessControls();
       updateEmptyRoomCard();
       break;
+    }
     case "rooms":
       renderActiveRooms(data.rooms || []);
       break;
@@ -467,6 +484,7 @@ function handle(data) {
       updateRoomSequence(data.room, data.messageSeq);
       break;
     case "system":
+      if (data.room && data.room !== currentRoom) break;
       addSystem(data.text);
       break;
     case "privacy":
@@ -514,32 +532,17 @@ function handle(data) {
       break;
     case "kicked":
     case "banned":
-      if (data.room && data.room !== currentRoom) break;
-      if (data.type === "banned") {
-        const snapshot = collectTranscriptMessages(false);
-        endedTranscript = snapshot.length ? { room: currentRoom, items: snapshot } : null;
-      } else {
-        endedTranscript = null;
-      }
-      resetToJoinScreen(true);
-      showJoinScreen();
-      updateDocumentTitle();
-      showJoinError(data.text || (data.type === "banned"
-        ? "You were banned from this room."
-        : "You were removed from this room."));
-      break;
     case "replaced":
-      if (data.room && data.room !== currentRoom) break;
-      endedTranscript = null;
-      resetToJoinScreen(true);
-      connection.close();
-      showJoinScreen();
-      updateDocumentTitle();
-      showJoinError(data.text || "You connected from another tab or window.");
+    case "left":
+      handleRoomMembershipEnded(data);
       break;
     case "chat":
     case "pm":
     case "update": {
+      if (data.room && data.room !== currentRoom) {
+        handleBackgroundRoomMessage(data.room, data);
+        break;
+      }
       const el = renderMessage(data);
       noteSeen(data, el);
       break;
@@ -549,6 +552,7 @@ function handle(data) {
       applySeenEvent(data.user, data.ids);
       break;
     case "typing":
+      if (data.room && data.room !== currentRoom) break;
       showTyping(data.from, data.to);
       break;
     default:
@@ -1103,6 +1107,19 @@ async function switchRoom(rawTarget, switchOptions = "") {
   }
   if (joined && target === currentRoom) {
     cancelPendingRoomSwitch();
+    return;
+  }
+
+  if (joined && joinedRooms.has(target)) {
+    if (!connection.isOpen()) {
+      cancelPendingRoomSwitch();
+      showToast("Connection lost. Reconnecting…", "error");
+      if (location.hash !== `#${currentRoom}`) location.hash = currentRoom;
+      return;
+    }
+    cancelPendingRoomSwitch();
+    pendingSwitchRoom = target;
+    send({ type: "focus", room: target });
     return;
   }
 
@@ -2830,6 +2847,39 @@ function updateEmptyRoomCard() {
   }
 }
 
+function handleBackgroundRoomMessage(targetRoom, data) {
+  if (!joined || !targetRoom || !joinedRooms.has(targetRoom)) return;
+  const kind = messageKind(data);
+  if (kind !== "chat" && kind !== "pm") return;
+  const entry = joinedRooms.get(targetRoom);
+  if (!entry || data.deleted || sameName(data.from, entry.username || me)) return;
+
+  if (kind === "pm") {
+    entry.whisperUnread = (entry.whisperUnread || 0) + 1;
+  } else {
+    entry.publicUnread = (entry.publicUnread || 0) + 1;
+  }
+  const isWhisper = kind === "pm";
+  const isMention = isWhisper || mentionsMe(data.text || "");
+  if (isMention) {
+    entry.mentions = (entry.mentions || 0) + 1;
+    const snippet = String(data.text || "").replace(/\s+/g, " ").trim().slice(0, 60);
+    const preview = snippet ? `: ${snippet}` : "";
+    showToast(
+      isWhisper
+        ? `Whisper from ${data.from} in #${targetRoom}${preview}`
+        : `${data.from} mentioned you in #${targetRoom}${preview}`,
+      "info"
+    );
+    if (document.hidden || !document.hasFocus()) {
+      unreadTabCount += 1;
+      updateDocumentTitle();
+    }
+    notifyIncomingAlert(data, isWhisper, targetRoom);
+  }
+  renderActiveRooms(latestRooms);
+}
+
 function updateRoomSequence(roomName, rawSeq) {
   if (!joined || !roomName || roomName === currentRoom) return;
   const seq = Number(rawSeq || 0);
@@ -2847,13 +2897,38 @@ function renderActiveRooms(list) {
   if (!activeRoomsList) return;
   const openSet = new Set(latestRooms.filter((r) => r.open).map((r) => r.room));
   for (const knownRoom of roomSeenSeq.keys()) {
-    if (knownRoom !== currentRoom && !openSet.has(knownRoom)) {
+    if (knownRoom !== currentRoom && !joinedRooms.has(knownRoom) && !openSet.has(knownRoom)) {
       roomSeenSeq.delete(knownRoom);
     }
   }
-  const rooms = latestRooms.filter((r) => r.open || r.room === currentRoom);
-  if (joined && !rooms.some((r) => r.room === currentRoom)) {
-    rooms.unshift({ room: currentRoom, users: onlineUsers.length, open: true, messageSeq: roomSeenSeq.get(currentRoom) || 0 });
+  const rooms = latestRooms.filter((r) => r.open || r.room === currentRoom || (joined && joinedRooms.has(r.room)));
+  if (joined) {
+    const missingJoined = [];
+    if (!rooms.some((r) => r.room === currentRoom)) {
+      const currentEntry = joinedRooms.get(currentRoom);
+      missingJoined.push({
+        room: currentRoom,
+        users: onlineUsers.length,
+        open: true,
+        private: Boolean(currentEntry?.private),
+        messageSeq: roomSeenSeq.get(currentRoom) || 0
+      });
+    }
+    for (const [joinedRoom, entry] of joinedRooms.entries()) {
+      if (joinedRoom === currentRoom) continue;
+      if (!rooms.some((r) => r.room === joinedRoom)) {
+        missingJoined.push({
+          room: joinedRoom,
+          users: entry.usersCount || 1,
+          open: true,
+          private: Boolean(entry.private),
+          messageSeq: roomSeenSeq.get(joinedRoom) || 0
+        });
+      }
+    }
+    if (missingJoined.length) {
+      rooms.unshift(...missingJoined);
+    }
   }
 
   const existingByRoom = new Map();
@@ -2880,7 +2955,13 @@ function renderActiveRooms(list) {
     } else if (!roomSeenSeq.has(roomName)) {
       roomSeenSeq.set(roomName, seq);
     }
-    const unread = roomName === currentRoom ? 0 : Math.max(0, seq - (roomSeenSeq.get(roomName) || 0));
+    const joinedEntry = joined ? joinedRooms.get(roomName) : null;
+    const isJoined = Boolean(joinedEntry);
+    const seqUnread = roomName === currentRoom ? 0 : Math.max(0, seq - (roomSeenSeq.get(roomName) || 0));
+    const unread = roomName === currentRoom
+      ? 0
+      : Math.max(seqUnread, joinedEntry?.publicUnread || 0) + (joinedEntry?.whisperUnread || 0);
+    const hasMention = Boolean(joinedEntry && joinedEntry.mentions > 0);
     keptRooms.add(roomName);
 
     let li = existingByRoom.get(roomName);
@@ -2909,7 +2990,12 @@ function renderActiveRooms(list) {
     }
 
     const isCurrent = roomName === currentRoom;
-    li.className = isCurrent ? "active" : (unread > 0 ? "has-unread" : "");
+    const classes = [];
+    if (isCurrent) classes.push("active");
+    if (isJoined) classes.push("joined");
+    if (unread > 0) classes.push("has-unread");
+    if (hasMention) classes.push("has-mention");
+    li.className = classes.join(" ");
     const btn = li.querySelector("button.room-item");
     if (btn) {
       if (isCurrent) {
@@ -2921,15 +3007,30 @@ function renderActiveRooms(list) {
 
     const badges = li.querySelector(".room-badges");
     const userBadge = li.querySelector(".room-user-badge");
+    let joinedDot = li.querySelector(".room-joined-dot");
+    if (isJoined) {
+      if (!joinedDot) {
+        joinedDot = document.createElement("span");
+        joinedDot.className = "room-joined-dot";
+        joinedDot.setAttribute("aria-hidden", "true");
+        joinedDot.title = "Joined";
+        badges.insertBefore(joinedDot, userBadge);
+      }
+    } else if (joinedDot) {
+      joinedDot.remove();
+    }
+
     let unreadBadge = li.querySelector(".room-unread-badge");
     if (unread > 0) {
       if (!unreadBadge) {
         unreadBadge = document.createElement("span");
-        unreadBadge.className = "room-unread-badge";
         badges.insertBefore(unreadBadge, userBadge);
       }
+      unreadBadge.className = hasMention ? "room-unread-badge mention" : "room-unread-badge";
       const nextText = unread > 99 ? "99+" : String(unread);
-      const nextTitle = unread === 1 ? "1 unread message" : `${unread} unread messages`;
+      const nextTitle = hasMention
+        ? `${unread} unread (${joinedEntry.mentions} mention or whisper)`
+        : (unread === 1 ? "1 unread message" : `${unread} unread messages`);
       if (unreadBadge.textContent !== nextText) unreadBadge.textContent = nextText;
       if (unreadBadge.title !== nextTitle) {
         unreadBadge.title = nextTitle;
@@ -2942,6 +3043,26 @@ function renderActiveRooms(list) {
     const nextUsers = `${r.users || 0}`;
     if (userBadge && userBadge.textContent !== nextUsers) {
       userBadge.textContent = nextUsers;
+    }
+
+    let leaveBtn = li.querySelector("button.room-leave-btn");
+    if (isJoined) {
+      if (!leaveBtn) {
+        leaveBtn = document.createElement("button");
+        leaveBtn.type = "button";
+        leaveBtn.className = "room-leave-btn";
+        leaveBtn.dataset.room = roomName;
+        leaveBtn.textContent = "×";
+        leaveBtn.title = `Leave #${roomName}`;
+        leaveBtn.setAttribute("aria-label", `Leave #${roomName}`);
+        leaveBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          leaveRoom(roomName);
+        });
+        li.append(leaveBtn);
+      }
+    } else if (leaveBtn) {
+      leaveBtn.remove();
     }
 
     if (activeRoomsList.children[i] !== li) {
@@ -3015,6 +3136,7 @@ function resetToJoinScreen(clearText = false) {
   joined = false;
   joinOnOpen = false;
   stayInRoom = false;
+  joinedRooms.clear();
   cancelPendingRoomSwitch();
   pendingSwitchRoom = null;
   unreadTabCount = 0;
@@ -3054,6 +3176,81 @@ function resetToJoinScreen(clearText = false) {
   syncRoomModeUi();
   if (sendButton) sendButton.disabled = false;
   messages.replaceChildren();
+}
+
+function handleRoomMembershipEnded(data) {
+  const type = data.type;
+  const targetRoom = data.room || currentRoom;
+  const wasActive = targetRoom === currentRoom;
+  if (!joinedRooms.has(targetRoom) && !wasActive) return;
+
+  const snapshot = wasActive && (type === "ended" || type === "banned")
+    ? collectTranscriptMessages(false)
+    : [];
+  joinedRooms.delete(targetRoom);
+  roomSeenSeq.delete(targetRoom);
+  if (pendingSwitchRoom === targetRoom) {
+    cancelPendingRoomSwitch();
+    pendingSwitchRoom = null;
+  }
+
+  const nextRoom = joinedRooms.size ? joinedRooms.keys().next().value : null;
+  if (nextRoom) {
+    if (data.text) {
+      showToast(data.text, type === "left" || type === "ended" ? "info" : "error");
+    }
+    if (wasActive) {
+      pendingSwitchRoom = nextRoom;
+      send({ type: "focus", room: nextRoom });
+    } else {
+      renderActiveRooms(latestRooms);
+    }
+    return;
+  }
+
+  endedTranscript = snapshot.length ? { room: targetRoom, items: snapshot } : null;
+  resetToJoinScreen(true);
+  if (type === "replaced") {
+    connection.close();
+  }
+  showJoinScreen();
+  updateDocumentTitle();
+  if (type === "ended" || type === "left") {
+    if (data.text) {
+      roomStatus.hidden = false;
+      roomStatus.textContent = data.text;
+    }
+    return;
+  }
+  const fallback = type === "banned"
+    ? "You were banned from this room."
+    : (type === "replaced"
+      ? "You connected from another tab or window."
+      : "You were removed from this room.");
+  showJoinError(data.text || fallback);
+}
+
+function leaveRoom(rawTarget) {
+  if (!joined) return false;
+  const target = rawTarget ? normalizeRoom(rawTarget) : currentRoom;
+  if (!target) {
+    showToast("Room names must be 1–30 letters, digits, dashes, or underscores.", "error");
+    return false;
+  }
+  if (!joinedRooms.has(target)) {
+    showToast(`You are not in #${target}.`, "error");
+    return false;
+  }
+  if (joinedRooms.size <= 1) {
+    exitRoom();
+    return true;
+  }
+  if (!connection.isOpen()) {
+    showToast("Connection lost. Reconnecting…", "error");
+    return false;
+  }
+  send({ type: "leave", room: target });
+  return true;
 }
 
 async function exitRoom() {
@@ -3623,7 +3820,7 @@ const SLASH_COMMANDS = [
   { name: "/endroom", usage: "/endroom", desc: "End and wipe room now", roles: ["owner"] },
   { name: "/users", usage: "/users", desc: "Show online users", roles: ["owner", "moderator", "member"] },
   { name: "/export", usage: "/export [md|json] [filtered]", desc: "Download room transcript", roles: ["owner", "moderator", "member"] },
-  { name: "/leave", usage: "/leave", desc: "Leave current room", roles: ["owner", "moderator", "member"] },
+  { name: "/leave", usage: "/leave [room]", desc: "Leave current or named room", roles: ["owner", "moderator", "member"] },
   { name: "/help", usage: "/help", desc: "List slash commands", roles: ["owner", "moderator", "member"] }
 ];
 
@@ -4014,7 +4211,10 @@ async function runSlashCommand(raw) {
       const expiry = roomExpiresAt
         ? (roomExpiresAt <= Date.now() ? "ending" : `ends in ${formatRemaining(roomExpiresAt - Date.now())}`)
         : "ends when the last person leaves";
-      addSystem(`Current room: #${currentRoom} (${privacy} · ${expiry})`);
+      const joinedList = joinedRooms.size > 1
+        ? ` · Joined (${joinedRooms.size}): ${[...joinedRooms.keys()].map((r) => `#${r}`).join(", ")}`
+        : "";
+      addSystem(`Current room: #${currentRoom} (${privacy} · ${expiry})${joinedList}`);
       return true;
     }
     case "/rooms": {
@@ -4222,6 +4422,8 @@ async function runSlashCommand(raw) {
       return true;
     }
     case "/leave":
+    case "/part":
+      return leaveRoom(parts[1] || currentRoom);
     case "/quit":
       exitRoom();
       return true;
@@ -4615,7 +4817,7 @@ function resetSavedUsername(prefill = "") {
   usernameInput.select();
 }
 
-leaveButton.addEventListener("click", exitRoom);
+leaveButton.addEventListener("click", () => leaveRoom(currentRoom));
 
 if (changeNameJoin) {
   changeNameJoin.addEventListener("click", () => {
@@ -5242,21 +5444,25 @@ function playChime(isWhisper) {
   }
 }
 
-function notifyIncomingAlert(data, isWhisper) {
+function notifyIncomingAlert(data, isWhisper, roomName = currentRoom) {
   playChime(isWhisper);
   if (!notifyEnabled || (!document.hidden && document.hasFocus())) return;
   if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+  const targetRoom = roomName || currentRoom;
   try {
     const title = isWhisper
-      ? `Whisper from ${data.from} in #${currentRoom}`
-      : `${data.from} mentioned you in #${currentRoom}`;
+      ? `Whisper from ${data.from} in #${targetRoom}`
+      : `${data.from} mentioned you in #${targetRoom}`;
     const body = String(data.text || "").slice(0, 140);
     const note = new Notification(title, {
       body,
-      tag: data.id || `wisp-${currentRoom}`
+      tag: data.id || `wisp-${targetRoom}`
     });
     note.onclick = () => {
       window.focus();
+      if (joined && targetRoom && targetRoom !== currentRoom && joinedRooms.has(targetRoom)) {
+        switchRoom(targetRoom);
+      }
       note.close();
     };
   } catch {

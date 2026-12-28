@@ -698,10 +698,14 @@ aside {
 .active-rooms li {
   margin: 0;
   padding: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
 }
 
 .active-rooms .room-item {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   border: 0;
   background: transparent;
   text-align: left;
@@ -742,6 +746,10 @@ aside {
   font-weight: 600;
 }
 
+.active-rooms li.joined:not(.active) .room-item {
+  color: var(--ink);
+}
+
 .active-rooms li.has-unread .room-item {
   color: var(--ink);
   font-weight: 600;
@@ -751,6 +759,49 @@ aside {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
+}
+
+.room-joined-dot {
+  width: 0.4rem;
+  height: 0.4rem;
+  border-radius: 50%;
+  background: var(--online);
+  flex-shrink: 0;
+}
+
+.active-rooms li.active .room-joined-dot {
+  opacity: 0.85;
+}
+
+.room-leave-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0;
+  border-radius: 0.45rem;
+  font-size: 0.95rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: background 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.room-leave-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+  opacity: 1;
+}
+
+.room-leave-btn:focus-visible {
+  outline: 2px solid var(--accent-2);
+  outline-offset: -2px;
+  opacity: 1;
 }
 
 .room-unread-badge {
@@ -763,6 +814,11 @@ aside {
   padding: 0.08rem 0.42rem;
   border-radius: 999px;
   background: var(--accent);
+  color: #fff;
+}
+
+.room-unread-badge.mention {
+  background: var(--danger-solid);
   color: #fff;
 }
 

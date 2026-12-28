@@ -1176,6 +1176,68 @@ class ChatClientTest {
         }
     }
 
+    @Test
+    void multiRoomFocusCrossChannelAlertsAndPerRoomLeaveWorkCleanly() throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            RecordingWebSocket ws = new RecordingWebSocket();
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "general"}), null, null);
+            client.setWebSocketForTest(ws);
+
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome", "room", "general", "username", "alice", "role", "owner", "users", List.of("alice", "bob"))));
+            assertFalse(client.handleCommand("/join ops"));
+            assertEquals("join", ws.sent.get(ws.sent.size() - 1).get("type"));
+            assertEquals("ops", ws.sent.get(ws.sent.size() - 1).get("room"));
+
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome", "room", "ops", "username", "alice", "role", "member", "users", List.of("alice", "carol"))));
+
+            // /room shows both active room and joined rooms
+            outBuf.reset();
+            assertFalse(client.handleCommand("/room"));
+            String roomOut = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(roomOut.contains("Current room: #ops"));
+            assertTrue(roomOut.contains("#general"));
+            assertTrue(roomOut.contains("#ops"));
+
+            // Background #general @mention & whisper alert cleanly without sending "seen"
+            ws.sent.clear();
+            outBuf.reset();
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "chat", "room", "general", "id", "bg-1", "from", "bob", "text", "Hey @alice check PR")));
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "pm", "room", "general", "id", "bg-2", "from", "bob", "to", "alice", "text", "psst")));
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "chat", "room", "general", "id", "bg-3", "from", "bob", "text", "ordinary chatter")));
+            assertTrue(ws.sent.isEmpty());
+            String alertOut = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(alertOut.contains("[#general] Mention from bob: Hey @alice check PR"));
+            assertTrue(alertOut.contains("[#general] [PM from bob] psst"));
+            assertFalse(alertOut.contains("ordinary chatter"));
+
+            // Re-focusing an already-joined room sends lightweight focus frame rather than fresh join
+            ws.sent.clear();
+            assertFalse(client.handleCommand("/join general"));
+            assertEquals("focus", ws.sent.get(0).get("type"));
+            assertEquals("general", ws.sent.get(0).get("room"));
+
+            // /leave <room> leaves only that room and retains the other
+            ws.sent.clear();
+            assertFalse(client.handleCommand("/leave ops"));
+            assertEquals("leave", ws.sent.get(0).get("type"));
+            assertEquals("ops", ws.sent.get(0).get("room"));
+            client.handle(MAPPER.writeValueAsString(Map.of("type", "left", "room", "ops", "text", "You left #ops.")));
+            assertTrue(client.isJoined());
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
     private static final class RecordingHttpClient extends HttpClient {
         final List<HttpRequest> requests = new ArrayList<>();
         int nextStatus = 200;

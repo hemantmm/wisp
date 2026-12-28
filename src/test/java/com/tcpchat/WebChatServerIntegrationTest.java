@@ -180,7 +180,7 @@ class WebChatServerIntegrationTest {
             assertEquals("lobby", lobbyChatAfterTaken.get("room"));
             assertEquals("Still here after taken error", lobbyChatAfterTaken.get("text"));
 
-            // Valid switch to #vault frees alice's username in #lobby immediately
+            // Joining #vault keeps #alice active in #lobby simultaneously (preserving #lobby presence)
             alice.send(Map.of(
                     "type", "join",
                     "room", "vault",
@@ -197,11 +197,25 @@ class WebChatServerIntegrationTest {
                     "username", "alice",
                     "token", "token-other-9999"
             ));
+            Map<String, Object> stillTaken = newcomer.awaitType("error");
+            assertTrue(String.valueOf(stillTaken.get("text")).contains("another device"));
+
+            // Explicitly leaving #lobby unlocks username there while keeping #vault active
+            alice.send(Map.of("type", "leave", "room", "lobby"));
+            Map<String, Object> leftLobby = alice.awaitType("left");
+            assertEquals("lobby", leftLobby.get("room"));
+
+            newcomer.send(Map.of(
+                    "type", "join",
+                    "room", "lobby",
+                    "username", "alice",
+                    "token", "token-other-9999"
+            ));
             Map<String, Object> newcomerWelcome = newcomer.awaitType("welcome");
             assertEquals("lobby", newcomerWelcome.get("room"));
             assertEquals("alice", newcomerWelcome.get("username"));
 
-            // Explicit leave unlocks username in #vault too
+            // Explicit leave without a room leaves remaining #vault and unlocks username in #vault too
             alice.send(Map.of("type", "leave"));
             Map<String, Object> leftNotice = owner.await(m ->
                     "system".equals(m.get("type")) && String.valueOf(m.get("text")).contains("alice left"));
@@ -215,6 +229,51 @@ class WebChatServerIntegrationTest {
                     "password", "supersecret99"
             ));
             assertEquals("vault", newcomer.awaitType("welcome").get("room"));
+        }
+    }
+
+    @Test
+    void simultaneousMultiRoomMembershipPreservesOwnerRoleRoutesMentionsAndIsolatesLeave() throws Exception {
+        try (TestClient alice = connectClient();
+             TestClient bob = connectClient()) {
+            alice.send(Map.of("type", "join", "room", "ops", "username", "alice", "token", "token-alice-multi"));
+            Map<String, Object> opsWelcome = alice.awaitType("welcome");
+            assertEquals("ops", opsWelcome.get("room"));
+            assertEquals("owner", opsWelcome.get("role"));
+
+            bob.send(Map.of("type", "join", "room", "ops", "username", "bob", "token", "token-bob-multi"));
+            bob.awaitType("welcome");
+
+            // Joining #chill keeps alice's membership and owner role in #ops
+            alice.send(Map.of("type", "join", "room", "chill", "username", "alice", "token", "token-alice-multi"));
+            assertEquals("chill", alice.awaitType("welcome").get("room"));
+
+            // While alice is focused on #chill, @mention and whisper from #ops arrive with room="ops"
+            bob.send(Map.of("type", "chat", "text", "@alice ping in ops"));
+            Map<String, Object> bgMention = alice.await(m ->
+                    "chat".equals(m.get("type")) && "ops".equals(m.get("room")));
+            assertEquals("bob", bgMention.get("from"));
+
+            bob.send(Map.of("type", "pm", "to", "alice", "text", "ops whisper"));
+            Map<String, Object> bgWhisper = alice.await(m ->
+                    "pm".equals(m.get("type")) && "ops".equals(m.get("room")));
+            assertEquals("ops whisper", bgWhisper.get("text"));
+
+            // Focus back to #ops preserves owner role and routes subsequent chat to #ops
+            alice.send(Map.of("type", "focus", "room", "ops"));
+            Map<String, Object> refocusedOps = alice.awaitType("welcome");
+            assertEquals("ops", refocusedOps.get("room"));
+            assertEquals("owner", refocusedOps.get("role"));
+
+            // Per-room leave removes #chill while keeping #ops open
+            alice.send(Map.of("type", "leave", "room", "chill"));
+            Map<String, Object> leftChill = alice.awaitType("left");
+            assertEquals("chill", leftChill.get("room"));
+
+            alice.send(Map.of("type", "chat", "text", "still in ops"));
+            Map<String, Object> opsEcho = bob.await(m ->
+                    "chat".equals(m.get("type")) && "still in ops".equals(m.get("text")));
+            assertEquals("ops", opsEcho.get("room"));
         }
     }
 
@@ -876,15 +935,20 @@ class WebChatServerIntegrationTest {
         }
 
         Map<String, Object> await(Predicate<Map<String, Object>> predicate) throws InterruptedException {
+            List<Map<String, Object>> seen = new java.util.ArrayList<>();
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
             while (System.nanoTime() < deadline) {
                 long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
                 Map<String, Object> next = inbox.poll(remainingMs, TimeUnit.MILLISECONDS);
-                if (next != null && predicate.test(next)) {
-                    return next;
+                if (next != null) {
+                    if (predicate.test(next)) {
+                        return next;
+                    }
+                    seen.add(next);
                 }
             }
-            throw new AssertionError("Timed out waiting for expected WebSocket message");
+            throw new AssertionError("Timed out waiting for expected WebSocket message; saw=" + seen
+                    + ", closed=" + closedReason.getNow(null));
         }
 
         boolean hasPendingType(String type) throws InterruptedException {

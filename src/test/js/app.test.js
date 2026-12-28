@@ -2662,3 +2662,227 @@ test("supports ephemeral image/file attachments, large snippet paste/expand, aut
     env.cleanup();
   }
 });
+
+test("supports simultaneous multi-room membership with focus switching, cross-room alerts, and per-room leave", async () => {
+  const fetchUrls = [];
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async (url) => {
+      fetchUrls.push(String(url));
+      if (String(url).includes("name=vault")) {
+        return { ok: true, json: async () => ({ room: "vault", open: true, private: true, hasPassword: true }) };
+      }
+      if (String(url).includes("name=ops")) {
+        return { ok: true, json: async () => ({ room: "ops", open: true, private: false }) };
+      }
+      return { ok: true, json: async () => ({ room: "general", open: true, private: false }) };
+    }
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+
+    // 1. Join #general as owner, then join private #vault as member (keeping both joined)
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "owner",
+      open: true,
+      messageSeq: 2,
+      users: ["alice", "bob"],
+      roles: { alice: "owner", bob: "member" },
+      history: []
+    });
+
+    ws.sent.length = 0;
+    await env.sandbox.switchRoom("vault", "secret-pass");
+    assert.ok(ws.sent.some((m) => m.type === "join" && m.room === "vault"));
+    ws._receive({
+      type: "welcome",
+      room: "vault",
+      username: "alice",
+      role: "member",
+      private: true,
+      hasPassword: true,
+      open: true,
+      messageSeq: 1,
+      users: ["alice", "carol"],
+      roles: { alice: "member", carol: "owner" },
+      history: []
+    });
+
+    // Server sends public rooms list (omitting private #vault); both #vault and #general stay visible & joined
+    ws._receive({
+      type: "rooms",
+      rooms: [
+        { room: "general", open: true, users: 2, private: false, messageSeq: 2 },
+        { room: "ops", open: true, users: 1, private: false, messageSeq: 0 }
+      ]
+    });
+
+    const activeRoomsEl = env.doc.getElementById("active-rooms");
+    const generalLi = activeRoomsEl.querySelector('li[data-room="general"]');
+    const vaultLi = activeRoomsEl.querySelector('li[data-room="vault"]');
+    assert.ok(generalLi && generalLi.classList.contains("joined"));
+    assert.ok(vaultLi && vaultLi.classList.contains("joined"));
+    assert.ok(activeRoomsEl.querySelector('.room-leave-btn[data-room="general"]'));
+    assert.ok(activeRoomsEl.querySelector('.room-leave-btn[data-room="vault"]'));
+    assert.equal(activeRoomsEl.querySelector('.room-leave-btn[data-room="ops"]'), null);
+
+    // 2. Return to already-joined #general: sends "focus" without /room fetch or password prompt
+    ws.sent.length = 0;
+    fetchUrls.length = 0;
+    await env.sandbox.switchRoom("general");
+    assert.equal(fetchUrls.length, 0);
+    assert.deepEqual(ws.sent, [{ type: "focus", room: "general" }]);
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "owner",
+      reconnected: true,
+      open: true,
+      messageSeq: 2,
+      users: ["alice", "bob"],
+      roles: { alice: "owner", bob: "member" },
+      history: []
+    });
+    assert.equal(env.doc.getElementById("sidebar-room-name").textContent, "general");
+    assert.equal(env.doc.getElementById("room-access").hidden, false);
+
+    // Switch back to private #vault cleanly without password prompt!
+    ws.sent.length = 0;
+    await env.sandbox.switchRoom("vault");
+    assert.equal(fetchUrls.length, 0);
+    assert.deepEqual(ws.sent, [{ type: "focus", room: "vault" }]);
+    ws._receive({
+      type: "welcome",
+      room: "vault",
+      username: "alice",
+      role: "member",
+      reconnected: true,
+      private: true,
+      hasPassword: true,
+      open: true,
+      messageSeq: 1,
+      users: ["alice", "carol"],
+      roles: { alice: "member", carol: "owner" },
+      history: []
+    });
+
+    // 3. While active in #vault, background events from #general do NOT pollute #vault DOM or send "seen"
+    const messagesEl = env.doc.getElementById("messages");
+    const toastRegion = env.doc.getElementById("toast-region");
+    toastRegion.replaceChildren();
+    ws.sent.length = 0;
+
+    ws._receive({
+      type: "users",
+      room: "general",
+      users: ["alice", "bob", "dave"],
+      roles: { alice: "owner", bob: "member", dave: "member" },
+      mutedUsers: []
+    });
+    assert.equal(env.doc.getElementById("user-list").querySelector('[data-target="dave"]'), null);
+
+    ws._receive({ type: "system", room: "general", text: "dave joined." });
+    assert.equal(messagesEl.textContent.includes("dave joined."), false);
+
+    ws._receive({
+      type: "chat",
+      room: "general",
+      id: "m-bg-mention",
+      from: "bob",
+      text: "hey @alice check general",
+      time: "2026-12-28T10:05:00Z"
+    });
+    assert.equal(messagesEl.querySelector('[data-id="m-bg-mention"]'), null);
+    assert.equal(ws.sent.some((m) => m.type === "seen"), false);
+    assert.equal(generalLi.classList.contains("has-unread"), true);
+    assert.equal(generalLi.classList.contains("has-mention"), true);
+    assert.equal(generalLi.querySelector(".room-unread-badge").textContent, "1");
+    assert.match(toastRegion.textContent, /#general/);
+
+    ws._receive({
+      type: "pm",
+      room: "general",
+      id: "m-bg-pm",
+      from: "bob",
+      to: "alice",
+      text: "whisper in general",
+      time: "2026-12-28T10:06:00Z"
+    });
+    assert.equal(messagesEl.querySelector('[data-id="m-bg-pm"]'), null);
+    assert.equal(generalLi.querySelector(".room-unread-badge").textContent, "2");
+
+    // 4. Focusing #general clears unread and mention badges
+    ws.sent.length = 0;
+    await env.sandbox.switchRoom("general");
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "owner",
+      reconnected: true,
+      open: true,
+      messageSeq: 3,
+      users: ["alice", "bob", "dave"],
+      roles: { alice: "owner", bob: "member", dave: "member" },
+      history: []
+    });
+    assert.equal(generalLi.classList.contains("has-unread"), false);
+    assert.equal(generalLi.querySelector(".room-unread-badge"), null);
+
+    // 5. Clicking per-room leave button on #vault leaves ONLY #vault while keeping #general active
+    ws.sent.length = 0;
+    activeRoomsEl.querySelector('.room-leave-btn[data-room="vault"]').click();
+    assert.deepEqual(ws.sent, [{ type: "leave", room: "vault" }]);
+    ws._receive({ type: "left", room: "vault", text: "You left #vault." });
+    assert.equal(env.doc.getElementById("join-screen").hidden, true);
+    assert.equal(env.doc.getElementById("sidebar-room-name").textContent, "general");
+    assert.equal(activeRoomsEl.querySelector('li[data-room="vault"]'), null);
+
+    // 6. Rejoin #ops as active room, then receive "ended" on #ops -> auto-focuses remaining #general
+    ws.sent.length = 0;
+    await env.sandbox.switchRoom("ops");
+    ws._receive({
+      type: "welcome",
+      room: "ops",
+      username: "alice",
+      role: "member",
+      open: true,
+      messageSeq: 0,
+      users: ["alice"],
+      roles: { alice: "member" },
+      history: []
+    });
+    ws.sent.length = 0;
+    ws._receive({ type: "ended", room: "ops", text: "Ops room ended." });
+    assert.deepEqual(ws.sent, [{ type: "focus", room: "general" }]);
+    assert.equal(env.doc.getElementById("join-screen").hidden, true);
+
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "owner",
+      reconnected: true,
+      open: true,
+      messageSeq: 3,
+      users: ["alice"],
+      roles: { alice: "owner" },
+      history: []
+    });
+
+    // Leaving the final remaining room returns to the join screen cleanly
+    ws.sent.length = 0;
+    env.doc.getElementById("text").value = "/leave";
+    env.doc.getElementById("composer").dispatchEvent({ type: "submit" });
+    assert.deepEqual(ws.sent, [{ type: "leave" }]);
+    assert.equal(env.doc.getElementById("join-screen").hidden, false);
+  } finally {
+    env.cleanup();
+  }
+});

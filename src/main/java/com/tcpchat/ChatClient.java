@@ -29,6 +29,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -125,6 +126,7 @@ public final class ChatClient implements WebSocket.Listener {
               /search <query>      search recent messages locally
               /filter <mode>       filter messages (all|whispers|mentions|links)
               /export [md|json] [path]  export recent transcript to a file
+              /leave [room]        leave the specified room (or all rooms)
               /help                show this help
               /quit                disconnect""";
 
@@ -141,6 +143,7 @@ public final class ChatClient implements WebSocket.Listener {
     private final Map<Integer, String> shortToId = new LinkedHashMap<>();
     private int nextShortId = 1;
     private final Set<String> seenMessageIds = new LinkedHashSet<>();
+    private final Set<String> joinedRooms = Collections.synchronizedSet(new LinkedHashSet<>());
     private final ConcurrentHashMap<String, Long> lastTypingPrinted = new ConcurrentHashMap<>();
     private final Object whisperLock = new Object();
     private final URI serverUri;
@@ -642,6 +645,7 @@ public final class ChatClient implements WebSocket.Listener {
                     allowReconnect = true;
                     me = welcome.username() != null ? welcome.username() : "";
                     currentRoom = welcome.room() != null && !welcome.room().isBlank() ? welcome.room() : currentRoom;
+                    joinedRooms.add(currentRoom);
                     // An earlier welcome can arrive after the user requested another switch.
                     pendingSwitchRoom.updateAndGet(target -> currentRoom.equals(target) ? null : target);
                     role = welcome.role() != null && !welcome.role().isBlank() ? welcome.role() : "member";
@@ -705,16 +709,30 @@ public final class ChatClient implements WebSocket.Listener {
                 }
                 case "users" -> {
                     Protocol.UsersPayload users = mapper.treeToValue(root, Protocol.UsersPayload.class);
-                    printUsers(users.users(), users.roles(), users.mutedUsers());
+                    if (users.room() == null || users.room().isBlank() || users.room().equals(currentRoom)) {
+                        printUsers(users.users(), users.roles(), users.mutedUsers());
+                    }
                 }
-                case "system" -> printSystem(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
+                case "system" -> {
+                    Protocol.NoticePayload notice = mapper.treeToValue(root, Protocol.NoticePayload.class);
+                    if (notice != null && (notice.room() == null || notice.room().isBlank() || notice.room().equals(currentRoom))) {
+                        printSystem(notice.text());
+                    }
+                }
                 case "chat", "pm" -> {
                     Protocol.MessagePayload message = mapper.treeToValue(root, Protocol.MessagePayload.class);
-                    printMessage(message, "");
-                    noteSeen(message);
+                    if (message.room() != null && !message.room().isBlank() && !message.room().equals(currentRoom)) {
+                        handleBackgroundRoomMessage(message);
+                    } else {
+                        printMessage(message, "");
+                        noteSeen(message);
+                    }
                 }
                 case "update" -> {
                     Protocol.MessagePayload message = mapper.treeToValue(root, Protocol.MessagePayload.class);
+                    if (message.room() != null && !message.room().isBlank() && !message.room().equals(currentRoom)) {
+                        return;
+                    }
                     if (shouldPrintUpdate(message)) {
                         printMessage(message, colorize(ANSI_DIM, "* Updated "));
                     } else {
@@ -723,41 +741,8 @@ public final class ChatClient implements WebSocket.Listener {
                     noteSeen(message);
                 }
                 case "seen" -> applySeen(mapper.treeToValue(root, Protocol.SeenPayload.class));
-                case "ended" -> {
-                    pendingSwitchRoom.set(null);
-                    joined = false;
-                    allowReconnect = false;
-                    clearSessionTransientState();
-                    printSystem(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
-                    if (!snapshotHistory().isEmpty()) {
-                        printSystem("You can still run /export [md|json] [path] to save recent messages.");
-                    }
-                }
-                case "replaced" -> {
-                    pendingSwitchRoom.set(null);
-                    joined = false;
-                    allowReconnect = false;
-                    clearSessionTransientState();
-                    printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
-                }
-                case "kicked" -> {
-                    pendingSwitchRoom.set(null);
-                    joined = false;
-                    clearSessionTransientState();
-                    printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
-                    System.out.println("Enter username to rejoin:");
-                }
-                case "banned" -> {
-                    pendingSwitchRoom.set(null);
-                    joined = false;
-                    allowReconnect = false;
-                    clearSessionTransientState();
-                    printError(mapper.treeToValue(root, Protocol.NoticePayload.class).text());
-                    if (!snapshotHistory().isEmpty()) {
-                        printSystem("You can still run /export [md|json] [path] to save recent messages.");
-                    }
-                    System.out.println("Switch to another room with /join <room> or quit with /quit.");
-                }
+                case "ended", "replaced", "kicked", "banned", "left" ->
+                        handleRoomMembershipNotice(type, mapper.treeToValue(root, Protocol.NoticePayload.class));
                 case "privacy" -> {
                     Protocol.PrivacyPayload privacy = mapper.treeToValue(root, Protocol.PrivacyPayload.class);
                     privateRoom = privacy.isPrivate();
@@ -1369,6 +1354,13 @@ public final class ChatClient implements WebSocket.Listener {
             case "/help" -> System.out.println(HELP_TEXT);
             case "/room" -> {
                 printSystem("Current room: #" + currentRoom);
+                List<String> rooms;
+                synchronized (joinedRooms) {
+                    rooms = List.copyOf(joinedRooms);
+                }
+                if (rooms.size() > 1) {
+                    printSystem("Joined rooms: " + rooms.stream().map(r -> "#" + r).reduce((a, b) -> a + ", " + b).orElse(""));
+                }
                 if (currentLocked) {
                     printSystem("Room is locked (read-only for regular members).");
                 }
@@ -1385,11 +1377,28 @@ public final class ChatClient implements WebSocket.Listener {
                     String target = Room.normalize(parts[1]);
                     if (target == null) {
                         System.out.println("Invalid room name. Use 1–30 letters, digits, dashes, or underscores.");
+                    } else if (joined && parts.length == 2 && joinedRooms.contains(target) && !target.equals(currentRoom)) {
+                        pendingSwitchRoom.set(target);
+                        send(new Protocol.SimpleRoomRequest("focus", target));
+                        System.out.println("Switching to #" + target + "…");
                     } else {
                         pendingSwitchRoom.set(target);
                         String credential = parts.length > 2 ? parts[2] : "";
                         send(joinPayload(target, me, credential));
                         System.out.println("Switching to #" + target + "…");
+                    }
+                }
+            }
+            case "/leave" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    joinedRooms.clear();
+                    send(new Protocol.SimpleRequest("leave"));
+                } else {
+                    String target = Room.normalize(parts[1]);
+                    if (target == null) {
+                        System.out.println("Invalid room name. Use 1–30 letters, digits, dashes, or underscores.");
+                    } else {
+                        send(new Protocol.SimpleRoomRequest("leave", target));
                     }
                 }
             }
@@ -2456,6 +2465,72 @@ public final class ChatClient implements WebSocket.Listener {
             return Integer.parseInt(raw.trim());
         } catch (NumberFormatException e) {
             return -1;
+        }
+    }
+
+    private void handleBackgroundRoomMessage(Protocol.MessagePayload message) {
+        if (Boolean.TRUE.equals(message.deleted())) {
+            return;
+        }
+        String roomLabel = "#" + message.room();
+        String from = message.from() != null ? message.from() : "unknown";
+        String text = message.text() != null && !message.text().isBlank()
+                ? message.text()
+                : (message.attachment() != null ? "[Attachment: " + message.attachment().name() + "]" : "");
+        if ("pm".equals(message.effectiveType())) {
+            printSystem("[" + roomLabel + "] [PM from " + from + "] " + text);
+        } else if (!Username.same(from, me) && mentionsMe(message.text())) {
+            printSystem("[" + roomLabel + "] Mention from " + from + ": " + text);
+        }
+    }
+
+    private void handleRoomMembershipNotice(String type, Protocol.NoticePayload notice) throws Exception {
+        String targetRoom = notice != null && notice.room() != null && !notice.room().isBlank()
+                ? notice.room()
+                : currentRoom;
+        joinedRooms.remove(targetRoom);
+        String text = notice != null && notice.text() != null ? notice.text() : "";
+        if (!targetRoom.equals(currentRoom)) {
+            if ("ended".equals(type) || "left".equals(type)) {
+                printSystem(text);
+            } else {
+                printError(text);
+            }
+            return;
+        }
+
+        pendingSwitchRoom.set(null);
+        String nextRoom;
+        synchronized (joinedRooms) {
+            nextRoom = joinedRooms.stream().findFirst().orElse(null);
+        }
+        if (nextRoom != null) {
+            if ("ended".equals(type) || "left".equals(type)) {
+                printSystem(text);
+            } else {
+                printError(text);
+            }
+            send(new Protocol.SimpleRoomRequest("focus", nextRoom));
+            return;
+        }
+
+        joined = false;
+        if ("ended".equals(type) || "replaced".equals(type) || "banned".equals(type)) {
+            allowReconnect = false;
+        }
+        clearSessionTransientState();
+        if ("ended".equals(type) || "left".equals(type)) {
+            printSystem(text);
+        } else {
+            printError(text);
+        }
+        if (("ended".equals(type) || "banned".equals(type)) && !snapshotHistory().isEmpty()) {
+            printSystem("You can still run /export [md|json] [path] to save recent messages.");
+        }
+        if ("kicked".equals(type)) {
+            System.out.println("Enter username to rejoin:");
+        } else if ("banned".equals(type)) {
+            System.out.println("Switch to another room with /join <room> or quit with /quit.");
         }
     }
 
