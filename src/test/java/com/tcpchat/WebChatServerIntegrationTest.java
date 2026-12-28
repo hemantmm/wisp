@@ -711,6 +711,113 @@ class WebChatServerIntegrationTest {
         }
     }
 
+    @Test
+    void ephemeralAttachmentsUploadDownloadSecurityHeadersAndWipeOverHttp() throws Exception {
+        try (TestClient alice = connectClient();
+             TestClient bob = connectClient()) {
+            alice.send(Map.of(
+                    "type", "join",
+                    "room", "files",
+                    "username", "alice",
+                    "token", "token-alice-1234",
+                    "lifetime", "1h",
+                    "privateRoom", true,
+                    "password", "secretpass99"
+            ));
+            alice.awaitType("welcome");
+
+            bob.send(Map.of(
+                    "type", "join",
+                    "room", "files",
+                    "username", "bob",
+                    "token", "token-bob-123456",
+                    "password", "secretpass99"
+            ));
+            bob.awaitType("welcome");
+
+            byte[] png = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 10, 20, 30};
+
+            // Unauthenticated upload rejected
+            HttpRequest unauthPost = HttpRequest.newBuilder(baseUri.resolve("/attachments"))
+                    .header("X-Wisp-Room", "files")
+                    .header("X-Wisp-User", "stranger")
+                    .header("X-Wisp-Token", "wrong-token-1234")
+                    .header("X-Wisp-Filename", "a.png")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(png))
+                    .build();
+            assertEquals(401, http.send(unauthPost, HttpResponse.BodyHandlers.ofString()).statusCode());
+
+            // Authenticated upload succeeds and broadcasts chat payload over WebSocket
+            HttpRequest authPost = HttpRequest.newBuilder(baseUri.resolve("/attachments"))
+                    .header("X-Wisp-Room", "files")
+                    .header("X-Wisp-User", "alice")
+                    .header("X-Wisp-Token", "token-alice-1234")
+                    .header("X-Wisp-Kind", "image")
+                    .header("X-Wisp-Filename", "demo.png")
+                    .header("X-Wisp-Mime", "image/png")
+                    .header("X-Wisp-Caption", "Screenshot")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(png))
+                    .build();
+            HttpResponse<String> uploadResp = http.send(authPost, HttpResponse.BodyHandlers.ofString());
+            assertEquals(201, uploadResp.statusCode());
+            Map<String, Object> uploadJson = MAPPER.readValue(uploadResp.body(), MAP_TYPE);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> meta = (Map<String, Object>) uploadJson.get("attachment");
+            String attId = (String) meta.get("id");
+
+            Map<String, Object> chatBroadcast = bob.await(m -> "chat".equals(m.get("type"))
+                    && "Screenshot".equals(m.get("text")));
+            assertNotNull(chatBroadcast.get("attachment"));
+
+            // Authenticated member downloads exact bytes with strict security headers
+            HttpRequest downloadReq = HttpRequest.newBuilder(baseUri.resolve("/attachments/" + attId + "?room=files"))
+                    .header("X-Wisp-Room", "files")
+                    .header("X-Wisp-User", "bob")
+                    .header("X-Wisp-Token", "token-bob-123456")
+                    .GET()
+                    .build();
+            HttpResponse<byte[]> downloadResp = http.send(downloadReq, HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, downloadResp.statusCode());
+            assertEquals("nosniff", downloadResp.headers().firstValue("X-Content-Type-Options").orElse(""));
+            assertEquals("no-store", downloadResp.headers().firstValue("Cache-Control").orElse(""));
+            assertEquals("default-src 'none'", downloadResp.headers().firstValue("Content-Security-Policy").orElse(""));
+            assertEquals("image/png", downloadResp.headers().firstValue("Content-Type").orElse(""));
+            assertTrue(downloadResp.headers().firstValue("Content-Disposition").orElse("").startsWith("inline;"));
+            assertEquals(png.length, downloadResp.body().length);
+
+            // Disguised SVG cannot be served as inline image
+            HttpRequest svgPost = HttpRequest.newBuilder(baseUri.resolve("/attachments"))
+                    .header("X-Wisp-Room", "files")
+                    .header("X-Wisp-User", "alice")
+                    .header("X-Wisp-Token", "token-alice-1234")
+                    .header("X-Wisp-Kind", "image")
+                    .header("X-Wisp-Filename", "evil.svg")
+                    .header("X-Wisp-Mime", "image/svg+xml")
+                    .POST(HttpRequest.BodyPublishers.ofString("<svg onload=alert(1)></svg>"))
+                    .build();
+            HttpResponse<String> svgResp = http.send(svgPost, HttpResponse.BodyHandlers.ofString());
+            assertEquals(201, svgResp.statusCode());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> svgMeta = (Map<String, Object>) MAPPER.readValue(svgResp.body(), MAP_TYPE).get("attachment");
+            assertEquals("file", svgMeta.get("kind"));
+            assertEquals("application/octet-stream", svgMeta.get("mimeType"));
+
+            // Stranger without room token cannot download
+            HttpRequest strangerGet = HttpRequest.newBuilder(baseUri.resolve("/attachments/" + attId + "?room=files"))
+                    .header("X-Wisp-Room", "files")
+                    .header("X-Wisp-User", "stranger")
+                    .header("X-Wisp-Token", "token-stranger-1")
+                    .GET()
+                    .build();
+            assertEquals(401, http.send(strangerGet, HttpResponse.BodyHandlers.ofByteArray()).statusCode());
+
+            // Ending room wipes attachments immediately
+            alice.send(Map.of("type", "end-room"));
+            alice.awaitType("ended");
+            assertEquals(404, http.send(downloadReq, HttpResponse.BodyHandlers.ofByteArray()).statusCode());
+        }
+    }
+
     private TestClient connectClient() {
         return connectClient(wsUri, Map.of());
     }

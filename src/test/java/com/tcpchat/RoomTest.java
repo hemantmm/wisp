@@ -1157,4 +1157,70 @@ class RoomTest {
         assertNull(deleted.poll());
         assertTrue(history.pins().isEmpty());
     }
+
+    @Test
+    void roomAttachmentsEnforceCapsMagicBytesSanitizationEvictionAndRoomCloseWipe() {
+        RoomAttachments store = new RoomAttachments(256, 3);
+
+        // Filename traversal & control chars stripped cleanly
+        assertEquals("secret.png", RoomAttachments.sanitizeFilename("../../etc/..\\secret\r\n.png", "file.bin"));
+        assertEquals("upload.bin", RoomAttachments.sanitizeFilename("///", "upload.bin"));
+
+        // Magic bytes identify genuine PNG vs SVG/HTML spoof attempts
+        byte[] realPng = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4};
+        RoomAttachments.Classification pngClass = RoomAttachments.classify("image", "shot.png", "image/png", realPng, null);
+        assertEquals("image", pngClass.kind());
+        assertEquals("image/png", pngClass.mimeType());
+
+        byte[] svgPayload = "<svg onload=alert(1)></svg>".getBytes(StandardCharsets.UTF_8);
+        RoomAttachments.Classification svgClaim = RoomAttachments.classify("image", "evil.svg", "image/svg+xml", svgPayload, null);
+        assertEquals("file", svgClaim.kind());
+        assertEquals("application/octet-stream", svgClaim.mimeType());
+
+        // Snippet classification tracks line count & bounded preview
+        String longCode = "line 1\nline 2\n" + "x".repeat(400);
+        byte[] snippetBytes = longCode.getBytes(StandardCharsets.UTF_8);
+        RoomAttachments.Classification snipClass = RoomAttachments.classify("snippet", "app.log", "text/plain", snippetBytes, "log");
+        assertEquals("snippet", snipClass.kind());
+        assertEquals(3, snipClass.lineCount());
+        assertTrue(snipClass.preview().length() <= RoomAttachments.MAX_PREVIEW_CHARS);
+
+        // Room-budget eviction preserves pinned attachment and evicts oldest unpinned
+        byte[] chunk80 = new byte[80];
+        chunk80[0] = (byte) 0x89;
+        chunk80[1] = 0x50;
+        chunk80[2] = 0x4E;
+        chunk80[3] = 0x47;
+        chunk80[4] = 0x0D;
+        chunk80[5] = 0x0A;
+        chunk80[6] = 0x1A;
+        chunk80[7] = 0x0A;
+        RoomAttachments.Classification c80 = RoomAttachments.classify("image", "p1.png", "image/png", chunk80, null);
+        assertNotNull(store.store("a1", c80, chunk80, "u1", "alice", null, null, id -> "a1".equals(id)));
+        assertNotNull(store.store("a2", c80, chunk80, "u1", "alice", null, null, id -> "a1".equals(id)));
+        assertNotNull(store.store("a3", c80, chunk80, "u1", "alice", null, null, id -> "a1".equals(id)));
+        // Adding 4th exceeds 256-byte cap & 3-item cap: evicts unpinned a2, preserves pinned a1
+        assertNotNull(store.store("a4", c80, chunk80, "u1", "alice", null, null, id -> "a1".equals(id)));
+        assertNotNull(store.get("a1"));
+        assertNull(store.get("a2"));
+        assertNotNull(store.get("a3"));
+        assertNotNull(store.get("a4"));
+
+        // Room.endRoom (closeLocked) wipes all stored attachments immediately
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Room room = new Room("files", scheduler, null);
+            ChatConnection conn = payload -> {};
+            room.registry().claim("alice", "token-alice-1234", conn);
+            assertTrue(room.open("alice", "1h"));
+            assertNotNull(room.attachments().store("att-1", c80, chunk80, "u1", "alice", null, null, id -> false));
+            assertEquals(1, room.attachments().count());
+            room.endRoom(false);
+            assertEquals(0, room.attachments().count());
+            assertEquals(0L, room.attachments().totalBytes());
+            assertNull(room.attachments().get("att-1"));
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
 }

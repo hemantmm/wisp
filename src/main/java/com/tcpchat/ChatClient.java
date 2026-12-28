@@ -14,6 +14,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.net.http.HttpClient;
@@ -90,6 +91,10 @@ public final class ChatClient implements WebSocket.Listener {
               /react <id> <emoji>  toggle a reaction
               /poll "Q?" "A" "B"   create a live poll (2–6 options)
               /vote <id> <option>  vote or change vote on a poll
+              /attach <path> [msg] attach an image or file (up to 2 MB)
+              /snippet <path|text> share a code/log snippet (up to 256 KB)
+              /view <id>           view an uploaded snippet in terminal
+              /download <id> [out] download an attached file or image
               /kick <user>         remove a user from the room
               /ban <user>          ban a user's account, device, and IP
               /unban <user>        unban a user (owner/mod)
@@ -171,6 +176,7 @@ public final class ChatClient implements WebSocket.Listener {
     private volatile String requestedLifetime = "";
     private volatile boolean createPrivate;
     private volatile String createPassword = "";
+    private volatile String cachedDeviceToken;
     private volatile boolean privateRoom;
     private volatile boolean userInitiatedClose;
     private volatile boolean allowReconnect = true;
@@ -880,6 +886,9 @@ public final class ChatClient implements WebSocket.Listener {
             if (isPoll) {
                 printPoll(data.poll(), shortNum > 0 ? "#" + shortNum : id);
             }
+            if (data.attachment() != null) {
+                printAttachment(data.attachment(), shortNum > 0 ? "#" + shortNum : id);
+            }
             printPreview(data.preview());
             boolean hasReactions = printReactions(data.reactions());
             if (!prefix.isEmpty() && !hasReactions && !isPoll) {
@@ -887,6 +896,36 @@ public final class ChatClient implements WebSocket.Listener {
             }
         }
         printSeen(data.seen(), from);
+    }
+
+    private void printAttachment(Protocol.AttachmentMeta att, String ref) {
+        String kindLabel = switch (String.valueOf(att.kind())) {
+            case "image" -> "Image";
+            case "snippet" -> "Snippet";
+            default -> "File";
+        };
+        StringBuilder details = new StringBuilder();
+        if (att.lineCount() != null) {
+            details.append(att.lineCount()).append(att.lineCount() == 1 ? " line, " : " lines, ");
+        }
+        if (att.language() != null && !att.language().isBlank()) {
+            details.append(att.language()).append(", ");
+        }
+        details.append(formatByteSize(att.sizeBytes()));
+        System.out.println("  " + colorize(ANSI_SYSTEM, "[" + kindLabel + ": " + att.name() + "]")
+                + colorize(ANSI_DIM, " (" + details + ")"));
+        if ("snippet".equals(att.kind()) && att.preview() != null && !att.preview().isBlank()) {
+            String firstLine = att.preview().replace("\r\n", "\n").replace('\r', '\n');
+            if (firstLine.length() > 140) {
+                firstLine = firstLine.substring(0, 139) + "…";
+            }
+            System.out.println(colorize(ANSI_DIM, "  Preview: " + firstLine.replace("\n", " ⏎ ")));
+            if (ref != null && !ref.isBlank()) {
+                System.out.println(colorize(ANSI_DIM, "  View with /view " + ref + " or /download " + ref + " [path]"));
+            }
+        } else if (ref != null && !ref.isBlank()) {
+            System.out.println(colorize(ANSI_DIM, "  Download with /download " + ref + " [path]"));
+        }
     }
 
     private void printPoll(Protocol.PollData poll, String ref) {
@@ -1493,6 +1532,28 @@ public final class ChatClient implements WebSocket.Listener {
                     }
                 }
             }
+            case "/attach" -> {
+                int space = line.indexOf(' ');
+                String arg = space > 0 ? line.substring(space + 1).trim() : "";
+                handleAttachCommand(arg);
+            }
+            case "/snippet" -> {
+                int space = line.indexOf(' ');
+                String arg = space > 0 ? line.substring(space + 1).trim() : "";
+                handleSnippetCommand(arg);
+            }
+            case "/view" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    System.out.println("Usage: /view <#num|id>");
+                } else {
+                    handleViewAttachmentCommand(parts[1]);
+                }
+            }
+            case "/download" -> {
+                int space = line.indexOf(' ');
+                String arg = space > 0 ? line.substring(space + 1).trim() : "";
+                handleDownloadAttachmentCommand(arg);
+            }
             case "/pin" -> {
                 if (parts.length < 2 || parts[1].isBlank()) {
                     System.out.println("Usage: /pin <#num|id>");
@@ -1698,6 +1759,11 @@ public final class ChatClient implements WebSocket.Listener {
             if (msg.preview().site() != null) haystack.append(msg.preview().site()).append('\n');
             if (msg.preview().url() != null) haystack.append(msg.preview().url()).append('\n');
         }
+        if (msg.attachment() != null) {
+            if (msg.attachment().name() != null) haystack.append(msg.attachment().name()).append('\n');
+            if (msg.attachment().language() != null) haystack.append(msg.attachment().language()).append('\n');
+            if (msg.attachment().preview() != null) haystack.append(msg.attachment().preview()).append('\n');
+        }
         return haystack.toString().toLowerCase(Locale.ROOT).contains(needle);
     }
 
@@ -1811,6 +1877,11 @@ public final class ChatClient implements WebSocket.Listener {
             } else {
                 out.append(data.text() != null ? data.text() : "").append('\n');
             }
+            if (!deleted && data.attachment() != null) {
+                Protocol.AttachmentMeta att = data.attachment();
+                out.append("\n- Attachment (").append(att.kind()).append("): `")
+                        .append(att.name()).append("` (").append(formatByteSize(att.sizeBytes())).append(")\n");
+            }
             if (!deleted && data.preview() != null && data.preview().url() != null && !data.preview().url().isBlank()) {
                 String label = nonBlank(data.preview().title());
                 if (label.isEmpty()) label = nonBlank(data.preview().site());
@@ -1851,6 +1922,9 @@ public final class ChatClient implements WebSocket.Listener {
             item.put("seen", data.seen());
             if (!Boolean.TRUE.equals(data.deleted()) && data.poll() != null) {
                 item.put("poll", data.poll());
+            }
+            if (!Boolean.TRUE.equals(data.deleted()) && data.attachment() != null) {
+                item.put("attachment", data.attachment());
             }
             normalized.add(item);
         }
@@ -1998,7 +2072,281 @@ public final class ChatClient implements WebSocket.Listener {
 
     Protocol.JoinRequest joinPayload(String room, String username, String credential) {
         return Protocol.JoinRequest.of(
-                room, username, deviceToken(), requestedLifetime, createPrivate, createPassword, credential);
+                room, username, resolvedDeviceToken(), requestedLifetime, createPrivate, createPassword, credential);
+    }
+
+    private String resolvedDeviceToken() {
+        String existing = cachedDeviceToken;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (this) {
+            if (cachedDeviceToken == null) {
+                cachedDeviceToken = deviceToken();
+            }
+            return cachedDeviceToken;
+        }
+    }
+
+    private void handleAttachCommand(String rawArg) {
+        String[] parsed = splitLeadingPathAndRest(rawArg);
+        if (parsed == null || parsed[0].isEmpty()) {
+            System.out.println("Usage: /attach <file-path> [caption]");
+            return;
+        }
+        Path path = Path.of(parsed[0]);
+        if (!Files.isRegularFile(path)) {
+            printError("File not found: " + parsed[0]);
+            return;
+        }
+        try {
+            long size = Files.size(path);
+            if (size == 0) {
+                printError("Attachment is empty.");
+                return;
+            }
+            if (size > RoomAttachments.MAX_ATTACHMENT_BYTES) {
+                printError("Files can be at most " + (RoomAttachments.MAX_ATTACHMENT_BYTES / (1024 * 1024)) + " MB.");
+                return;
+            }
+            byte[] bytes = Files.readAllBytes(path);
+            String filename = path.getFileName() != null ? path.getFileName().toString() : "attachment.bin";
+            String mime = Files.probeContentType(path);
+            uploadAttachmentViaHttp("file", filename, mime, null, parsed[1], bytes);
+        } catch (IOException e) {
+            printError("Could not read file: " + errorDetail(e));
+        }
+    }
+
+    private void handleSnippetCommand(String rawArg) {
+        if (rawArg == null || rawArg.isBlank()) {
+            System.out.println("Usage: /snippet <file-path | text>");
+            return;
+        }
+        String[] parsed = splitLeadingPathAndRest(rawArg);
+        if (parsed != null && !parsed[0].isEmpty()) {
+            Path candidate = Path.of(parsed[0]);
+            if (Files.isRegularFile(candidate)) {
+                try {
+                    long size = Files.size(candidate);
+                    if (size > RoomAttachments.MAX_SNIPPET_BYTES) {
+                        printError("Snippets can be at most " + (RoomAttachments.MAX_SNIPPET_BYTES / 1024) + " KB.");
+                        return;
+                    }
+                    byte[] bytes = Files.readAllBytes(candidate);
+                    String filename = candidate.getFileName() != null ? candidate.getFileName().toString() : "snippet.txt";
+                    String lang = inferSnippetLanguage(filename);
+                    uploadAttachmentViaHttp("snippet", filename, "text/plain", lang, parsed[1], bytes);
+                    return;
+                } catch (IOException e) {
+                    printError("Could not read snippet file: " + errorDetail(e));
+                    return;
+                }
+            }
+        }
+        byte[] bytes = rawArg.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > RoomAttachments.MAX_SNIPPET_BYTES) {
+            printError("Snippets can be at most " + (RoomAttachments.MAX_SNIPPET_BYTES / 1024) + " KB.");
+            return;
+        }
+        uploadAttachmentViaHttp("snippet", "snippet.txt", "text/plain", "text", "", bytes);
+    }
+
+    private void uploadAttachmentViaHttp(String kind, String filename, String mime, String language,
+                                         String caption, byte[] bytes) {
+        try {
+            URI uri = httpBaseUri().resolve("/attachments");
+            HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
+                    .timeout(Duration.ofSeconds(15))
+                    .header("Content-Type", mime != null && !mime.isBlank() ? mime : "application/octet-stream")
+                    .header("X-Wisp-Room", urlEncodeHeader(currentRoom))
+                    .header("X-Wisp-User", urlEncodeHeader(me))
+                    .header("X-Wisp-Token", resolvedDeviceToken())
+                    .header("X-Wisp-Kind", urlEncodeHeader(kind))
+                    .header("X-Wisp-Filename", urlEncodeHeader(filename))
+                    .header("X-Wisp-Mime", urlEncodeHeader(mime != null ? mime : "application/octet-stream"));
+            if (language != null && !language.isBlank()) {
+                builder.header("X-Wisp-Language", urlEncodeHeader(language));
+            }
+            if (caption != null && !caption.isBlank()) {
+                builder.header("X-Wisp-Caption", urlEncodeHeader(caption));
+            }
+            String whisperTarget;
+            synchronized (whisperLock) {
+                whisperTarget = whisperTo;
+            }
+            if (whisperTarget != null && !whisperTarget.isBlank()) {
+                builder.header("X-Wisp-To", urlEncodeHeader(whisperTarget));
+            }
+            HttpResponse<String> response = httpClient.send(
+                    builder.POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                printHttpError("Upload failed", response.statusCode(), response.body());
+            }
+        } catch (Exception e) {
+            printError("Upload failed: " + errorDetail(e));
+        }
+    }
+
+    private void handleViewAttachmentCommand(String idToken) {
+        Protocol.AttachmentMeta att = findAttachmentForMessage(idToken);
+        if (att == null) {
+            return;
+        }
+        if (!"snippet".equals(att.kind()) && (att.mimeType() == null || !att.mimeType().startsWith("text/"))) {
+            printError("Only text/snippet attachments can be viewed in terminal. Use /download.");
+            return;
+        }
+        byte[] bytes = fetchAttachmentBytes(att.id());
+        if (bytes == null) {
+            return;
+        }
+        String text = new String(bytes, StandardCharsets.UTF_8);
+        printSystem("Snippet " + att.name() + " (" + formatByteSize(bytes.length) + "):");
+        System.out.println(text);
+    }
+
+    private void handleDownloadAttachmentCommand(String rawArg) {
+        String[] parsed = splitLeadingPathAndRest(rawArg);
+        if (parsed == null || parsed[0].isEmpty()) {
+            System.out.println("Usage: /download <#num|id> [output-path]");
+            return;
+        }
+        Protocol.AttachmentMeta att = findAttachmentForMessage(parsed[0]);
+        if (att == null) {
+            return;
+        }
+        byte[] bytes = fetchAttachmentBytes(att.id());
+        if (bytes == null) {
+            return;
+        }
+        String destArg = stripOuterQuotes(parsed[1]);
+        Path dest = destArg.isEmpty()
+                ? Path.of(RoomAttachments.sanitizeFilename(att.name(), "attachment.bin"))
+                : Path.of(destArg);
+        try {
+            if (dest.getParent() != null) {
+                Files.createDirectories(dest.getParent());
+            }
+            Files.write(dest, bytes);
+            printSystem("Saved " + att.name() + " (" + formatByteSize(bytes.length) + ") to " + dest.toAbsolutePath());
+        } catch (IOException e) {
+            printError("Could not save file: " + errorDetail(e));
+        }
+    }
+
+    private Protocol.AttachmentMeta findAttachmentForMessage(String rawToken) {
+        String targetId = resolveMessageId(rawToken);
+        Protocol.MessagePayload targetMsg;
+        synchronized (recentMessages) {
+            targetMsg = recentMessages.get(targetId);
+            if (targetMsg == null) {
+                for (Protocol.MessagePayload pin : pinnedMessages) {
+                    if (Objects.equals(pin.id(), targetId)) {
+                        targetMsg = pin;
+                        break;
+                    }
+                }
+            }
+        }
+        if (targetMsg == null || Boolean.TRUE.equals(targetMsg.deleted()) || targetMsg.attachment() == null) {
+            printError("Attachment not found for " + rawToken + ".");
+            return null;
+        }
+        return targetMsg.attachment();
+    }
+
+    private byte[] fetchAttachmentBytes(String attachmentId) {
+        try {
+            URI uri = httpBaseUri().resolve(
+                    "/attachments/" + URLEncoder.encode(attachmentId, StandardCharsets.UTF_8)
+                            + "?room=" + URLEncoder.encode(currentRoom, StandardCharsets.UTF_8));
+            HttpRequest req = HttpRequest.newBuilder(uri)
+                    .timeout(Duration.ofSeconds(15))
+                    .header("X-Wisp-Room", urlEncodeHeader(currentRoom))
+                    .header("X-Wisp-User", urlEncodeHeader(me))
+                    .header("X-Wisp-Token", resolvedDeviceToken())
+                    .GET()
+                    .build();
+            HttpResponse<byte[]> response = httpClient.send(req, HttpResponse.BodyHandlers.ofByteArray());
+            if (response.statusCode() != 200) {
+                String msg = response.body() != null ? new String(response.body(), StandardCharsets.UTF_8) : "";
+                printHttpError("Download failed", response.statusCode(), msg);
+                return null;
+            }
+            return response.body();
+        } catch (Exception e) {
+            printError("Download failed: " + errorDetail(e));
+            return null;
+        }
+    }
+
+    private void printHttpError(String action, int status, String body) {
+        if (body != null && !body.isBlank()) {
+            try {
+                JsonNode node = mapper.readTree(body);
+                if (node.hasNonNull("error")) {
+                    printError(node.get("error").asText());
+                    return;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        printError(action + " (HTTP " + status + ").");
+    }
+
+    private static String[] splitLeadingPathAndRest(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        char first = trimmed.charAt(0);
+        if (first == '"' || first == '\'') {
+            int end = trimmed.indexOf(first, 1);
+            if (end > 1) {
+                return new String[]{trimmed.substring(1, end), trimmed.substring(end + 1).trim()};
+            }
+        }
+        int space = trimmed.indexOf(' ');
+        if (space < 0) {
+            return new String[]{trimmed, ""};
+        }
+        return new String[]{trimmed.substring(0, space), trimmed.substring(space + 1).trim()};
+    }
+
+    private static String stripOuterQuotes(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String s = raw.trim();
+        if (s.length() >= 2 && ((s.startsWith("\"") && s.endsWith("\""))
+                || (s.startsWith("'") && s.endsWith("'")))) {
+            return s.substring(1, s.length() - 1).trim();
+        }
+        return s;
+    }
+
+    private static String urlEncodeHeader(String value) {
+        return URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8);
+    }
+
+    private static String inferSnippetLanguage(String filename) {
+        int dot = filename.lastIndexOf('.');
+        if (dot < 0 || dot == filename.length() - 1) {
+            return "text";
+        }
+        return filename.substring(dot + 1).toLowerCase(Locale.ROOT);
+    }
+
+    private static String formatByteSize(long bytes) {
+        if (bytes < 1024) {
+            return bytes + " B";
+        }
+        if (bytes < 1024 * 1024) {
+            return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        }
+        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
     }
 
     void listActiveRooms() {

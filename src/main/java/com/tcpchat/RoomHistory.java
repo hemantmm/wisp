@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 final class RoomHistory {
     static final int MAX_PINS = 5;
@@ -46,6 +47,7 @@ final class RoomHistory {
         private Map<String, List<String>> reactions;
         private List<String> seen;
         private PollState poll;
+        private Protocol.AttachmentMeta attachment;
 
         private static final class PollState {
             private final String question;
@@ -100,6 +102,7 @@ final class RoomHistory {
             if (payload.poll() != null) {
                 this.poll = new PollState(payload.poll());
             }
+            this.attachment = payload.attachment();
         }
 
         private Protocol.MessagePayload toPayload() {
@@ -128,15 +131,48 @@ final class RoomHistory {
                     deleted ? Boolean.TRUE : null,
                     reactionsSnapshot,
                     seenSnapshot,
-                    poll != null ? poll.toData() : null);
+                    poll != null ? poll.toData() : null,
+                    attachment);
         }
     }
 
+    private final Consumer<String> onAttachmentRemoved;
     private final LinkedHashMap<String, Entry> messages = new LinkedHashMap<>();
     private final LinkedHashMap<String, Protocol.MessagePayload> pinnedMessages = new LinkedHashMap<>();
     private final Deque<String> publicOrder = new ArrayDeque<>();
     private final Deque<String> privateOrder = new ArrayDeque<>();
     private long publicSeq;
+
+    RoomHistory() {
+        this(null);
+    }
+
+    RoomHistory(Consumer<String> onAttachmentRemoved) {
+        this.onAttachmentRemoved = onAttachmentRemoved;
+    }
+
+    private void notifyAttachmentRemoved(List<String> droppedIds) {
+        if (onAttachmentRemoved != null && droppedIds != null) {
+            for (String attId : droppedIds) {
+                if (attId != null && !attId.isBlank()) {
+                    onAttachmentRemoved.accept(attId);
+                }
+            }
+        }
+    }
+
+    synchronized Set<String> pinnedAttachmentIds() {
+        if (pinnedMessages.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> ids = new LinkedHashSet<>();
+        for (Protocol.MessagePayload pin : pinnedMessages.values()) {
+            if (pin.attachment() != null && pin.attachment().id() != null) {
+                ids.add(pin.attachment().id());
+            }
+        }
+        return Set.copyOf(ids);
+    }
 
     synchronized void clear() {
         messages.clear();
@@ -150,21 +186,26 @@ final class RoomHistory {
         return publicSeq;
     }
 
-    synchronized void add(Protocol.MessagePayload message) {
+    void add(Protocol.MessagePayload message) {
         add(message, null, null);
     }
 
-    synchronized void add(Protocol.MessagePayload message, String fromId, String toId) {
+    void add(Protocol.MessagePayload message, String fromId, String toId) {
+        List<String> dropped = addLocked(message, fromId, toId);
+        notifyAttachmentRemoved(dropped);
+    }
+
+    private synchronized List<String> addLocked(Protocol.MessagePayload message, String fromId, String toId) {
         if (message == null) {
-            return;
+            return List.of();
         }
         String text = message.text();
         if (text != null && text.length() > MessageGuard.MAX_TEXT) {
-            return;
+            return List.of();
         }
         String messageId = message.id();
         if (messageId == null || messageId.isBlank()) {
-            return;
+            return List.of();
         }
         boolean isPrivate = "pm".equals(message.type());
         if (!isPrivate) {
@@ -178,9 +219,18 @@ final class RoomHistory {
         messages.put(messageId, new Entry(message, fromId, toId));
         Deque<String> queue = isPrivate ? privateOrder : publicOrder;
         queue.addLast(messageId);
+        List<String> dropped = null;
         while (queue.size() > MessageGuard.HISTORY_LIMIT) {
-            messages.remove(queue.removeFirst());
+            String evictedId = queue.removeFirst();
+            Entry removed = messages.remove(evictedId);
+            if (removed != null && removed.attachment != null && !pinnedMessages.containsKey(evictedId)) {
+                if (dropped == null) {
+                    dropped = new ArrayList<>();
+                }
+                dropped.add(removed.attachment.id());
+            }
         }
+        return dropped != null ? dropped : List.of();
     }
 
     synchronized Participants participantsOf(String id) {
@@ -211,6 +261,9 @@ final class RoomHistory {
             return null;
         }
         String text = message.text == null ? "" : message.text;
+        if (text.isEmpty() && message.attachment != null) {
+            text = "[Attachment: " + message.attachment.name() + "]";
+        }
         if (text.length() > 140) {
             text = text.substring(0, 140);
         }
@@ -269,16 +322,25 @@ final class RoomHistory {
         return payload;
     }
 
-    synchronized Protocol.MessagePayload delete(String id, String username) {
+    Protocol.MessagePayload delete(String id, String username) {
         return delete(id, null, username);
     }
 
-    synchronized Protocol.MessagePayload delete(String id, String participantId, String username) {
-        Entry message = owned(id, participantId, username);
-        if (message == null) {
-            return null;
+    Protocol.MessagePayload delete(String id, String participantId, String username) {
+        String droppedAttId = null;
+        Protocol.MessagePayload result;
+        synchronized (this) {
+            Entry message = owned(id, participantId, username);
+            if (message == null) {
+                return null;
+            }
+            droppedAttId = message.attachment != null ? message.attachment.id() : null;
+            result = markDeletedLocked(message);
         }
-        return markDeleted(message);
+        if (droppedAttId != null) {
+            notifyAttachmentRemoved(List.of(droppedAttId));
+        }
+        return result;
     }
 
     synchronized Protocol.MessagePayload messageForUser(String id, String username) {
@@ -290,20 +352,30 @@ final class RoomHistory {
         return message == null || !visible(message, participantId, username) ? null : message.toPayload();
     }
 
-    synchronized Protocol.MessagePayload deleteByModerator(String id) {
-        Entry message = messages.get(id);
-        if (message == null || message.deleted || !"chat".equals(message.type)) {
-            return null;
+    Protocol.MessagePayload deleteByModerator(String id) {
+        String droppedAttId;
+        Protocol.MessagePayload result;
+        synchronized (this) {
+            Entry message = messages.get(id);
+            if (message == null || message.deleted || !"chat".equals(message.type)) {
+                return null;
+            }
+            droppedAttId = message.attachment != null ? message.attachment.id() : null;
+            result = markDeletedLocked(message);
         }
-        return markDeleted(message);
+        if (droppedAttId != null) {
+            notifyAttachmentRemoved(List.of(droppedAttId));
+        }
+        return result;
     }
 
-    private Protocol.MessagePayload markDeleted(Entry message) {
+    private Protocol.MessagePayload markDeletedLocked(Entry message) {
         message.deleted = true;
         message.text = "";
         message.preview = null;
         message.reactions = null;
         message.poll = null;
+        message.attachment = null;
         pinnedMessages.remove(message.id);
         return message.toPayload();
     }
@@ -329,11 +401,24 @@ final class RoomHistory {
         return PinStatus.PINNED;
     }
 
-    synchronized boolean unpin(String id) {
-        if (id == null || id.isBlank()) {
-            return false;
+    boolean unpin(String id) {
+        String droppedAttId = null;
+        synchronized (this) {
+            if (id == null || id.isBlank()) {
+                return false;
+            }
+            Protocol.MessagePayload removed = pinnedMessages.remove(id);
+            if (removed == null) {
+                return false;
+            }
+            if (removed.attachment() != null && !messages.containsKey(id)) {
+                droppedAttId = removed.attachment().id();
+            }
         }
-        return pinnedMessages.remove(id) != null;
+        if (droppedAttId != null) {
+            notifyAttachmentRemoved(List.of(droppedAttId));
+        }
+        return true;
     }
 
     synchronized boolean isPinned(String id) {
@@ -603,6 +688,10 @@ final class RoomHistory {
         }
         return matches(message.fromId, message.from, participantId, username)
                 || matches(message.toId, message.to, participantId, username);
+    }
+
+    static boolean matchesIdentity(String storedId, String storedName, String actorId, String actorName) {
+        return matches(storedId, storedName, actorId, actorName);
     }
 
     private static boolean matches(String storedId, String storedName, String actorId, String actorName) {

@@ -858,4 +858,92 @@ class WebChatServerTest {
             server.stop();
         }
     }
+
+    @Test
+    void ephemeralAttachmentsEnforceRoomAuthWhisperIsolationModerationCapsAndWipe() throws Exception {
+        AtomicLong now = new AtomicLong(1_000L);
+        WebChatServer server = new WebChatServer(new MessageGuard(now::get), new LinkPreviews());
+        try {
+            FakeEndpoint alice = new FakeEndpoint("alice");
+            FakeEndpoint bob = new FakeEndpoint("bob");
+            FakeEndpoint carol = new FakeEndpoint("carol");
+
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"vault\",\"username\":\"alice\",\"token\":\"token-alice-1234\",\"lifetime\":\"1h\",\"privateRoom\":true,\"password\":\"secretpass99\"}");
+            awaitWelcome(alice);
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"vault\",\"username\":\"bob\",\"token\":\"token-bob-123456\",\"password\":\"secretpass99\"}");
+            awaitWelcome(bob);
+            server.handleMessage(carol.ctx,
+                    "{\"type\":\"join\",\"room\":\"vault\",\"username\":\"carol\",\"token\":\"token-carol-1234\",\"password\":\"secretpass99\"}");
+            awaitWelcome(carol);
+
+            byte[] png = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6};
+
+            // Unauthorized stranger or spoofed username cannot upload
+            WebChatServer.AttachmentResult badAuth = server.uploadAttachment(
+                    "vault", "bob", "wrong-token-0000", "image", "a.png", "image/png", null, null, null, png);
+            assertEquals(401, badAuth.status());
+
+            // Oversized snippet (> MAX_SNIPPET_BYTES) rejected
+            byte[] hugeSnippet = new byte[RoomAttachments.MAX_SNIPPET_BYTES + 1];
+            WebChatServer.AttachmentResult tooBig = server.uploadAttachment(
+                    "vault", "alice", "token-alice-1234", "snippet", "huge.txt", "text/plain", "java", null, null, hugeSnippet);
+            assertEquals(413, tooBig.status());
+
+            // Alice uploads public PNG screenshot -> broadcast to room with attachment meta, downloadable only by room members
+            bob.sent.clear();
+            WebChatServer.AttachmentResult publicUpload = server.uploadAttachment(
+                    "vault", "alice", "token-alice-1234", "image", "screen.png", "image/png", null, "See log", null, png);
+            assertEquals(201, publicUpload.status());
+            String publicAttId = publicUpload.attachment().id();
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"type\":\"chat\"") && s.contains(publicAttId) && s.contains("See log")));
+
+            assertEquals(200, server.downloadAttachment("vault", publicAttId, "bob", "token-bob-123456").status());
+            assertEquals(401, server.downloadAttachment("vault", publicAttId, "stranger", "token-stranger-1").status());
+
+            // Whisper attachment from Alice to Bob is blocked for third room member Carol
+            carol.sent.clear();
+            bob.sent.clear();
+            byte[] secretSnippet = ("stack line 1\n".repeat(250)).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            WebChatServer.AttachmentResult pmUpload = server.uploadAttachment(
+                    "vault", "alice", "token-alice-1234", "snippet", "trace.log", "text/plain", "text", null, "bob", secretSnippet);
+            assertEquals(201, pmUpload.status());
+            String pmAttId = pmUpload.attachment().id();
+            assertFalse(carol.sent.stream().anyMatch(s -> s.contains(pmAttId)));
+            assertTrue(bob.sent.stream().anyMatch(s -> s.contains("\"type\":\"pm\"") && s.contains(pmAttId)));
+            assertEquals(200, server.downloadAttachment("vault", pmAttId, "bob", "token-bob-123456").status());
+            assertEquals(403, server.downloadAttachment("vault", pmAttId, "carol", "token-carol-1234").status());
+
+            // Kicked/banned/muted/locked users cannot upload or download
+            server.handleMessage(alice.ctx, "{\"type\":\"ban\",\"to\":\"carol\"}");
+            assertEquals(401, server.downloadAttachment("vault", publicAttId, "carol", "token-carol-1234").status());
+
+            server.handleMessage(alice.ctx, "{\"type\":\"lock\"}");
+            WebChatServer.AttachmentResult lockedUpload = server.uploadAttachment(
+                    "vault", "bob", "token-bob-123456", "file", "note.txt", "text/plain", null, null, null, new byte[]{65, 66});
+            assertEquals(403, lockedUpload.status());
+
+            // Deleting the message immediately removes attachment bytes from memory
+            server.handleMessage(alice.ctx, "{\"type\":\"delete\",\"id\":\"" + publicUpload.messageId() + "\"}");
+            assertEquals(404, server.downloadAttachment("vault", publicAttId, "bob", "token-bob-123456").status());
+
+            // Ending room wipes remaining attachments immediately
+            server.handleMessage(alice.ctx, "{\"type\":\"end-room\"}");
+            assertEquals(404, server.downloadAttachment("vault", pmAttId, "bob", "token-bob-123456").status());
+        } finally {
+            server.stop();
+        }
+    }
+
+    private static void awaitWelcome(FakeEndpoint endpoint) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 3_000L;
+        while (System.currentTimeMillis() < deadline) {
+            if (endpoint.sent.stream().anyMatch(s -> s.contains("\"type\":\"welcome\""))) {
+                return;
+            }
+            Thread.sleep(10L);
+        }
+        throw new AssertionError("Timed out waiting for welcome frame: " + endpoint.sent);
+    }
 }

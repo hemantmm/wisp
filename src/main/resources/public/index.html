@@ -235,11 +235,19 @@
             <button type="button" id="whisper-clear" class="whisper-clear" aria-label="Exit whisper mode" title="Return to public room chat">×</button>
           </span>
         </div>
+        <div id="attachment-banner" class="attachment-banner" hidden>
+          <span id="attachment-chip" class="attachment-chip">
+            <span id="attachment-chip-label"></span>
+            <button type="button" id="attachment-clear" class="whisper-clear" aria-label="Remove attachment" title="Remove attachment">×</button>
+          </span>
+        </div>
         <div id="compose-context" hidden>
           <p id="compose-label"></p>
           <button type="button" id="compose-cancel">Cancel</button>
         </div>
         <div class="compose-row">
+          <input id="attach-input" type="file" hidden>
+          <button type="button" id="attach-btn" class="attach-btn" title="Attach image or file (max 2 MB), or paste screenshot / long log" aria-label="Attach image or file">📎</button>
           <textarea id="text" aria-autocomplete="list" aria-controls="slash-menu" rows="1" autocomplete="off" enterkeyhint="send" maxlength="2000" placeholder="Message #general"></textarea>
           <button type="submit">Send</button>
         </div>

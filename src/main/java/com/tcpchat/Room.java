@@ -39,7 +39,8 @@ public final class Room {
 
     private final String name;
     private final ClientRegistry registry = new ClientRegistry();
-    private final RoomHistory history = new RoomHistory();
+    private final RoomAttachments attachments = new RoomAttachments();
+    private final RoomHistory history = new RoomHistory(attachments::remove);
     private final ScheduledExecutorService scheduler;
     private final Consumer<Room> onClosed;
     private final long idleEmptyMs;
@@ -104,6 +105,10 @@ public final class Room {
 
     public RoomHistory history() {
         return history;
+    }
+
+    RoomAttachments attachments() {
+        return attachments;
     }
 
     public String roleOf(String username) {
@@ -346,6 +351,7 @@ public final class Room {
             lastSlowModeSentAt.clear();
             slowModeSeconds = 0;
             locked = false;
+            attachments.clear();
             authorizedUsers.clear();
             inviteTokens.clear();
             if (privateRoom) {
@@ -856,6 +862,7 @@ public final class Room {
         bannedUsers.clear();
         knownIps.clear();
         lastSlowModeSentAt.clear();
+        attachments.clear();
         authorizedUsers.clear();
         inviteTokens.clear();
         if (expiryTask != null) {

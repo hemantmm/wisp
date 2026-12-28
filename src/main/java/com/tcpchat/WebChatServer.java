@@ -7,9 +7,14 @@ import io.javalin.http.ForbiddenResponse;
 import io.javalin.http.staticfiles.Location;
 import io.javalin.websocket.WsContext;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -117,6 +122,7 @@ public final class WebChatServer {
 
     void start(int port) {
         Javalin server = Javalin.create(config -> {
+            config.http.maxRequestSize = 3L * 1024 * 1024;
             config.staticFiles.add("/public", Location.CLASSPATH);
             if (originPolicy.allowsAnyOrigin()) {
                 config.bundledPlugins.enableCors(cors -> cors.addRule(rule -> rule.anyHost()));
@@ -150,6 +156,9 @@ public final class WebChatServer {
         });
 
         server.get("/rooms", ctx -> ctx.json(roomManager.listActiveRooms()));
+
+        server.post("/attachments", this::handleHttpAttachmentUpload);
+        server.get("/attachments/{id}", this::handleHttpAttachmentDownload);
 
         server.get("/r/{room}", ctx -> {
             String room = ctx.pathParam("room");
@@ -1542,11 +1551,265 @@ public final class WebChatServer {
         return Protocol.NoticePayload.system(text);
     }
 
+    record AttachmentResult(
+            int status,
+            String messageId,
+            Protocol.AttachmentMeta attachment,
+            byte[] bytes,
+            boolean inlineImage,
+            String error) {}
+
+    AttachmentResult uploadAttachment(String roomName, String username, String token, String requestedKind,
+                                      String filename, String mimeType, String language,
+                                      String rawCaption, String rawTo, byte[] bytes) {
+        String normalizedRoom = Room.normalize(roomName);
+        if (normalizedRoom == null) {
+            return new AttachmentResult(400, null, null, null, false, "Invalid room name.");
+        }
+        Room room = roomManager.get(normalizedRoom);
+        if (room == null || !room.isOpen() || room.isClosed()) {
+            return new AttachmentResult(404, null, null, null, false, "This room is not open.");
+        }
+        if (bytes == null || bytes.length == 0) {
+            return new AttachmentResult(400, null, null, null, false, "Attachment is empty.");
+        }
+        if (bytes.length > RoomAttachments.MAX_ATTACHMENT_BYTES) {
+            return new AttachmentResult(413, null, null, null, false,
+                    "Files can be at most " + (RoomAttachments.MAX_ATTACHMENT_BYTES / (1024 * 1024)) + " MB.");
+        }
+
+        String caption = rawCaption == null ? "" : rawCaption.trim();
+        if (guard.tooLong(caption)) {
+            return new AttachmentResult(400, null, null, null, false,
+                    "Captions can be at most " + MessageGuard.MAX_TEXT + " characters.");
+        }
+
+        RoomAttachments.Classification cls = RoomAttachments.classify(requestedKind, filename, mimeType, bytes, language);
+        if ("snippet".equals(cls.kind()) && bytes.length > RoomAttachments.MAX_SNIPPET_BYTES) {
+            return new AttachmentResult(413, null, null, null, false,
+                    "Snippets can be at most " + (RoomAttachments.MAX_SNIPPET_BYTES / 1024) + " KB.");
+        }
+        if ("snippet".equalsIgnoreCase(requestedKind) && !"snippet".equals(cls.kind())
+                && bytes.length > RoomAttachments.MAX_SNIPPET_BYTES) {
+            return new AttachmentResult(413, null, null, null, false,
+                    "Snippets can be at most " + (RoomAttachments.MAX_SNIPPET_BYTES / 1024) + " KB.");
+        }
+
+        Protocol.MessagePayload payload;
+        RoomAttachments.StoredAttachment stored;
+        synchronized (room.lock()) {
+            if (!room.isOpen() || room.isClosed()) {
+                return new AttachmentResult(404, null, null, null, false, "This room has ended.");
+            }
+            if (!Username.isValid(username) || !Username.isValidToken(token)
+                    || !room.registry().matchesToken(username, token) || !room.registry().isOnline(username)) {
+                return new AttachmentResult(401, null, null, null, false, "Authentication required for this room.");
+            }
+            if (room.isBanned(username, token, null)) {
+                return new AttachmentResult(403, null, null, null, false, "You are banned from #" + room.name() + ".");
+            }
+            if (room.isMuted(username)) {
+                return new AttachmentResult(403, null, null, null, false, "You are muted in this room.");
+            }
+            if (room.isLockedFor(username)) {
+                return new AttachmentResult(403, null, null, null, false,
+                        "This room is locked. Only the owner and moderators can send messages.");
+            }
+            long waitSeconds = room.slowModeRetryAfterSeconds(username, guard.nowMillis());
+            if (waitSeconds > 0) {
+                return new AttachmentResult(429, null, null, null, false,
+                        "Slow mode is enabled. Wait " + waitSeconds + "s before sending again.");
+            }
+            if (guard.tooFast(Username.key(username))) {
+                return new AttachmentResult(429, null, null, null, false, "You're sending too fast. Wait a moment.");
+            }
+
+            String from = room.registry().displayName(username);
+            String fromId = room.registry().participantIdOf(from);
+            String target = rawTo == null ? "" : rawTo.trim();
+            String canonicalTo = null;
+            String toId = null;
+            if (!target.isEmpty()) {
+                if (!Username.isValid(target) || Username.same(target, from)) {
+                    return new AttachmentResult(400, null, null, null, false, "Choose a valid online recipient.");
+                }
+                canonicalTo = room.registry().displayName(target);
+                toId = room.registry().participantIdOf(canonicalTo);
+                boolean online = toId != null && room.registry().usernames().stream().anyMatch(n -> Username.same(n, target));
+                if (!online) {
+                    return new AttachmentResult(404, null, null, null, false, "User not found in this room: " + target);
+                }
+            }
+
+            String messageId = UUID.randomUUID().toString();
+            String attachmentId = UUID.randomUUID().toString();
+            Set<String> pinnedIds = room.history().pinnedAttachmentIds();
+            stored = room.attachments().store(
+                    attachmentId, cls, bytes, fromId, from, toId, canonicalTo, pinnedIds::contains);
+            if (stored == null) {
+                return new AttachmentResult(413, null, null, null, false, "Attachment exceeds room storage limit.");
+            }
+            payload = Protocol.MessagePayload.attachment(
+                    room.name(),
+                    messageId,
+                    from,
+                    room.roleOf(from),
+                    canonicalTo,
+                    caption,
+                    Instant.now().toString(),
+                    null,
+                    stored.meta());
+            if (!room.remember(payload, fromId, toId)) {
+                room.attachments().remove(attachmentId);
+                return new AttachmentResult(404, null, null, null, false, "This room has ended.");
+            }
+            room.recordSlowModeSend(from, guard.nowMillis());
+        }
+
+        deliver(room, payload, false);
+        if (!"pm".equals(payload.type()) && !room.isPrivate()) {
+            scheduleRoomSequenceUpdate(room);
+        }
+        return new AttachmentResult(201, payload.id(), stored.meta(), null, stored.isInlineImage(), null);
+    }
+
+    AttachmentResult downloadAttachment(String roomName, String attachmentId, String username, String token) {
+        String normalizedRoom = Room.normalize(roomName);
+        if (normalizedRoom == null || attachmentId == null || attachmentId.isBlank()) {
+            return new AttachmentResult(404, null, null, null, false, "Attachment not found.");
+        }
+        Room room = roomManager.get(normalizedRoom);
+        if (room == null || !room.isOpen() || room.isClosed()) {
+            return new AttachmentResult(404, null, null, null, false, "Attachment not found.");
+        }
+        if (!Username.isValid(username) || !Username.isValidToken(token)
+                || !room.registry().matchesToken(username, token) || !room.registry().isOnline(username)) {
+            return new AttachmentResult(401, null, null, null, false, "Authentication required for this room.");
+        }
+        RoomAttachments.StoredAttachment stored = room.attachments().get(attachmentId);
+        if (stored == null) {
+            return new AttachmentResult(404, null, null, null, false, "Attachment not found.");
+        }
+        String participantId = room.registry().participantIdOf(username);
+        if (!stored.canAccess(participantId, username)) {
+            return new AttachmentResult(403, null, null, null, false, "You do not have access to this attachment.");
+        }
+        return new AttachmentResult(200, null, stored.meta(), stored.bytes(), stored.isInlineImage(), null);
+    }
+
+    private void handleHttpAttachmentUpload(Context ctx) {
+        if (!isAllowedHttpOrigin(ctx)) {
+            ctx.status(403).json(new Protocol.ErrorResponse("Origin not allowed."));
+            return;
+        }
+        long contentLength = ctx.contentLength();
+        if (contentLength > RoomAttachments.MAX_ATTACHMENT_BYTES) {
+            ctx.status(413).json(new Protocol.ErrorResponse(
+                    "Files can be at most " + (RoomAttachments.MAX_ATTACHMENT_BYTES / (1024 * 1024)) + " MB."));
+            return;
+        }
+        byte[] bytes;
+        try {
+            bytes = readBoundedBytes(ctx.req().getInputStream(), RoomAttachments.MAX_ATTACHMENT_BYTES);
+        } catch (IllegalArgumentException tooLarge) {
+            ctx.status(413).json(new Protocol.ErrorResponse(
+                    "Files can be at most " + (RoomAttachments.MAX_ATTACHMENT_BYTES / (1024 * 1024)) + " MB."));
+            return;
+        } catch (IOException e) {
+            ctx.status(400).json(new Protocol.ErrorResponse("Could not read uploaded attachment."));
+            return;
+        }
+
+        AttachmentResult result = uploadAttachment(
+                decodeHeader(ctx, "X-Wisp-Room"),
+                decodeHeader(ctx, "X-Wisp-User"),
+                ctx.header("X-Wisp-Token"),
+                decodeHeader(ctx, "X-Wisp-Kind"),
+                decodeHeader(ctx, "X-Wisp-Filename"),
+                decodeHeader(ctx, "X-Wisp-Mime"),
+                decodeHeader(ctx, "X-Wisp-Language"),
+                decodeHeader(ctx, "X-Wisp-Caption"),
+                decodeHeader(ctx, "X-Wisp-To"),
+                bytes);
+        if (result.error() != null) {
+            ctx.status(result.status()).json(new Protocol.ErrorResponse(result.error()));
+            return;
+        }
+        ctx.status(result.status()).json(new Protocol.AttachmentUploadResponse(result.messageId(), result.attachment()));
+    }
+
+    private void handleHttpAttachmentDownload(Context ctx) {
+        if (!isAllowedHttpOrigin(ctx)) {
+            ctx.status(403).json(new Protocol.ErrorResponse("Origin not allowed."));
+            return;
+        }
+        String roomParam = ctx.queryParam("room");
+        String roomName = (roomParam != null && !roomParam.isBlank())
+                ? roomParam
+                : decodeHeader(ctx, "X-Wisp-Room");
+        AttachmentResult result = downloadAttachment(
+                roomName,
+                ctx.pathParam("id"),
+                decodeHeader(ctx, "X-Wisp-User"),
+                ctx.header("X-Wisp-Token"));
+        if (result.error() != null) {
+            ctx.status(result.status()).json(new Protocol.ErrorResponse(result.error()));
+            return;
+        }
+        ctx.header("X-Content-Type-Options", "nosniff");
+        ctx.header("Cache-Control", "no-store");
+        ctx.header("Content-Security-Policy", "default-src 'none'");
+        String disposition = (result.inlineImage() ? "inline" : "attachment")
+                + "; filename=\"" + result.attachment().name() + "\"";
+        ctx.header("Content-Disposition", disposition);
+        ctx.contentType(result.attachment().mimeType());
+        ctx.status(200).result(result.bytes());
+    }
+
+    private static byte[] readBoundedBytes(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = in.read(buf)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                throw new IllegalArgumentException("Payload exceeds maxBytes");
+            }
+            out.write(buf, 0, read);
+        }
+        return out.toByteArray();
+    }
+
+    private static String decodeHeader(Context ctx, String headerName) {
+        String raw = ctx.header(headerName);
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        try {
+            return URLDecoder.decode(raw, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return raw;
+        }
+    }
+
     private boolean isAllowedWsOrigin(Context ctx) {
+        return isAllowedOriginHeader(ctx, false);
+    }
+
+    private boolean isAllowedHttpOrigin(Context ctx) {
+        return isAllowedOriginHeader(ctx, true);
+    }
+
+    private boolean isAllowedOriginHeader(Context ctx, boolean allowMissingOrigin) {
+        String origin = ctx.header("Origin");
+        if (origin == null && allowMissingOrigin) {
+            return true;
+        }
         InetAddress direct = TrustedProxy.parseIpLiteral(ctx.req().getRemoteAddr());
         String requestOrigin = OriginPolicy.effectiveRequestOrigin(
                 ctx.scheme(), ctx.host(), direct, trustedProxy, ctx::header);
-        return originPolicy.isAllowedWebSocketOrigin(ctx.header("Origin"), requestOrigin);
+        return originPolicy.isAllowedWebSocketOrigin(origin, requestOrigin);
     }
 
     private String clientAddress(WsContext ctx) {

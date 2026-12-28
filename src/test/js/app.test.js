@@ -2487,3 +2487,178 @@ test("creates live polls via /poll, renders clickable vote bars on update, and s
     env.cleanup();
   }
 });
+
+test("supports ephemeral image/file attachments, large snippet paste/expand, auth fetch, and cleanup", async () => {
+  const fetchCalls = [];
+  const env = createHarness({
+    storage: { "wisp.username": "alice", "wisp.token": "token-alice-1234" },
+    fetch: async (url, init = {}) => {
+      fetchCalls.push({ url: String(url), init });
+      if (String(url).startsWith("/room?")) {
+        return { ok: true, json: async () => ({ room: "general", open: true }) };
+      }
+      if (String(url) === "/attachments" && init.method === "POST") {
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            messageId: "m-att-1",
+            attachment: {
+              id: "att-1",
+              kind: init.headers["X-Wisp-Kind"] || "file",
+              name: decodeURIComponent(init.headers["X-Wisp-Filename"] || "file.bin"),
+              mimeType: "image/png",
+              sizeBytes: 12
+            }
+          })
+        };
+      }
+      if (String(url).startsWith("/attachments/att-img-1")) {
+        return {
+          ok: true,
+          status: 200,
+          blob: async () => new env.sandbox.Blob(["PNGDATA"], { type: "image/png" })
+        };
+      }
+      if (String(url).startsWith("/attachments/att-snip-1")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => "line 1\nline 2\nfull secret trace",
+          blob: async () => new env.sandbox.Blob(["line 1\nline 2\nfull secret trace"], { type: "text/plain" })
+        };
+      }
+      return { ok: true, json: async () => [] };
+    }
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    const ws = env.sockets[0];
+    ws._open();
+    ws._receive({
+      type: "welcome",
+      room: "general",
+      username: "alice",
+      role: "owner",
+      open: true,
+      users: ["alice", "bob"]
+    });
+
+    const attachInput = env.doc.getElementById("attach-input");
+    const attachmentBanner = env.doc.getElementById("attachment-banner");
+    const textInput = env.doc.getElementById("text");
+    const composer = env.doc.getElementById("composer");
+    const messagesEl = env.doc.getElementById("messages");
+    assert.ok(attachInput);
+
+    // 1. Selecting an image stages banner; submitting sends POST /attachments with room auth headers
+    const fakePngFile = new env.sandbox.Blob(["fake-png"], { type: "image/png" });
+    fakePngFile.name = "bug.png";
+    fakePngFile.size = 120;
+    attachInput.files = [fakePngFile];
+    attachInput.dispatchEvent({ type: "change" });
+    assert.equal(attachmentBanner.hidden, false);
+
+    fetchCalls.length = 0;
+    textInput.value = "Screenshot attached";
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+
+    const postCall = fetchCalls.find((c) => c.url === "/attachments" && c.init.method === "POST");
+    assert.ok(postCall);
+    assert.equal(postCall.init.headers["X-Wisp-Room"], "general");
+    assert.equal(postCall.init.headers["X-Wisp-User"], "alice");
+    assert.equal(postCall.init.headers["X-Wisp-Token"], "token-alice-1234");
+    assert.equal(decodeURIComponent(postCall.init.headers["X-Wisp-Filename"]), "bug.png");
+    assert.equal(decodeURIComponent(postCall.init.headers["X-Wisp-Caption"]), "Screenshot attached");
+    assert.equal(attachmentBanner.hidden, true);
+
+    // 2. Pasting >2000-char text converts into expandable snippet upload instead of failing limit
+    const bigLog = "ERROR stack line\n".repeat(150);
+    let defaultPrevented = false;
+    textInput.dispatchEvent({
+      type: "paste",
+      preventDefault() { defaultPrevented = true; },
+      clipboardData: {
+        items: [],
+        files: [],
+        getData: (fmt) => (fmt === "text/plain" ? bigLog : "")
+      }
+    });
+    assert.equal(defaultPrevented, true);
+    assert.equal(attachmentBanner.hidden, false);
+
+    fetchCalls.length = 0;
+    composer.requestSubmit();
+    await new Promise((r) => setImmediate(r));
+    const snippetPost = fetchCalls.find((c) => c.url === "/attachments" && c.init.method === "POST");
+    assert.ok(snippetPost);
+    assert.equal(snippetPost.init.headers["X-Wisp-Kind"], "snippet");
+
+    // 3. Incoming image message loads image via authenticated fetch + supports Download
+    fetchCalls.length = 0;
+    ws._receive({
+      type: "chat",
+      id: "m-img-1",
+      from: "bob",
+      text: "Here is the screen",
+      time: "2026-12-28T10:00:00Z",
+      attachment: {
+        id: "att-img-1",
+        kind: "image",
+        name: "screen.png",
+        mimeType: "image/png",
+        sizeBytes: 2048
+      }
+    });
+    await new Promise((r) => setImmediate(r));
+    const imgGet = fetchCalls.find((c) => c.url.startsWith("/attachments/att-img-1"));
+    assert.ok(imgGet);
+    assert.equal(imgGet.init.headers["X-Wisp-Token"], "token-alice-1234");
+    const imgEl = messagesEl.querySelector('[data-id="m-img-1"] .attachment-img');
+    assert.ok(imgEl);
+    assert.match(imgEl.src, /^blob:wisp-test-/);
+
+    env.downloads.length = 0;
+    messagesEl.querySelector('[data-id="m-img-1"] .attachment-download-btn').click();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(env.downloads.length, 1);
+    assert.equal(env.downloads[0].download, "screen.png");
+
+    // 4. Incoming snippet shows preview, expands full snippet on click, matches search, and exports
+    ws._receive({
+      type: "chat",
+      id: "m-snip-1",
+      from: "bob",
+      text: "",
+      time: "2026-12-28T10:01:00Z",
+      attachment: {
+        id: "att-snip-1",
+        kind: "snippet",
+        name: "error.log",
+        mimeType: "text/plain; charset=utf-8",
+        sizeBytes: 4200,
+        language: "log",
+        lineCount: 95,
+        preview: "line 1\nline 2..."
+      }
+    });
+    const snipRow = messagesEl.querySelector('[data-id="m-snip-1"]');
+    assert.match(snipRow.querySelector(".snippet-code").textContent, /line 1/);
+    const expandBtn = snipRow.querySelector(".snippet-expand-btn");
+    expandBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.match(snipRow.querySelector(".snippet-code").textContent, /full secret trace/);
+    assert.equal(expandBtn.textContent, "Collapse");
+
+    env.doc.getElementById("search-input").value = "error.log";
+    env.doc.getElementById("search-input").dispatchEvent({ type: "input" });
+    assert.equal(snipRow.hidden, false);
+
+    env.downloads.length = 0;
+    env.doc.getElementById("export-chat-btn").click();
+    assert.match(env.downloads[0].content, /error\.log/);
+  } finally {
+    env.cleanup();
+  }
+});

@@ -34,6 +34,11 @@ const composeCancel = document.getElementById("compose-cancel");
 const whisperBanner = document.getElementById("whisper-banner");
 const whisperChipLabel = document.getElementById("whisper-chip-label");
 const whisperClear = document.getElementById("whisper-clear");
+const attachmentBanner = document.getElementById("attachment-banner");
+const attachmentChipLabel = document.getElementById("attachment-chip-label");
+const attachmentClear = document.getElementById("attachment-clear");
+const attachInput = document.getElementById("attach-input");
+const attachBtn = document.getElementById("attach-btn");
 const sendButton = document.querySelector("#composer button[type=submit]");
 const sidebarRoomName = document.getElementById("sidebar-room-name");
 const copyLinkBtn = document.getElementById("copy-link");
@@ -136,6 +141,8 @@ const MIN_POLL_OPTIONS = 2;
 const MAX_POLL_OPTIONS = 6;
 const MAX_POLL_QUESTION = 200;
 const MAX_POLL_OPTION = 80;
+const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024;
+const MAX_SNIPPET_BYTES = 256 * 1024;
 const MAX_RENDERED_MESSAGES = 400; // Matches RoomHistory limit (200 public + 200 private)
 let maxRenderedMessages = MAX_RENDERED_MESSAGES;
 const REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
@@ -210,6 +217,8 @@ let highlightTimer;
 let suggestions = [];
 let suggestionIndex = 0;
 let waitingForMentionMatch = false;
+let pendingAttachment = null;
+const attachmentObjectUrls = new Map();
 let searchOpen = false;
 let searchQuery = "";
 let activeMessageFilter = "all";
@@ -391,6 +400,8 @@ function handle(data) {
         resizeComposer();
       }
       clearComposeContext();
+      clearPendingAttachment();
+      revokeAllAttachmentUrls();
       closeSuggestions();
       typingUntil.clear();
       renderTyping();
@@ -1028,6 +1039,9 @@ function syncComposerTarget() {
       : `Message #${currentRoom}`;
   }
   textInput.disabled = locked;
+  if (attachBtn) {
+    attachBtn.disabled = locked || offline;
+  }
   if (sendButton && !editingId) {
     sendButton.textContent = whisperTo ? "Whisper" : "Send";
     sendButton.disabled = offline || locked;
@@ -1505,6 +1519,24 @@ function renderMessage(data) {
     item.dataset.pollKey = pollKey;
   }
 
+  const attachmentKey = !data.deleted && data.attachment ? JSON.stringify(data.attachment) : "";
+  let attachmentEl = item.querySelector(":scope > .attachment-card");
+  if (data.deleted || !data.attachment) {
+    if (attachmentEl) attachmentEl.remove();
+    attachmentEl = null;
+    revokeAttachmentUrlsForMessage(data.id);
+    delete item.dataset.attachmentKey;
+  } else if (item.dataset.attachmentKey !== attachmentKey) {
+    const nextAttachment = attachmentCard(data, item);
+    if (attachmentEl) {
+      attachmentEl.replaceWith(nextAttachment);
+    } else {
+      (pollEl || previewEl || body).insertAdjacentElement("afterend", nextAttachment);
+    }
+    attachmentEl = nextAttachment;
+    item.dataset.attachmentKey = attachmentKey;
+  }
+
   const reactionsKey = !data.deleted ? JSON.stringify(data.reactions || {}) : "";
   let reactionsEl = item.querySelector(":scope > .reactions");
   if (data.deleted) {
@@ -1517,7 +1549,7 @@ function renderMessage(data) {
       if (reactionsEl) {
         reactionsEl.replaceWith(nextReactions);
       } else {
-        (pollEl || previewEl || body).insertAdjacentElement("afterend", nextReactions);
+        (attachmentEl || pollEl || previewEl || body).insertAdjacentElement("afterend", nextReactions);
       }
       reactionsEl = nextReactions;
     } else if (reactionsEl) {
@@ -1532,7 +1564,7 @@ function renderMessage(data) {
   if (!time) {
     time = document.createElement("time");
     time.className = "time";
-    (reactionsEl || pollEl || previewEl || body).insertAdjacentElement("afterend", time);
+    (reactionsEl || attachmentEl || pollEl || previewEl || body).insertAdjacentElement("afterend", time);
   }
   const isoTime = data.time || new Date().toISOString();
   if (time.dateTime !== isoTime) time.dateTime = isoTime;
@@ -1862,6 +1894,189 @@ function pollCard(data) {
   footer.className = "poll-footer";
   footer.textContent = `${totalVotes} ${totalVotes === 1 ? "vote" : "votes"} · Click an option to vote`;
   card.append(list, footer);
+  return card;
+}
+
+function formatByteSize(bytes) {
+  const num = Number(bytes || 0);
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function attachmentHeaders(extra = {}) {
+  return {
+    "X-Wisp-Room": encodeURIComponent(currentRoom),
+    "X-Wisp-User": encodeURIComponent(me),
+    "X-Wisp-Token": deviceToken(),
+    ...extra
+  };
+}
+
+function attachmentFetchUrl(attId) {
+  return `/attachments/${encodeURIComponent(attId)}?room=${encodeURIComponent(currentRoom)}`;
+}
+
+function revokeAttachmentUrlsForMessage(messageId) {
+  if (!messageId) return;
+  for (const [key, url] of attachmentObjectUrls.entries()) {
+    if (key.startsWith(`${messageId}:`)) {
+      URL.revokeObjectURL(url);
+      attachmentObjectUrls.delete(key);
+    }
+  }
+}
+
+function revokeAllAttachmentUrls() {
+  for (const url of attachmentObjectUrls.values()) {
+    URL.revokeObjectURL(url);
+  }
+  attachmentObjectUrls.clear();
+}
+
+async function fetchAttachmentResponse(attId) {
+  const res = await fetch(attachmentFetchUrl(attId), { headers: attachmentHeaders() });
+  if (!res.ok) {
+    let message = `Could not load attachment (${res.status}).`;
+    try {
+      const payload = await res.json();
+      if (payload?.error) message = payload.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(message);
+  }
+  return res;
+}
+
+async function downloadAttachment(att) {
+  if (!att?.id) return;
+  try {
+    const res = await fetchAttachmentResponse(att.id);
+    const blob = typeof res.blob === "function"
+      ? await res.blob()
+      : new Blob([typeof res.text === "function" ? await res.text() : ""], { type: att.mimeType || "application/octet-stream" });
+    downloadBlobFile(att.name || "attachment.bin", blob);
+  } catch (err) {
+    showToast(err.message || "Could not download attachment.", "error");
+  }
+}
+
+function attachmentCard(data, item) {
+  const att = data.attachment;
+  const card = document.createElement("div");
+  card.className = "attachment-card";
+
+  const header = document.createElement("div");
+  header.className = "attachment-header";
+
+  const titleWrap = document.createElement("div");
+  const titleStrong = document.createElement("strong");
+  titleStrong.textContent = att.name || "attachment";
+  const metaSpan = document.createElement("span");
+  metaSpan.className = "attachment-meta";
+  const parts = [];
+  if (att.kind === "snippet" && att.lineCount) {
+    parts.push(`${att.lineCount} ${att.lineCount === 1 ? "line" : "lines"}`);
+  }
+  if (att.language) parts.push(att.language);
+  parts.push(formatByteSize(att.sizeBytes));
+  metaSpan.textContent = ` · ${parts.join(" · ")}`;
+  titleWrap.append(titleStrong, metaSpan);
+
+  const actions = document.createElement("div");
+  actions.className = "attachment-actions";
+
+  let codeEl = null;
+  if (att.kind === "snippet") {
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "snippet-copy-btn";
+    copyBtn.textContent = "Copy";
+    copyBtn.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      try {
+        const text = item._fullSnippetText != null
+          ? item._fullSnippetText
+          : await (await fetchAttachmentResponse(att.id)).text();
+        item._fullSnippetText = text;
+        await navigator.clipboard.writeText(text);
+        showToast("Snippet copied.", "success");
+      } catch (err) {
+        showToast(err.message || "Could not copy snippet.", "error");
+      }
+    });
+
+    const expandBtn = document.createElement("button");
+    expandBtn.type = "button";
+    expandBtn.className = "snippet-expand-btn";
+    expandBtn.textContent = "Expand";
+    expandBtn.setAttribute("aria-expanded", "false");
+    expandBtn.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      if (!codeEl) return;
+      const expanded = expandBtn.getAttribute("aria-expanded") === "true";
+      if (expanded) {
+        codeEl.textContent = att.preview || "";
+        expandBtn.textContent = "Expand";
+        expandBtn.setAttribute("aria-expanded", "false");
+        return;
+      }
+      try {
+        const fullText = item._fullSnippetText != null
+          ? item._fullSnippetText
+          : await (await fetchAttachmentResponse(att.id)).text();
+        item._fullSnippetText = fullText;
+        codeEl.textContent = fullText;
+        expandBtn.textContent = "Collapse";
+        expandBtn.setAttribute("aria-expanded", "true");
+      } catch (err) {
+        showToast(err.message || "Could not load snippet.", "error");
+      }
+    });
+    actions.append(copyBtn, expandBtn);
+  }
+
+  const downloadBtn = document.createElement("button");
+  downloadBtn.type = "button";
+  downloadBtn.className = "attachment-download-btn";
+  downloadBtn.textContent = "Download";
+  downloadBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    downloadAttachment(att);
+  });
+  actions.append(downloadBtn);
+  header.append(titleWrap, actions);
+  card.append(header);
+
+  if (att.kind === "image") {
+    const img = document.createElement("img");
+    img.className = "attachment-img";
+    img.alt = att.name || "Shared image";
+    card.append(img);
+    fetchAttachmentResponse(att.id)
+      .then((res) => res.blob())
+      .then((blob) => {
+        if (!joined || (data.room && data.room !== currentRoom)) return;
+        const url = URL.createObjectURL(blob);
+        const key = `${data.id || att.id}:${att.id}`;
+        if (attachmentObjectUrls.has(key)) {
+          URL.revokeObjectURL(attachmentObjectUrls.get(key));
+        }
+        attachmentObjectUrls.set(key, url);
+        img.src = url;
+      })
+      .catch(() => {
+        img.hidden = true;
+      });
+  } else if (att.kind === "snippet") {
+    const pre = document.createElement("pre");
+    pre.className = "snippet-code";
+    codeEl = document.createElement("code");
+    codeEl.textContent = att.preview || "";
+    pre.append(codeEl);
+    card.append(pre);
+  }
   return card;
 }
 
@@ -2819,6 +3034,8 @@ function resetToJoinScreen(clearText = false) {
   typingUntil.clear();
   renderTyping();
   clearComposeContext();
+  clearPendingAttachment();
+  revokeAllAttachmentUrls();
   if (clearText) {
     textInput.value = "";
     resizeComposer();
@@ -3375,6 +3592,10 @@ const SLASH_COMMANDS = [
   { name: "/react", usage: "/react <#num|id> <emoji>", desc: "Toggle a reaction", roles: ["owner", "moderator", "member"] },
   { name: "/poll", usage: "/poll \"Q?\" \"A\" \"B\"", desc: "Create a live poll", roles: ["owner", "moderator", "member"] },
   { name: "/vote", usage: "/vote <#num|id> <option>", desc: "Vote in a live poll", roles: ["owner", "moderator", "member"] },
+  { name: "/attach", usage: "/attach", desc: "Attach an image or file", roles: ["owner", "moderator", "member"] },
+  { name: "/snippet", usage: "/snippet [text]", desc: "Share an expandable code or log snippet", roles: ["owner", "moderator", "member"] },
+  { name: "/view", usage: "/view <#num|id>", desc: "Expand a shared snippet", roles: ["owner", "moderator", "member"] },
+  { name: "/download", usage: "/download <#num|id>", desc: "Download an attached file", roles: ["owner", "moderator", "member"] },
   { name: "/join", usage: "/join <room> [access]", desc: "Switch or create room", roles: ["owner", "moderator", "member"] },
   { name: "/room", usage: "/room", desc: "Show current room", roles: ["owner", "moderator", "member"] },
   { name: "/rooms", usage: "/rooms", desc: "List open public rooms", roles: ["owner", "moderator", "member"] },
@@ -3733,6 +3954,61 @@ async function runSlashCommand(raw) {
       send({ type: "vote", id: target.id, option: optionNum - 1 });
       return true;
     }
+    case "/attach":
+      if (attachInput) attachInput.click();
+      return true;
+    case "/snippet": {
+      let snippetText = rest;
+      if (!snippetText) {
+        const entered = await promptModal({
+          title: "Share code or log snippet",
+          message: "Paste a code block or log (up to 256 KB). Long pastes (>2000 chars) also stage automatically.",
+          label: "Snippet text",
+          placeholder: "Paste text or log snippet…",
+          confirmLabel: "Send snippet",
+          validate: (val) => val && val.trim() ? "" : "Enter some text for the snippet."
+        });
+        if (!entered) return false;
+        snippetText = entered;
+      }
+      const blob = new Blob([snippetText], { type: "text/plain" });
+      return uploadAttachmentPayload({
+        kind: "snippet",
+        name: "snippet.txt",
+        mime: "text/plain",
+        language: "text",
+        body: blob,
+        sizeBytes: snippetText.length,
+        caption: ""
+      });
+    }
+    case "/view": {
+      if (!parts[1]) {
+        showToast("Usage: /view <#num|id>", "error");
+        return false;
+      }
+      const target = resolveMessageTarget(parts[1]);
+      const expandBtn = target?.el?.querySelector(".snippet-expand-btn");
+      if (!expandBtn) {
+        showToast("Snippet not found for that message.", "error");
+        return false;
+      }
+      expandBtn.click();
+      return true;
+    }
+    case "/download": {
+      if (!parts[1]) {
+        showToast("Usage: /download <#num|id>", "error");
+        return false;
+      }
+      const target = resolveMessageTarget(parts[1]);
+      if (!target || target.data.deleted || !target.data.attachment) {
+        showToast("Attachment not found for that message.", "error");
+        return false;
+      }
+      await downloadAttachment(target.data.attachment);
+      return true;
+    }
     case "/room": {
       const privacy = roomPrivate ? (roomHasPassword ? "private · password" : "private · invite-only") : "public";
       const expiry = roomExpiresAt
@@ -3955,21 +4231,183 @@ async function runSlashCommand(raw) {
   }
 }
 
+function clearPendingAttachment() {
+  pendingAttachment = null;
+  if (attachInput) {
+    attachInput.value = "";
+  }
+  syncPendingAttachmentUi();
+}
+
+function syncPendingAttachmentUi() {
+  if (!attachmentBanner || !attachmentChipLabel) return;
+  if (!pendingAttachment) {
+    attachmentBanner.hidden = true;
+    attachmentChipLabel.textContent = "";
+    return;
+  }
+  attachmentBanner.hidden = false;
+  const label = pendingAttachment.kind === "snippet" ? "Snippet" : (pendingAttachment.kind === "image" ? "Image" : "File");
+  attachmentChipLabel.textContent = `${label}: ${pendingAttachment.name} (${formatByteSize(pendingAttachment.sizeBytes)})`;
+}
+
+function stagePendingFile(file) {
+  if (!file) return false;
+  const size = typeof file.size === "number" ? file.size : 0;
+  if (size <= 0) {
+    showToast("Attachment is empty.", "error");
+    return false;
+  }
+  if (size > MAX_ATTACHMENT_BYTES) {
+    showToast(`Files can be at most ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB.`, "error");
+    return false;
+  }
+  const mime = file.type || "application/octet-stream";
+  const isImage = mime === "image/png" || mime === "image/jpeg" || mime === "image/gif" || mime === "image/webp";
+  pendingAttachment = {
+    kind: isImage ? "image" : "file",
+    name: file.name || (isImage ? "screenshot.png" : "attachment.bin"),
+    mime,
+    language: null,
+    body: file,
+    sizeBytes: size
+  };
+  syncPendingAttachmentUi();
+  return true;
+}
+
+function stagePendingSnippet(rawText, name = "pasted-snippet.txt") {
+  const clean = String(rawText || "");
+  if (!clean) return false;
+  const blob = new Blob([clean], { type: "text/plain" });
+  const byteSize = typeof blob.size === "number" ? blob.size : clean.length;
+  if (byteSize > MAX_SNIPPET_BYTES) {
+    showToast(`Snippets can be at most ${MAX_SNIPPET_BYTES / 1024} KB.`, "error");
+    return false;
+  }
+  pendingAttachment = {
+    kind: "snippet",
+    name,
+    mime: "text/plain",
+    language: "text",
+    body: blob,
+    sizeBytes: byteSize
+  };
+  syncPendingAttachmentUi();
+  return true;
+}
+
+async function uploadAttachmentPayload({ kind, name, mime, language, body, sizeBytes, caption }) {
+  if (!connection.isOpen() || !joined) return false;
+  const headers = attachmentHeaders({
+    "Content-Type": mime || "application/octet-stream",
+    "X-Wisp-Kind": encodeURIComponent(kind || "file"),
+    "X-Wisp-Filename": encodeURIComponent(name || "attachment.bin"),
+    "X-Wisp-Mime": encodeURIComponent(mime || "application/octet-stream")
+  });
+  if (language) headers["X-Wisp-Language"] = encodeURIComponent(language);
+  if (caption) headers["X-Wisp-Caption"] = encodeURIComponent(caption);
+  const target = replyTo && replyTo.kind === "pm" ? (replyTo.peer || whisperTo) : whisperTo;
+  if (target) headers["X-Wisp-To"] = encodeURIComponent(target);
+
+  try {
+    const res = await fetch("/attachments", {
+      method: "POST",
+      headers,
+      body
+    });
+    if (!res.ok) {
+      let msg = `Upload failed (${res.status}).`;
+      try {
+        const errBody = await res.json();
+        if (errBody?.error) msg = errBody.error;
+      } catch {
+        // ignore
+      }
+      showToast(msg, "error");
+      return false;
+    }
+    return true;
+  } catch {
+    showToast("Upload failed. Check your connection and try again.", "error");
+    return false;
+  }
+}
+
+if (attachBtn && attachInput) {
+  attachBtn.addEventListener("click", () => {
+    if (isReadOnlyLocked()) return;
+    attachInput.click();
+  });
+  attachInput.addEventListener("change", () => {
+    const file = attachInput.files?.[0];
+    if (file) stagePendingFile(file);
+  });
+}
+
+if (attachmentClear) {
+  attachmentClear.addEventListener("click", () => {
+    clearPendingAttachment();
+    textInput.focus();
+  });
+}
+
+textInput.addEventListener("paste", (event) => {
+  if (editingId || isReadOnlyLocked()) return;
+  const clip = event.clipboardData;
+  if (!clip) return;
+  const files = [...(clip.files || [])];
+  if (!files.length && clip.items) {
+    for (const item of clip.items) {
+      if (item.kind === "file") {
+        const f = item.getAsFile?.();
+        if (f) files.push(f);
+      }
+    }
+  }
+  const imageFile = files.find((f) => String(f.type || "").startsWith("image/")) || files[0];
+  if (imageFile) {
+    event.preventDefault();
+    stagePendingFile(imageFile);
+    return;
+  }
+  const pastedText = clip.getData?.("text/plain") || "";
+  if (pastedText.length > MAX_TEXT) {
+    event.preventDefault();
+    stagePendingSnippet(pastedText);
+  }
+});
+
+composer.addEventListener("dragover", (event) => {
+  if (editingId || isReadOnlyLocked()) return;
+  event.preventDefault();
+  composer.classList.add("drag-active");
+});
+composer.addEventListener("dragleave", () => composer.classList.remove("drag-active"));
+composer.addEventListener("drop", (event) => {
+  composer.classList.remove("drag-active");
+  if (editingId || isReadOnlyLocked()) return;
+  event.preventDefault();
+  const file = event.dataTransfer?.files?.[0];
+  if (file) stagePendingFile(file);
+});
+
 composer.addEventListener("submit", async (event) => {
   event.preventDefault();
   const raw = textInput.value;
   const text = raw.trim();
+  const hasAttachment = Boolean(pendingAttachment);
   if (!connection.isOpen()) return;
   if (editingId && !text) {
     composeLabel.textContent = "Type the new text, then press Save. Delete removes the message.";
     return;
   }
-  if (!text) return;
+  if (!text && !hasAttachment) return;
   if (isReadOnlyLocked() && !(text.startsWith("/") && /^\/(leave|room|rooms|export|pins|topic|help|users|slow)\b/i.test(text))) {
     showToast("This room is locked. Only the owner and moderators can send messages.", "error");
     return;
   }
-  if (!editingId && text.startsWith("/")) {
+  if (!editingId && !hasAttachment && text.startsWith("/")) {
     closeSuggestions();
     const ok = await runSlashCommand(text);
     if (ok) {
@@ -3987,6 +4425,16 @@ composer.addEventListener("submit", async (event) => {
   }
   if (!editingId && whisperTo && whisperRecipientOffline) {
     showToast(`${whisperTo} is no longer in #${currentRoom}. Choose a new audience to send.`, "info");
+    return;
+  }
+  if (!editingId && hasAttachment) {
+    const ok = await uploadAttachmentPayload({ ...pendingAttachment, caption: text });
+    if (!ok) return;
+    clearPendingAttachment();
+    textInput.value = "";
+    resizeComposer();
+    clearComposeContext();
+    closeSuggestions();
     return;
   }
   if (editingId) {
@@ -4268,6 +4716,9 @@ function matchesMessageFilter(data, filter, normalizedQuery) {
     data.reply ? `${data.reply.from || ""} ${data.reply.text || ""}` : "",
     data.poll && Array.isArray(data.poll.options)
       ? data.poll.options.map((opt) => opt.text || "").join(" ")
+      : "",
+    data.attachment
+      ? `${data.attachment.name || ""} ${data.attachment.language || ""} ${data.attachment.preview || ""}`
       : "",
     data.preview ? `${data.preview.title || ""} ${data.preview.site || ""} ${data.preview.url || ""}` : ""
   ].join("\n").toLowerCase();
@@ -4560,6 +5011,10 @@ function buildMarkdownTranscript(roomName, exportedAt, items, filteredOnly) {
     } else {
       lines.push(data.text || "");
     }
+    if (!data.deleted && data.attachment) {
+      const att = data.attachment;
+      lines.push("", `- Attachment (${att.kind}): \`${att.name}\` (${formatByteSize(att.sizeBytes)})`);
+    }
     if (!data.deleted && data.preview?.url) {
       const label = data.preview.title || data.preview.site || data.preview.url;
       lines.push("", `- Link: [${label}](${data.preview.url})`);
@@ -4594,20 +5049,20 @@ function buildJsonTranscript(roomName, exportedAt, items) {
       preview: data.preview || null,
       reactions: data.reactions || null,
       seen: data.seen || null,
-      poll: !data.deleted && data.poll ? data.poll : null
+      poll: !data.deleted && data.poll ? data.poll : null,
+      attachment: !data.deleted && data.attachment ? data.attachment : null
     }))
   }, null, 2);
 }
 
-function downloadTranscriptFile(filename, content, mimeType) {
+function downloadBlobFile(filename, blob) {
   const link = document.createElement("a");
   let objectUrl = "";
   if (typeof Blob !== "undefined" && typeof URL.createObjectURL === "function") {
-    const blob = new Blob([content], { type: mimeType });
     objectUrl = URL.createObjectURL(blob);
     link.href = objectUrl;
   } else {
-    link.href = `data:${mimeType};charset=utf-8,${encodeURIComponent(content)}`;
+    link.href = `data:${blob.type || "application/octet-stream"};charset=utf-8,`;
   }
   link.download = filename;
   link.hidden = true;
@@ -4618,6 +5073,21 @@ function downloadTranscriptFile(filename, content, mimeType) {
   if (objectUrl && typeof URL.revokeObjectURL === "function") {
     setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
   }
+}
+
+function downloadTranscriptFile(filename, content, mimeType) {
+  if (typeof Blob !== "undefined" && typeof URL.createObjectURL === "function") {
+    downloadBlobFile(filename, new Blob([content], { type: mimeType }));
+    return;
+  }
+  const link = document.createElement("a");
+  link.href = `data:${mimeType};charset=utf-8,${encodeURIComponent(content)}`;
+  link.download = filename;
+  link.hidden = true;
+  const host = document.body || document.documentElement;
+  host?.append(link);
+  link.click();
+  link.remove();
 }
 
 function syncEndedExportControls() {

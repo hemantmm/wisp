@@ -107,6 +107,18 @@ public final class Protocol {
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
+    public record AttachmentMeta(
+            String id,
+            String kind,
+            String name,
+            String mimeType,
+            long sizeBytes,
+            String language,
+            Integer lineCount,
+            String preview) {}
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record MessagePayload(
             String type,
             String messageType,
@@ -123,7 +135,8 @@ public final class Protocol {
             Boolean deleted,
             Map<String, List<String>> reactions,
             List<String> seen,
-            PollData poll) {
+            PollData poll,
+            AttachmentMeta attachment) {
         public MessagePayload(
                 String type,
                 String messageType,
@@ -141,25 +154,53 @@ public final class Protocol {
                 Map<String, List<String>> reactions,
                 List<String> seen) {
             this(type, messageType, room, id, from, fromRole, to, text, time,
-                    reply, preview, edited, deleted, reactions, seen, null);
+                    reply, preview, edited, deleted, reactions, seen, null, null);
+        }
+
+        public MessagePayload(
+                String type,
+                String messageType,
+                String room,
+                String id,
+                String from,
+                String fromRole,
+                String to,
+                String text,
+                String time,
+                ReplySnapshot reply,
+                LinkPreview preview,
+                Boolean edited,
+                Boolean deleted,
+                Map<String, List<String>> reactions,
+                List<String> seen,
+                PollData poll) {
+            this(type, messageType, room, id, from, fromRole, to, text, time,
+                    reply, preview, edited, deleted, reactions, seen, poll, null);
         }
 
         static MessagePayload chat(String room, String id, String from, String fromRole, String text,
                                    String time, ReplySnapshot reply, LinkPreview preview) {
             return new MessagePayload("chat", null, room, id, from, fromRole, null,
-                    text, time, reply, preview, null, null, null, null, null);
+                    text, time, reply, preview, null, null, null, null, null, null);
         }
 
         static MessagePayload pm(String room, String id, String from, String fromRole, String to, String text,
                                  String time, ReplySnapshot reply, LinkPreview preview) {
             return new MessagePayload("pm", null, room, id, from, fromRole, to,
-                    text, time, reply, preview, null, null, null, null, null);
+                    text, time, reply, preview, null, null, null, null, null, null);
         }
 
         static MessagePayload poll(String room, String id, String from, String fromRole,
                                    PollData poll, String time) {
             return new MessagePayload("chat", null, room, id, from, fromRole, null,
-                    poll.question(), time, null, null, null, null, null, null, poll);
+                    poll.question(), time, null, null, null, null, null, null, poll, null);
+        }
+
+        static MessagePayload attachment(String room, String id, String from, String fromRole, String to,
+                                         String text, String time, ReplySnapshot reply, AttachmentMeta attachment) {
+            String type = to != null && !to.isBlank() ? "pm" : "chat";
+            return new MessagePayload(type, null, room, id, from, fromRole,
+                    "pm".equals(type) ? to : null, text, time, reply, null, null, null, null, null, null, attachment);
         }
 
         String effectiveType() {
@@ -171,17 +212,17 @@ public final class Protocol {
                 return this;
             }
             return new MessagePayload(messageType, messageType, room, id, from, fromRole, to,
-                    text, time, reply, preview, edited, deleted, reactions, seen, poll);
+                    text, time, reply, preview, edited, deleted, reactions, seen, poll, attachment);
         }
 
         MessagePayload asUpdate(String roomName) {
             return new MessagePayload("update", type, roomName, id, from, fromRole, to,
-                    text, time, reply, preview, edited, deleted, reactions, seen, poll);
+                    text, time, reply, preview, edited, deleted, reactions, seen, poll, attachment);
         }
 
         MessagePayload withSeen(List<String> updatedSeen) {
             return new MessagePayload(type, messageType, room, id, from, fromRole, to,
-                    text, time, reply, preview, edited, deleted, reactions, updatedSeen, poll);
+                    text, time, reply, preview, edited, deleted, reactions, updatedSeen, poll, attachment);
         }
     }
 
@@ -361,6 +402,8 @@ public final class Protocol {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     record BansPayload(String type, String room, List<String> bannedUsers) {}
+
+    record AttachmentUploadResponse(String messageId, AttachmentMeta attachment) {}
 
     record ErrorResponse(String error) {}
 }

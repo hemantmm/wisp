@@ -5,21 +5,34 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.net.Authenticator;
+import java.net.CookieHandler;
+import java.net.ProxySelector;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -1076,6 +1089,152 @@ class ChatClientTest {
             assertFalse(updateOut.contains("Reactions: none"));
         } finally {
             System.setOut(origOut);
+        }
+    }
+
+    @Test
+    void attachSnippetDownloadAndViewCommandsUseRoomAuthAndPrintCleanly(@TempDir Path tempDir) throws Exception {
+        PrintStream origOut = System.out;
+        try {
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            System.setOut(new PrintStream(outBuf, true, StandardCharsets.UTF_8));
+
+            RecordingHttpClient http = new RecordingHttpClient();
+            RecordingWebSocket ws = new RecordingWebSocket();
+            ChatClient client = new ChatClient(
+                    ChatClient.parseArgs(new String[]{"--no-color", "vault"}), http, null);
+            client.setWebSocketForTest(ws);
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "welcome",
+                    "room", "vault",
+                    "username", "alice",
+                    "role", "owner",
+                    "users", List.of("alice", "bob"))));
+            String expectedToken = client.joinPayload("vault", "alice", "").token();
+
+            // /attach <path> [caption] uploads bytes with X-Wisp-* auth headers
+            Path imageFile = tempDir.resolve("screen.png");
+            byte[] png = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2};
+            Files.write(imageFile, png);
+
+            http.nextStatus = 201;
+            http.nextBody = MAPPER.writeValueAsBytes(Map.of(
+                    "messageId", "m-att-1",
+                    "attachment", Map.of("id", "att-1", "kind", "image", "name", "screen.png", "mimeType", "image/png", "sizeBytes", 10)));
+            assertFalse(client.handleCommand("/attach \"" + imageFile + "\" Check bug"));
+            assertEquals(1, http.requests.size());
+            assertEquals("POST", http.requests.get(0).method());
+            assertEquals(URI.create("http://localhost:8080/attachments"), http.requests.get(0).uri());
+            assertEquals(expectedToken, http.requests.get(0).headers().firstValue("X-Wisp-Token").orElse(null));
+            assertEquals("vault", http.requests.get(0).headers().firstValue("X-Wisp-Room").orElse(null));
+            assertEquals("alice", http.requests.get(0).headers().firstValue("X-Wisp-User").orElse(null));
+            assertEquals("Check+bug", http.requests.get(0).headers().firstValue("X-Wisp-Caption").orElse(null));
+
+            // /snippet sends inline text as snippet kind
+            http.requests.clear();
+            assertFalse(client.handleCommand("/snippet System.out.println(\"hello\");"));
+            assertEquals(1, http.requests.size());
+            assertEquals("snippet", http.requests.get(0).headers().firstValue("X-Wisp-Kind").orElse(null));
+
+            // Receiving snippet message prints metadata, preview, and /view + /download hint
+            outBuf.reset();
+            client.handle(MAPPER.writeValueAsString(Map.of(
+                    "type", "chat",
+                    "id", "m-snip-1",
+                    "from", "bob",
+                    "text", "",
+                    "attachment", Map.of(
+                            "id", "att-snip-1",
+                            "kind", "snippet",
+                            "name", "Main.java",
+                            "mimeType", "text/plain; charset=utf-8",
+                            "sizeBytes", 2800,
+                            "language", "java",
+                            "lineCount", 42,
+                            "preview", "public class Main {}"))));
+            String msgOut = outBuf.toString(StandardCharsets.UTF_8);
+            assertTrue(msgOut.contains("Main.java"));
+            assertTrue(msgOut.contains("42 lines"));
+            assertTrue(msgOut.contains("/view #1"));
+            assertTrue(msgOut.contains("/download #1"));
+
+            // /view #1 fetches and prints full snippet; /download #1 writes file cleanly
+            http.requests.clear();
+            http.nextStatus = 200;
+            http.nextBody = "full line 1\nfull line 2\n".getBytes(StandardCharsets.UTF_8);
+            outBuf.reset();
+            assertFalse(client.handleCommand("/view #1"));
+            assertEquals("GET", http.requests.get(0).method());
+            assertEquals(URI.create("http://localhost:8080/attachments/att-snip-1?room=vault"), http.requests.get(0).uri());
+            assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("full line 2"));
+
+            Path outPath = tempDir.resolve("saved.java");
+            assertFalse(client.handleCommand("/download #1 \"" + outPath + "\""));
+            assertEquals("full line 1\nfull line 2\n", Files.readString(outPath));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
+    private static final class RecordingHttpClient extends HttpClient {
+        final List<HttpRequest> requests = new ArrayList<>();
+        int nextStatus = 200;
+        byte[] nextBody = new byte[0];
+
+        @Override public Optional<CookieHandler> cookieHandler() { return Optional.empty(); }
+        @Override public Optional<Duration> connectTimeout() { return Optional.empty(); }
+        @Override public Redirect followRedirects() { return Redirect.NEVER; }
+        @Override public Optional<ProxySelector> proxy() { return Optional.empty(); }
+        @Override public SSLContext sslContext() { return null; }
+        @Override public SSLParameters sslParameters() { return null; }
+        @Override public Optional<Authenticator> authenticator() { return Optional.empty(); }
+        @Override public Version version() { return Version.HTTP_1_1; }
+        @Override public Optional<Executor> executor() { return Optional.empty(); }
+
+        @Override
+        public <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+            requests.add(request);
+            byte[] bytes = nextBody;
+            int status = nextStatus;
+            HttpHeaders headers = HttpHeaders.of(Map.of(), (a, b) -> true);
+            HttpResponse.ResponseInfo info = new HttpResponse.ResponseInfo() {
+                @Override public int statusCode() { return status; }
+                @Override public HttpHeaders headers() { return headers; }
+                @Override public Version version() { return Version.HTTP_1_1; }
+            };
+            HttpResponse.BodySubscriber<T> subscriber = handler.apply(info);
+            subscriber.onSubscribe(new Flow.Subscription() {
+                @Override public void request(long n) {}
+                @Override public void cancel() {}
+            });
+            if (bytes.length > 0) {
+                subscriber.onNext(List.of(ByteBuffer.wrap(bytes)));
+            }
+            subscriber.onComplete();
+            T parsedBody = subscriber.getBody().toCompletableFuture().join();
+            return new HttpResponse<>() {
+                @Override public int statusCode() { return status; }
+                @Override public HttpRequest request() { return request; }
+                @Override public Optional<HttpResponse<T>> previousResponse() { return Optional.empty(); }
+                @Override public HttpHeaders headers() { return headers; }
+                @Override public T body() { return parsedBody; }
+                @Override public Optional<javax.net.ssl.SSLSession> sslSession() { return Optional.empty(); }
+                @Override public URI uri() { return request.uri(); }
+                @Override public Version version() { return Version.HTTP_1_1; }
+            };
+        }
+
+        @Override
+        public <T> CompletableFuture<HttpResponse<T>> sendAsync(
+                HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+            return CompletableFuture.completedFuture(send(request, handler));
+        }
+
+        @Override
+        public <T> CompletableFuture<HttpResponse<T>> sendAsync(
+                HttpRequest request, HttpResponse.BodyHandler<T> handler,
+                HttpResponse.PushPromiseHandler<T> pushPromiseHandler) {
+            return sendAsync(request, handler);
         }
     }
 
