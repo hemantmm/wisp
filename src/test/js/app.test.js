@@ -376,24 +376,21 @@ class MockElement extends MockNode {
   }
 
   querySelectorAll(selector) {
+    const subs = selector.split(",").map((s) => s.trim()).filter(Boolean);
+    const directSubs = subs.filter((s) => s.startsWith(":scope >")).map((s) => s.slice(":scope >".length).trim());
+    const deepSubs = subs.filter((s) => !s.startsWith(":scope >"));
     const results = [];
-    for (const sub of selector.split(",").map((s) => s.trim())) {
-      const directOnly = sub.startsWith(":scope >");
-      const target = directOnly ? sub.slice(":scope >".length).trim() : sub;
-      if (directOnly) {
-        for (const child of this.children) {
-          if (matchSimple(child, target) && !results.includes(child)) results.push(child);
+    const walk = (node) => {
+      for (const child of node.children) {
+        const matchedDirect = node === this && directSubs.some((target) => matchSimple(child, target));
+        const matchedDeep = deepSubs.some((target) => matchSelector(child, target));
+        if ((matchedDirect || matchedDeep) && !results.includes(child)) {
+          results.push(child);
         }
-      } else {
-        const walk = (node) => {
-          for (const child of node.children) {
-            if (matchSelector(child, target) && !results.includes(child)) results.push(child);
-            walk(child);
-          }
-        };
-        walk(this);
+        walk(child);
       }
-    }
+    };
+    walk(this);
     return results;
   }
 
@@ -409,6 +406,13 @@ class MockElement extends MockNode {
       cur = cur.parentElement;
     }
     return null;
+  }
+
+  contains(target) {
+    for (let cur = target; cur; cur = cur.parentElement) {
+      if (cur === this) return true;
+    }
+    return false;
   }
 
   addEventListener(type, fn) {
@@ -504,6 +508,10 @@ function createHarness(options = {}) {
     if (/(?:^|\s)hidden(?:\s|$)/i.test(attrs)) {
       el.hidden = true;
     }
+    const typeMatch = attrs.match(/\stype="([^"]+)"/i);
+    if (typeMatch) {
+      el.type = typeMatch[1];
+    }
     body.append(el);
   }
   const filterChipsHost = doc.getElementById("filter-chips");
@@ -516,6 +524,19 @@ function createHarness(options = {}) {
   const modalInputWrap = doc.createElement("div");
   modalInputWrap.className = "modal-input-wrap";
   doc.getElementById("modal-field-wrap").append(modalInputWrap);
+  modalInputWrap.append(
+    doc.getElementById("modal-prefix"),
+    doc.getElementById("modal-input"),
+    doc.getElementById("modal-toggle-pw")
+  );
+  const modalRoomPasswordWrap = doc.getElementById("modal-room-password-wrap");
+  modalRoomPasswordWrap.append(
+    doc.getElementById("modal-room-password"),
+    doc.getElementById("modal-toggle-room-pw")
+  );
+  const modalE2eeWrap = doc.getElementById("modal-e2ee-wrap");
+  modalE2eeWrap.append(doc.getElementById("modal-make-e2ee"));
+  const modalRoomCreate = doc.getElementById("modal-room-create");
 
   const composerSendBtn = doc.createElement("button");
   composerSendBtn.type = "submit";
@@ -526,7 +547,39 @@ function createHarness(options = {}) {
   modalDefaultRadio.name = "modal-lifetime";
   modalDefaultRadio.value = "1h";
   modalDefaultRadio.checked = true;
-  doc.getElementById("modal-room-create").append(modalDefaultRadio);
+  modalRoomCreate.append(modalDefaultRadio);
+  const modalDayRadio = doc.createElement("input");
+  modalDayRadio.type = "radio";
+  modalDayRadio.name = "modal-lifetime";
+  modalDayRadio.value = "24h";
+  const modalLastRadio = doc.createElement("input");
+  modalLastRadio.type = "radio";
+  modalLastRadio.name = "modal-lifetime";
+  modalLastRadio.value = "last";
+  modalRoomCreate.append(
+    modalDayRadio,
+    modalLastRadio,
+    doc.getElementById("modal-make-private"),
+    modalE2eeWrap
+  );
+  doc.getElementById("modal-room-options").append(
+    doc.getElementById("modal-room-status"),
+    modalRoomCreate,
+    modalRoomPasswordWrap
+  );
+  doc.getElementById("modal-form").append(
+    doc.getElementById("modal-field-wrap"),
+    doc.getElementById("modal-room-options"),
+    doc.getElementById("modal-error"),
+    doc.getElementById("modal-cancel"),
+    doc.getElementById("modal-confirm")
+  );
+  doc.getElementById("modal-dialog").append(
+    doc.getElementById("modal-title"),
+    doc.getElementById("modal-message"),
+    doc.getElementById("modal-form")
+  );
+  doc.getElementById("modal-backdrop").append(doc.getElementById("modal-dialog"));
 
   const joinDefaultRadio = doc.createElement("input");
   joinDefaultRadio.type = "radio";
@@ -755,6 +808,7 @@ function createHarness(options = {}) {
 
   return {
     sandbox,
+    modules: moduleCache,
     doc,
     sockets,
     observers,
@@ -3206,6 +3260,152 @@ test("frontend uses acyclic native ES modules with focused responsibilities", as
     for (const fn of ["switchRoom", "resetToJoinScreen", "updateSuggestions", "runSlashCommand", "setTarget"]) {
       assert.equal(typeof env.sandbox[fn], "function", `Expected app.js export ${fn}`);
     }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("openDialog traps Tab and Shift+Tab focus inside open dialogs and restores returnFocus", async () => {
+  const env = createHarness();
+  const dispatchTab = (shiftKey = false, extra = {}) => {
+    let prevented = false;
+    let stopped = false;
+    env.doc.dispatchEvent({
+      type: "keydown",
+      key: "Tab",
+      shiftKey,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      ...extra,
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; }
+    });
+    return { prevented, stopped };
+  };
+
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    const { openDialog } = env.modules.get("modals.js");
+    const triggerBtn = env.doc.getElementById("new-room-btn");
+    triggerBtn.focus();
+
+    // 1. Confirm dialog: [modal-cancel, modal-confirm], initial focus on modal-confirm
+    const confirmPromise = openDialog({
+      title: "Leave room?",
+      confirmLabel: "Leave"
+    });
+    const modalCancel = env.doc.getElementById("modal-cancel");
+    const modalConfirm = env.doc.getElementById("modal-confirm");
+    assert.equal(env.doc.activeElement, modalConfirm);
+
+    // Tab from last focusable wraps to first (modal-cancel)
+    let res = dispatchTab(false);
+    assert.equal(res.prevented, true);
+    assert.equal(env.doc.activeElement, modalCancel);
+
+    // Tab from first (non-last) lets browser advance naturally without preventing default
+    res = dispatchTab(false);
+    assert.equal(res.prevented, false);
+
+    // Shift+Tab from first wraps back to last (modal-confirm)
+    res = dispatchTab(true);
+    assert.equal(res.prevented, true);
+    assert.equal(env.doc.activeElement, modalConfirm);
+
+    // Modifier+Tab (e.g. Ctrl+Tab / Meta+Tab) is not intercepted
+    res = dispatchTab(false, { ctrlKey: true });
+    assert.equal(res.prevented, false);
+    res = dispatchTab(false, { metaKey: true });
+    assert.equal(res.prevented, false);
+
+    // Focus outside the dialog recovers into the dialog on Tab / Shift+Tab
+    triggerBtn.focus();
+    res = dispatchTab(false);
+    assert.equal(res.prevented, true);
+    assert.equal(env.doc.activeElement, modalCancel);
+
+    triggerBtn.focus();
+    res = dispatchTab(true);
+    assert.equal(res.prevented, true);
+    assert.equal(env.doc.activeElement, modalConfirm);
+
+    // Escape closes and restores returnFocus, and removes keydown trap
+    env.doc.dispatchEvent({ type: "keydown", key: "Escape" });
+    assert.equal(await confirmPromise, null);
+    assert.equal(env.doc.activeElement, triggerBtn);
+    assert.equal(dispatchTab(false).prevented, false);
+
+    // 2. Single-button alert dialog (no input, cancelLabel: "") keeps focus pinned on Confirm
+    const alertPromise = openDialog({
+      title: "Notice",
+      cancelLabel: ""
+    });
+    assert.equal(env.doc.activeElement, modalConfirm);
+    res = dispatchTab(false);
+    assert.equal(res.prevented, true);
+    assert.equal(env.doc.activeElement, modalConfirm);
+    res = dispatchTab(true);
+    assert.equal(res.prevented, true);
+    assert.equal(env.doc.activeElement, modalConfirm);
+    env.doc.dispatchEvent({ type: "keydown", key: "Escape" });
+    assert.equal(await alertPromise, null);
+
+    // 3. Password prompt + roomOptions: respects hidden/shown controls and radio-group tab stops
+    const roomPromise = openDialog({
+      title: "New room",
+      roomOptions: true,
+      input: { label: "Room name", type: "text" }
+    });
+    const modalInput = env.doc.getElementById("modal-input");
+    const makePrivate = env.doc.getElementById("modal-make-private");
+    const toggleRoomPw = env.doc.getElementById("modal-toggle-room-pw");
+    const radios = env.doc.getElementById("modal-room-create").querySelectorAll("input[name=modal-lifetime]");
+    assert.equal(radios.length, 3);
+
+    // When modal-make-private is unchecked, password/toggle-pw are hidden;
+    // Shift+Tab from first (modalInput) wraps to last (modalConfirm)
+    assert.equal(env.doc.activeElement, modalInput);
+    res = dispatchTab(true);
+    assert.equal(res.prevented, true);
+    assert.equal(env.doc.activeElement, modalConfirm);
+
+    // Check 24h radio (unchecked radios 1h and last should not steal boundary)
+    radios[0].checked = false;
+    radios[1].checked = true;
+    radios[1].focus();
+    // Moving back to first and checking Shift+Tab still wraps to modalConfirm
+    modalInput.focus();
+    res = dispatchTab(true);
+    assert.equal(res.prevented, true);
+    assert.equal(env.doc.activeElement, modalConfirm);
+
+    // Toggle private room on -> reveals password + toggle-room-pw, focuses modal-room-password
+    makePrivate.checked = true;
+    makePrivate.dispatchEvent({ type: "change" });
+    const modalRoomPw = env.doc.getElementById("modal-room-password");
+    assert.equal(env.doc.activeElement, modalRoomPw);
+
+    // If focused element inside modal-room-create becomes hidden (e.g. existing room lookup),
+    // Tab recovers cleanly into visible focusables
+    radios[1].focus();
+    env.doc.getElementById("modal-room-create").hidden = true;
+    res = dispatchTab(false);
+    assert.equal(res.prevented, true);
+    assert.equal(env.doc.activeElement, modalInput);
+
+    // Tab from modalConfirm wraps to modalInput; toggleRoomPw is reachable (not prevented as middle)
+    toggleRoomPw.focus();
+    assert.equal(dispatchTab(false).prevented, false);
+
+    modalConfirm.focus();
+    res = dispatchTab(false);
+    assert.equal(res.prevented, true);
+    assert.equal(env.doc.activeElement, modalInput);
+
+    env.doc.dispatchEvent({ type: "keydown", key: "Escape" });
+    assert.equal(await roomPromise, null);
+    assert.equal(env.doc.activeElement, triggerBtn);
   } finally {
     env.cleanup();
   }

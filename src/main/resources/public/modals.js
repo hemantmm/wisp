@@ -121,6 +121,95 @@ export function resetModalRoomPasswordField() {
   dom.modalToggleRoomPw.setAttribute("aria-label", "Show password");
 }
 
+function containsModalNode(container, target) {
+  if (!container || !target) return false;
+  if (typeof container.contains === "function") return container.contains(target);
+  for (let cur = target; cur; cur = cur.parentElement) {
+    if (cur === container) return true;
+  }
+  return false;
+}
+
+function isModalNodeHidden(el, boundary) {
+  for (let cur = el; cur; cur = cur.parentElement) {
+    if (cur.hidden || (typeof cur.hasAttribute === "function" && cur.hasAttribute("hidden"))) {
+      return true;
+    }
+    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      const style = window.getComputedStyle(cur);
+      if (style.display === "none" || style.visibility === "hidden") {
+        return true;
+      }
+    }
+    if (cur === boundary) break;
+  }
+  return false;
+}
+
+function isModalNodeDisabled(el, boundary) {
+  if (el.disabled || (typeof el.hasAttribute === "function" && el.hasAttribute("disabled"))) {
+    return true;
+  }
+  for (let cur = el.parentElement; cur && cur !== boundary; cur = cur.parentElement) {
+    if (cur.tagName === "FIELDSET" && (cur.disabled || (typeof cur.hasAttribute === "function" && cur.hasAttribute("disabled")))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isModalNodeTabbable(el, boundary) {
+  if (isModalNodeHidden(el, boundary) || isModalNodeDisabled(el, boundary)) {
+    return false;
+  }
+  if (el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "hidden") {
+    return false;
+  }
+  const rawTabIndex = typeof el.getAttribute === "function" ? el.getAttribute("tabindex") : null;
+  if (rawTabIndex !== null) {
+    const parsed = Number.parseInt(rawTabIndex, 10);
+    if (Number.isNaN(parsed) || parsed < 0) return false;
+  } else if (typeof el.tabIndex === "number" && el.tabIndex < 0) {
+    return false;
+  }
+  return true;
+}
+
+function getModalFocusables(dialog) {
+  if (!dialog || typeof dialog.querySelectorAll !== "function") return [];
+  const candidates = [...dialog.querySelectorAll("a[href], button, input, select, textarea, [tabindex]")];
+  const tabbable = candidates.filter((el) => isModalNodeTabbable(el, dialog));
+  const checkedRadiosByName = new Map();
+  const activeRadiosByName = new Map();
+  for (const el of tabbable) {
+    if (el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "radio" && el.name) {
+      if (el.checked && !checkedRadiosByName.has(el.name)) {
+        checkedRadiosByName.set(el.name, el);
+      }
+      if (el === document.activeElement) {
+        activeRadiosByName.set(el.name, el);
+      }
+    }
+  }
+  const seenUncheckedRadioNames = new Set();
+  return tabbable.filter((el) => {
+    if (el.tagName !== "INPUT" || String(el.type || "").toLowerCase() !== "radio" || !el.name) {
+      return true;
+    }
+    if (checkedRadiosByName.has(el.name)) {
+      return checkedRadiosByName.get(el.name) === el;
+    }
+    if (activeRadiosByName.has(el.name)) {
+      return activeRadiosByName.get(el.name) === el;
+    }
+    if (seenUncheckedRadioNames.has(el.name)) {
+      return false;
+    }
+    seenUncheckedRadioNames.add(el.name);
+    return true;
+  });
+}
+
 export function openDialog(options) {
   if (state.activeModalCleanup) {
     state.activeModalCleanup(null);
@@ -278,6 +367,40 @@ export function openDialog(options) {
         event.preventDefault();
         event.stopPropagation();
         finish(null);
+        return;
+      }
+      if (event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        const dialog = dom.modalDialog || dom.modalBackdrop;
+        const focusables = getModalFocusables(dialog);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (!containsModalNode(dialog, active) || !focusables.includes(active)) {
+          event.preventDefault();
+          event.stopPropagation();
+          (event.shiftKey ? last : first).focus();
+          return;
+        }
+        if (focusables.length === 1) {
+          event.preventDefault();
+          event.stopPropagation();
+          first.focus();
+          return;
+        }
+        if (event.shiftKey && active === first) {
+          event.preventDefault();
+          event.stopPropagation();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          event.stopPropagation();
+          first.focus();
+        }
       }
     };
     const onInput = () => {
