@@ -32,7 +32,7 @@ https://github.com/user-attachments/assets/043593fe-f134-4a96-a733-5575784bb8b8
 
 - **Backend:** Java 17, Javalin
 - **Communication:** WebSockets
-- **Frontend:** HTML, CSS, Vanilla JavaScript
+- **Frontend:** HTML, CSS, Vanilla JavaScript (native ES modules: `state.js`, `connection.js`, `e2ee.js`, `modals.js`, `render.js`, `commands.js`, `rooms.js`, `app.js`)
 - **Build:** Maven
 - **Deployment:** Docker, Render
 
@@ -112,6 +112,11 @@ Message IDs (`#num` or full ID) are shown alongside messages in the CLI and in t
 ## Deploy
 
 The server listens on the `PORT` environment variable (defaulting to `8080` locally).
+
+### Health & Metrics
+
+- `GET /healthz` — Returns `Cache-Control: no-store` JSON (`{ status, uptimeSeconds, startedAt, checks: { server, schedulers } }`) with HTTP `200` when healthy or `503` when degraded/shutting down. `render.yaml` sets `healthCheckPath: /healthz`.
+- `GET /metrics` — Returns `Cache-Control: no-store` aggregate operational counters (active public/private/E2EE rooms, WebSocket connections/memberships, message/edit/delete/attachment totals, and auth/rate-limit counters) with zero room names, usernames, or client IPs. Responds with Prometheus exposition text (`text/plain; version=0.0.4; charset=utf-8`) by default, or JSON via `?format=json` / `Accept: application/json`.
 
 ### Docker
 

@@ -5,8 +5,107 @@ const path = require("node:path");
 const vm = require("node:vm");
 const crypto = require("node:crypto");
 
-const INDEX_HTML_PATH = path.resolve(__dirname, "../../main/resources/public/index.html");
+const PUBLIC_DIR = path.resolve(__dirname, "../../main/resources/public");
+const INDEX_HTML_PATH = path.join(PUBLIC_DIR, "index.html");
 const INDEX_HTML = fs.readFileSync(INDEX_HTML_PATH, "utf8");
+
+function transformEsModuleSource(source) {
+  const exported = [];
+  const registerExport = (localName, exportedName = localName) => {
+    exported.push([localName, exportedName]);
+  };
+
+  let transformed = source.replace(
+    /^[ \t]*import\s*\*?\s*(?:as\s+([A-Za-z_$][\w$]*)\s*)?from\s*["']([^"']+)["'];?/gm,
+    (_m, ns, spec) => `const ${ns} = __import(${JSON.stringify(spec)});`
+  );
+
+  transformed = transformed.replace(
+    /^[ \t]*import\s*\{([^}]+)\}\s*from\s*["']([^"']+)["'];?/gm,
+    (_m, specList, spec) => {
+      const destructured = specList
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .map((part) => {
+          const aliasMatch = part.match(/^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/);
+          return aliasMatch ? `${aliasMatch[1]}: ${aliasMatch[2]}` : part;
+        })
+        .join(", ");
+      return `const { ${destructured} } = __import(${JSON.stringify(spec)});`;
+    }
+  );
+
+  transformed = transformed.replace(
+    /^[ \t]*export\s+(async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/gm,
+    (_m, asyncKw, name) => {
+      registerExport(name);
+      return `${asyncKw || ""}function ${name}(`;
+    }
+  );
+
+  transformed = transformed.replace(
+    /^[ \t]*export\s+(const|let|var)\s+([A-Za-z_$][\w$]*)\b/gm,
+    (_m, decl, name) => {
+      registerExport(name);
+      return `${decl} ${name}`;
+    }
+  );
+
+  transformed = transformed.replace(
+    /^[ \t]*export\s*\{([^}]+)\}\s*;?/gm,
+    (_m, specList) => {
+      for (const rawPart of specList.split(",")) {
+        const part = rawPart.trim();
+        if (!part) continue;
+        const aliasMatch = part.match(/^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/);
+        if (aliasMatch) {
+          registerExport(aliasMatch[1], aliasMatch[2]);
+        } else {
+          registerExport(part, part);
+        }
+      }
+      return "";
+    }
+  );
+
+  const exportDescriptors = exported
+    .map(
+      ([localName, exportedName]) =>
+        `Object.defineProperty(__exports, ${JSON.stringify(exportedName)}, { enumerable: true, get: () => ${localName} });`
+    )
+    .join("\n");
+
+  return `${transformed}\n${exportDescriptors}`;
+}
+
+function loadEsModule(relPath, sandbox, cache = new Map(), stack = []) {
+  const normalized = path.posix.normalize(relPath.replace(/^\/+/, ""));
+  if (cache.has(normalized)) {
+    return cache.get(normalized);
+  }
+  if (stack.includes(normalized)) {
+    throw new Error(`Circular ES module import detected: ${[...stack, normalized].join(" -> ")}`);
+  }
+  const fullPath = path.join(PUBLIC_DIR, normalized);
+  const raw = fs.readFileSync(fullPath, "utf8");
+  const exportsObj = {};
+  cache.set(normalized, exportsObj);
+
+  const localImport = (specifier) => {
+    if (!specifier.startsWith("./") && !specifier.startsWith("../")) {
+      throw new Error(`Unsupported bare module specifier in ${normalized}: ${specifier}`);
+    }
+    const dir = path.posix.dirname(normalized);
+    const target = dir === "." ? specifier : path.posix.join(dir, specifier);
+    return loadEsModule(target, sandbox, cache, [...stack, normalized]);
+  };
+
+  const wrapped = `(function(__import, __exports) {\n"use strict";\n${transformEsModuleSource(raw)}\n})`;
+  const factory = vm.runInContext(wrapped, sandbox, { filename: normalized });
+  factory(localImport, exportsObj);
+  return exportsObj;
+}
 
 function toAttrName(prop) {
   return "data-" + prop.replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
@@ -496,6 +595,7 @@ function createHarness(options = {}) {
 
   const timers = new Set();
   const intervals = new Set();
+  let cleaned = false;
   let currentHash = options.hash || "#general";
   const locationObj = {
     protocol: "http:",
@@ -605,12 +705,14 @@ function createHarness(options = {}) {
     },
     requestAnimationFrame: (fn) => { fn(); return 1; },
     setTimeout(fn, ms) {
+      if (cleaned) return 0;
       const id = global.setTimeout(() => { timers.delete(id); fn(); }, ms);
       timers.add(id);
       return id;
     },
     clearTimeout(id) { timers.delete(id); global.clearTimeout(id); },
     setInterval(fn, ms) {
+      if (cleaned) return 0;
       const id = global.setInterval(fn, ms);
       intervals.add(id);
       return id;
@@ -626,9 +728,29 @@ function createHarness(options = {}) {
   sandbox.globalThis = sandbox;
 
   vm.createContext(sandbox);
-  for (const [, src] of INDEX_HTML.matchAll(/<script src="\/([^"]+)"[^>]*>/g)) {
-    const script = fs.readFileSync(path.join(path.dirname(INDEX_HTML_PATH), src), "utf8");
-    vm.runInContext(script, sandbox, { filename: src });
+  const moduleCache = new Map();
+  for (const [tag, src] of INDEX_HTML.matchAll(/<script\b[^>]*\bsrc="\/([^"]+)"[^>]*>/g)) {
+    if (/\btype=["']module["']/i.test(tag)) {
+      const exportsObj = loadEsModule(src, sandbox, moduleCache);
+      Object.assign(sandbox, exportsObj);
+    } else {
+      const script = fs.readFileSync(path.join(PUBLIC_DIR, src), "utf8");
+      vm.runInContext(script, sandbox, { filename: src });
+    }
+  }
+  const stateMod = moduleCache.get("state.js");
+  if (stateMod) {
+    sandbox.MAX_RENDERED_MESSAGES = stateMod.MAX_RENDERED_MESSAGES;
+    sandbox.pendingSeen = stateMod.state.pendingSeen;
+    sandbox.sentSeenIds = stateMod.state.sentSeenIds;
+    sandbox.visibleMessageEls = stateMod.state.visibleMessageEls;
+    Object.defineProperty(sandbox, "maxRenderedMessages", {
+      configurable: true,
+      get: () => stateMod.state.maxRenderedMessages,
+      set: (value) => {
+        stateMod.state.maxRenderedMessages = value;
+      }
+    });
   }
 
   return {
@@ -639,6 +761,7 @@ function createHarness(options = {}) {
     downloads,
     location: locationObj,
     cleanup() {
+      cleaned = true;
       for (const id of timers) global.clearTimeout(id);
       for (const id of intervals) global.clearInterval(id);
       timers.clear();
@@ -3052,6 +3175,37 @@ test("supports optional private-room E2EE via URL fragment #key and PBKDF2 passw
     composer.dispatchEvent({ type: "submit" });
     await flushAsync();
     assert.match(sealedRow.querySelector(".body").textContent, /Confidential launch plan/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("frontend uses acyclic native ES modules with focused responsibilities", async () => {
+  assert.match(INDEX_HTML, /<script\s+type="module"\s+src="\/app\.js"><\/script>/);
+  const expectedModules = [
+    "state.js",
+    "connection.js",
+    "e2ee.js",
+    "modals.js",
+    "render.js",
+    "commands.js",
+    "rooms.js",
+    "app.js"
+  ];
+  for (const mod of expectedModules) {
+    const fullPath = path.join(PUBLIC_DIR, mod);
+    assert.equal(fs.existsSync(fullPath), true, `Expected ES module ${mod} to exist`);
+  }
+
+  const appLines = fs.readFileSync(path.join(PUBLIC_DIR, "app.js"), "utf8").split("\n").length;
+  assert.ok(appLines < 900, `Expected slim app.js under 900 lines, got ${appLines}`);
+
+  const env = createHarness();
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    for (const fn of ["switchRoom", "resetToJoinScreen", "updateSuggestions", "runSlashCommand", "setTarget"]) {
+      assert.equal(typeof env.sandbox[fn], "function", `Expected app.js export ${fn}`);
+    }
   } finally {
     env.cleanup();
   }

@@ -15,6 +15,7 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -76,6 +77,8 @@ public final class WebChatServer {
     private final Set<WsContext> pendingAuth = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean roomsBroadcastPending = new AtomicBoolean(false);
     private final AtomicBoolean roomSeqBroadcastPending = new AtomicBoolean(false);
+    private final Instant startedAt = Instant.now();
+    private final ServerMetrics metrics = new ServerMetrics();
     private volatile Javalin app;
 
     public WebChatServer() {
@@ -157,6 +160,8 @@ public final class WebChatServer {
         });
 
         server.get("/rooms", ctx -> ctx.json(roomManager.listActiveRooms()));
+        server.get("/healthz", this::handleHealthz);
+        server.get("/metrics", this::handleMetrics);
 
         server.post("/attachments", this::handleHttpAttachmentUpload);
         server.get("/attachments/{id}", this::handleHttpAttachmentDownload);
@@ -176,6 +181,7 @@ public final class WebChatServer {
 
         server.ws("/ws", ws -> {
             ws.onConnect(ctx -> {
+                metrics.recordWsConnection();
                 senderFor(ctx);
                 ctx.enableAutomaticPings(8, TimeUnit.SECONDS);
                 send(ctx, roomsPayload());
@@ -185,8 +191,13 @@ public final class WebChatServer {
             ws.onError(ctx -> leave(ctx));
         });
 
-        server.start(port);
         this.app = server;
+        try {
+            server.start(port);
+        } catch (RuntimeException e) {
+            this.app = null;
+            throw e;
+        }
         System.out.println("Chat app listening on http://localhost:" + server.port());
     }
 
@@ -215,10 +226,12 @@ public final class WebChatServer {
             send(ctx, error("Message is too large."));
             return;
         }
+        metrics.recordWsMessageReceived();
         SocketState state = sockets.get(ctx);
         Session controlSession = resolveControlSession(state, null);
         Object controlKey = controlSession != null ? Username.key(controlSession.username()) : ctx;
         if (guard.controlTooFast(controlKey)) {
+            metrics.recordRateLimitedControl();
             send(ctx, error("You're sending too fast. Wait a moment."));
             return;
         }
@@ -427,6 +440,7 @@ public final class WebChatServer {
 
     private boolean withinRateLimit(WsContext ctx, Object key) {
         if (guard.tooFast(key)) {
+            metrics.recordRateLimitedMessage();
             send(ctx, error("You're sending too fast. Wait a moment."));
             return false;
         }
@@ -435,6 +449,7 @@ public final class WebChatServer {
 
     private void dispatchJoin(WsContext ctx, Protocol.IncomingMessage incoming, boolean unjoined) {
         if (guard.tooFast(ctx) || guard.joinTooFast(clientAddress(ctx))) {
+            metrics.recordRateLimitedJoin();
             send(ctx, error("You're sending too fast. Wait a moment."));
             return;
         }
@@ -568,12 +583,14 @@ public final class WebChatServer {
             if (authState.open() && authState.privateRoom()) {
                 long retryAfter = guard.authRetryAfterSeconds(authKey);
                 if (retryAfter > 0) {
+                    metrics.recordAuthBackoffBlock();
                     send(ctx, error("Too many failed attempts. Try again in " + retryAfter + "s."));
                     return;
                 }
                 if (hasText(effectivePassword)) {
                     if (!Room.matchesSnapshot(authState, effectivePassword)) {
                         long lockedFor = guard.recordAuthFailure(authKey);
+                        metrics.recordAuthFailure(lockedFor > 0);
                         send(ctx, error(lockedFor > 0
                                 ? "Too many failed attempts. Try again in " + lockedFor + "s."
                                 : "This room is private. Join with a valid invite link or room password."));
@@ -588,6 +605,7 @@ public final class WebChatServer {
                     return;
                 }
                 if (guard.isRoomCreateLimited(clientIp)) {
+                    metrics.recordRateLimitedRoomCreate();
                     roomManager.removeIfUnopened(targetRoom);
                     send(ctx, error("You're creating rooms too fast. Wait a moment."));
                     return;
@@ -613,6 +631,7 @@ public final class WebChatServer {
                     return;
                 }
                 if (!targetRoom.isOpen() && guard.roomCreateTooFast(clientIp)) {
+                    metrics.recordRateLimitedRoomCreate();
                     roomManager.removeIfUnopened(targetRoom);
                     send(ctx, error("You're creating rooms too fast. Wait a moment."));
                     return;
@@ -640,6 +659,7 @@ public final class WebChatServer {
         if (targetRoom.isOpen() && targetRoom.isPrivate()) {
             if (!passwordVerified && !targetRoom.canJoin(username, token, clientIp, invite, null)) {
                 long lockedFor = guard.recordAuthFailure(authKey);
+                metrics.recordAuthFailure(lockedFor > 0);
                 send(ctx, error(lockedFor > 0
                         ? "Too many failed attempts. Try again in " + lockedFor + "s."
                         : "This room is private. Join with a valid invite link or room password."));
@@ -836,6 +856,7 @@ public final class WebChatServer {
             send(ctx, error("This room has ended."));
             return;
         }
+        metrics.recordChatMessage();
         room.recordSlowModeSend(from, guard.nowMillis());
         room.registry().broadcast(payload);
         if (!room.isPrivate()) {
@@ -889,6 +910,7 @@ public final class WebChatServer {
             send(ctx, error("This room has ended."));
             return;
         }
+        metrics.recordPmMessage();
         room.recordSlowModeSend(from, guard.nowMillis());
         deliver(room, payload, false);
         if (!encrypted && payload.preview() == null) {
@@ -988,6 +1010,7 @@ public final class WebChatServer {
             return;
         }
         deliver(room, updated, true);
+        metrics.recordEditedMessage();
         if (room.history().isPinned(id)) {
             broadcastPins(room);
         }
@@ -1016,6 +1039,7 @@ public final class WebChatServer {
             }
         }
         deliver(room, updated, true);
+        metrics.recordDeletedMessage();
         if (wasPinned) {
             broadcastPins(room);
         }
@@ -1424,6 +1448,7 @@ public final class WebChatServer {
             return;
         }
         deliver(room, updated, true);
+        metrics.recordEditedMessage();
         if (room.history().isPinned(id)) {
             broadcastPins(room);
         }
@@ -1457,6 +1482,7 @@ public final class WebChatServer {
             send(ctx, error("This room has ended."));
             return;
         }
+        metrics.recordChatMessage();
         room.recordSlowModeSend(from, guard.nowMillis());
         room.registry().broadcast(payload);
         if (!room.isPrivate()) {
@@ -1482,6 +1508,7 @@ public final class WebChatServer {
             return;
         }
         deliver(room, updated, true);
+        metrics.recordEditedMessage();
         if (room.history().isPinned(id)) {
             broadcastPins(room);
         }
@@ -1918,6 +1945,7 @@ public final class WebChatServer {
         }
 
         deliver(room, payload, false);
+        metrics.recordAttachmentUploaded();
         if (!"pm".equals(payload.type()) && !room.isPrivate()) {
             scheduleRoomSequenceUpdate(room);
         }
@@ -1945,7 +1973,69 @@ public final class WebChatServer {
         if (!stored.canAccess(participantId, username)) {
             return new AttachmentResult(403, null, null, null, false, "You do not have access to this attachment.");
         }
+        metrics.recordAttachmentDownloaded();
         return new AttachmentResult(200, null, stored.meta(), stored.bytes(), stored.isInlineImage(), null);
+    }
+
+    Protocol.HealthStatus healthSnapshot() {
+        boolean schedulersUp = !departures.isShutdown()
+                && !roomTimers.isShutdown()
+                && !roomUpdates.isShutdown()
+                && !authExecutor.isShutdown();
+        boolean serverUp = app != null;
+        String status = schedulersUp ? "ok" : "degraded";
+        long uptimeSeconds = Math.max(0L, Duration.between(startedAt, Instant.now()).getSeconds());
+        return new Protocol.HealthStatus(
+                status,
+                uptimeSeconds,
+                startedAt.toString(),
+                Map.of(
+                        "server", serverUp ? "up" : "down",
+                        "schedulers", schedulersUp ? "up" : "down"));
+    }
+
+    Protocol.MetricsSnapshot metricsSnapshot() {
+        int memberships = 0;
+        for (SocketState state : sockets.values()) {
+            memberships += state.rooms.size();
+        }
+        boolean up = "ok".equals(healthSnapshot().status()) && app != null;
+        return metrics.snapshot(
+                startedAt,
+                up,
+                roomManager.snapshotStats(),
+                senders.size(),
+                sockets.size(),
+                memberships);
+    }
+
+    String prometheusMetrics() {
+        return ServerMetrics.renderPrometheus(metricsSnapshot());
+    }
+
+    private void handleHealthz(Context ctx) {
+        Protocol.HealthStatus health = healthSnapshot();
+        boolean ok = "ok".equals(health.status()) && "up".equals(health.checks().get("server"));
+        ctx.header("Cache-Control", "no-store");
+        ctx.status(ok ? 200 : 503).json(ok ? health : new Protocol.HealthStatus(
+                "degraded",
+                health.uptimeSeconds(),
+                health.startedAt(),
+                health.checks()));
+    }
+
+    private void handleMetrics(Context ctx) {
+        ctx.header("Cache-Control", "no-store");
+        String format = ctx.queryParam("format");
+        String accept = nonNull(ctx.header("Accept")).toLowerCase(Locale.ROOT);
+        boolean wantsJson = "json".equalsIgnoreCase(format)
+                || (accept.contains("application/json") && !accept.contains("text/plain"));
+        if (wantsJson) {
+            ctx.json(metricsSnapshot());
+            return;
+        }
+        ctx.contentType("text/plain; version=0.0.4; charset=utf-8");
+        ctx.result(prometheusMetrics());
     }
 
     private void handleHttpAttachmentUpload(Context ctx) {

@@ -447,5 +447,40 @@ public final class Protocol {
 
     record AttachmentUploadResponse(String messageId, AttachmentMeta attachment) {}
 
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record HealthStatus(
+            String status,
+            long uptimeSeconds,
+            String startedAt,
+            Map<String, String> checks) {}
+
+    record MetricsSnapshot(
+            int up,
+            long uptimeSeconds,
+            int wsConnectionsActive,
+            int wsJoinedSockets,
+            int activeRoomMemberships,
+            int publicRooms,
+            int privateRooms,
+            int e2eeRooms,
+            int attachmentsActive,
+            long attachmentsBytes,
+            long wsConnectionsTotal,
+            long wsMessagesReceivedTotal,
+            long messagesChat,
+            long messagesPm,
+            long messagesEdited,
+            long messagesDeleted,
+            long attachmentsUploaded,
+            long attachmentsDownloaded,
+            long authFailures,
+            long rateLimitedMessage,
+            long rateLimitedControl,
+            long rateLimitedJoin,
+            long rateLimitedRoomCreate,
+            long rateLimitedAuth,
+            long jvmMemoryUsedBytes,
+            int jvmThreadsLive) {}
+
     record ErrorResponse(String error) {}
 }

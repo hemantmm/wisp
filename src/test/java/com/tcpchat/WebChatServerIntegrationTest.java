@@ -966,6 +966,54 @@ class WebChatServerIntegrationTest {
         }
     }
 
+    @Test
+    void healthzAndMetricsEndpointsExposeOperationalStateWithoutPii() throws Exception {
+        HttpResponse<String> initialHealth = http.send(
+                HttpRequest.newBuilder(baseUri.resolve("/healthz")).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, initialHealth.statusCode());
+        assertEquals("no-store", initialHealth.headers().firstValue("Cache-Control").orElse(""));
+        Map<String, Object> healthMap = MAPPER.readValue(initialHealth.body(), MAP_TYPE);
+        assertEquals("ok", healthMap.get("status"));
+
+        try (TestClient pub = connectClient();
+             TestClient priv = connectClient()) {
+            pub.send(Map.of("type", "join", "room", "ops-pub", "username", "alice_live", "token", "token-alice-obs", "lifetime", "1h"));
+            pub.awaitType("welcome");
+            priv.send(Map.of("type", "join", "room", "ops-priv", "username", "bob_live", "token", "token-bob-obs", "lifetime", "1h", "privateRoom", true, "e2ee", true));
+            priv.awaitType("welcome");
+            pub.send(Map.of("type", "chat", "text", "Hello health"));
+            pub.awaitType("chat");
+
+            HttpResponse<String> promResp = http.send(
+                    HttpRequest.newBuilder(baseUri.resolve("/metrics")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, promResp.statusCode());
+            assertEquals("no-store", promResp.headers().firstValue("Cache-Control").orElse(""));
+            assertTrue(promResp.headers().firstValue("Content-Type").orElse("").contains("text/plain"));
+            String prom = promResp.body();
+            assertTrue(prom.contains("wisp_up 1"));
+            assertTrue(prom.contains("wisp_rooms_active{visibility=\"public\"} 1"));
+            assertTrue(prom.contains("wisp_rooms_active{visibility=\"private\"} 1"));
+            assertTrue(prom.contains("wisp_rooms_e2ee_active 1"));
+            assertTrue(prom.contains("wisp_websocket_connections_active "));
+            assertFalse(prom.contains("ops-pub"));
+            assertFalse(prom.contains("ops-priv"));
+            assertFalse(prom.contains("alice_live"));
+            assertFalse(prom.contains("bob_live"));
+
+            HttpResponse<String> jsonResp = http.send(
+                    HttpRequest.newBuilder(baseUri.resolve("/metrics?format=json")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, jsonResp.statusCode());
+            Map<String, Object> metricsJson = MAPPER.readValue(jsonResp.body(), MAP_TYPE);
+            assertEquals(1, ((Number) metricsJson.get("publicRooms")).intValue());
+            assertEquals(1, ((Number) metricsJson.get("privateRooms")).intValue());
+            assertEquals(1, ((Number) metricsJson.get("e2eeRooms")).intValue());
+            assertEquals(1L, ((Number) metricsJson.get("messagesChat")).longValue());
+        }
+    }
+
     private TestClient connectClient() {
         return connectClient(wsUri, Map.of());
     }

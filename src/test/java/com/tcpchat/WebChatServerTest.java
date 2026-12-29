@@ -1091,6 +1091,73 @@ class WebChatServerTest {
         }
     }
 
+    @Test
+    void healthAndMetricsTrackOperationalCountersWithoutLeakingRoomOrUserPii() throws Exception {
+        WebChatServer server = new WebChatServer(new MessageGuard(), new LinkPreviews());
+        FakeEndpoint alice = new FakeEndpoint("alice-metrics");
+        FakeEndpoint bob = new FakeEndpoint("bob-metrics");
+        FakeEndpoint intruder = new FakeEndpoint("intruder-metrics");
+        try {
+            Protocol.HealthStatus beforeStop = server.healthSnapshot();
+            assertEquals("up", beforeStop.checks().get("schedulers"));
+
+            server.handleMessage(alice.ctx,
+                    "{\"type\":\"join\",\"room\":\"secretpubname\",\"username\":\"alice_secret\",\"token\":\"token-alice-1234\",\"lifetime\":\"1h\"}");
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"secretprivname\",\"username\":\"bob_secret\",\"token\":\"token-bob-123456\",\"lifetime\":\"1h\",\"privateRoom\":true,\"password\":\"superpass99\",\"e2ee\":true}");
+            awaitWelcome(bob);
+            server.handleMessage(bob.ctx,
+                    "{\"type\":\"join\",\"room\":\"secretpubname\",\"username\":\"bob_secret\",\"token\":\"token-bob-123456\"}");
+
+            // Failed auth attempt on private room
+            server.handleMessage(intruder.ctx,
+                    "{\"type\":\"join\",\"room\":\"secretprivname\",\"username\":\"mallory\",\"token\":\"token-mal-1234\",\"password\":\"wrongpass1\"}");
+            long errDeadline = System.currentTimeMillis() + 3_000L;
+            while (System.currentTimeMillis() < errDeadline
+                    && intruder.sent.stream().noneMatch(s -> s.contains("\"type\":\"error\""))) {
+                Thread.sleep(20);
+            }
+
+            // Public chat, PM, and edit in public room
+            alice.sent.clear();
+            server.handleMessage(alice.ctx, "{\"type\":\"chat\",\"text\":\"hello world\"}");
+            String chatJson = alice.sent.stream().filter(s -> s.contains("\"type\":\"chat\"")).findFirst().orElseThrow();
+            String msgId = chatJson.replaceAll(".*\"id\":\"([^\"]+)\".*", "$1");
+            server.handleMessage(alice.ctx, "{\"type\":\"pm\",\"to\":\"bob_secret\",\"text\":\"hi\"}");
+            server.handleMessage(alice.ctx, "{\"type\":\"edit\",\"id\":\"" + msgId + "\",\"text\":\"hello edited\"}");
+
+            Protocol.MetricsSnapshot snap = server.metricsSnapshot();
+            assertEquals(1, snap.publicRooms());
+            assertEquals(1, snap.privateRooms());
+            assertEquals(1, snap.e2eeRooms());
+            assertEquals(3, snap.activeRoomMemberships());
+            assertTrue(snap.messagesChat() >= 1);
+            assertTrue(snap.messagesPm() >= 1);
+            assertTrue(snap.messagesEdited() >= 1);
+            assertTrue(snap.authFailures() >= 1);
+
+            String prom = server.prometheusMetrics();
+            assertTrue(prom.contains("wisp_rooms_active{visibility=\"public\"} 1"));
+            assertTrue(prom.contains("wisp_rooms_active{visibility=\"private\"} 1"));
+            assertTrue(prom.contains("wisp_rooms_e2ee_active 1"));
+            assertTrue(prom.contains("wisp_messages_routed_total{kind=\"chat\"} "));
+            assertTrue(prom.contains("wisp_rate_limited_total{scope=\"auth\"} "));
+            assertFalse(prom.contains("secretpubname"));
+            assertFalse(prom.contains("secretprivname"));
+            assertFalse(prom.contains("alice_secret"));
+            assertFalse(prom.contains("bob_secret"));
+            assertFalse(prom.contains("mallory"));
+
+            String renderYaml = java.nio.file.Files.readString(java.nio.file.Path.of("render.yaml"));
+            assertTrue(renderYaml.contains("healthCheckPath: /healthz"));
+        } finally {
+            server.stop();
+        }
+        Protocol.HealthStatus afterStop = server.healthSnapshot();
+        assertEquals("down", afterStop.checks().get("schedulers"));
+        assertEquals("degraded", afterStop.status());
+    }
+
     private static void awaitWelcome(FakeEndpoint endpoint) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 3_000L;
         while (System.currentTimeMillis() < deadline) {

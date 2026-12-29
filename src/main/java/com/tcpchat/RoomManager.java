@@ -8,6 +8,8 @@ import java.util.concurrent.ScheduledExecutorService;
 public final class RoomManager {
     static final int DEFAULT_MAX_ROOMS = 256;
 
+    record RoomStats(int publicRooms, int privateRooms, int e2eeRooms, int attachmentCount, long attachmentBytes) {}
+
     private final ConcurrentHashMap<String, Room> rooms = new ConcurrentHashMap<>();
     private final Object capacityLock = new Object();
     private final ScheduledExecutorService departures;
@@ -90,5 +92,31 @@ public final class RoomManager {
                 .map(Room::summary)
                 .sorted(Comparator.comparing(Protocol.RoomSummary::room))
                 .toList();
+    }
+
+    RoomStats snapshotStats() {
+        int pub = 0;
+        int priv = 0;
+        int e2ee = 0;
+        int attCount = 0;
+        long attBytes = 0L;
+        for (Room room : rooms.values()) {
+            synchronized (room.lock()) {
+                if (!room.isOpen() || room.isClosed()) {
+                    continue;
+                }
+                if (room.isPrivate()) {
+                    priv++;
+                    if (room.isE2ee()) {
+                        e2ee++;
+                    }
+                } else {
+                    pub++;
+                }
+                attCount += room.attachments().count();
+                attBytes += room.attachments().totalBytes();
+            }
+        }
+        return new RoomStats(pub, priv, e2ee, attCount, attBytes);
     }
 }

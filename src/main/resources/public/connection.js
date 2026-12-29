@@ -1,4 +1,4 @@
-function createChatConnection({ url, onOpen, onMessage, onClose, shouldReconnect, onReconnectScheduled }) {
+export function createChatConnection({ url, onOpen, onMessage, onClose, shouldReconnect, onReconnectScheduled }) {
   let socket;
   let heartbeatTimer;
   let reconnectTimer;
